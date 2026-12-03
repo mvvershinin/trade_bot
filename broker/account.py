@@ -119,6 +119,10 @@ class Position:
     expires_on: datetime | None
     locked_for_futures: float | None
     display_name: str | None = None
+    #: `locked` строки портфеля — «количество активов, занятых под активные
+    #: заявки или ГО» (`.docs/broker-api/04-portfolio.md`). Только для журнала
+    #: сырых чисел ГО (`RawMargin`, `B-117`): ни в один расчёт не идёт.
+    locked: float | None = None
 
     @property
     def open(self) -> bool:
@@ -179,6 +183,82 @@ class Money:
         if any(part is None for part in parts):
             return None
         return sum(parts)  # type: ignore[arg-type]
+
+
+#: Чем в журнале стоит число, которого нет: поля нет в ответе, блок не выбран,
+#: список заявок не прочитан. Не ноль — правило модуля.
+_UNREAD: Final[str] = "не прочитано"
+
+
+def _raw(value: float | None, unit: str = "") -> str:
+    """Число как пришло: без округления, разряды пробелом, дробь запятой.
+
+    Не `_rubles` из `broker/margin.py`: там два знака после запятой, а строка
+    сырых чисел заведена ради того, чтобы видеть ответ брокера без обработки.
+    """
+    if value is None:
+        return _UNREAD
+    shown = format(value, ",")
+    if shown.endswith(".0"):
+        shown = shown[:-2]
+    return shown.replace(",", "\u00a0").replace(".", ",") + unit
+
+
+@dataclass(frozen=True, slots=True)
+class RawMargin:
+    """Сырые числа, по которым видно, за что брокер держит ГО (`B-117`).
+
+    01.12.2026 в 10:42 МСК брокер стал держать под позицией вдвое больше:
+    23 132 → 46 225 ₽ на контракт. Версий три — блок под висящую заявку,
+    смена ставки брокера, второй контракт в позиции, — и различить их было
+    нечем: в журнал не писалось ни одно исходное число. Здесь они все,
+    по тикеру, **без расчёта**: `margin_per_contract` этого класса не видит.
+
+    Сравнивается целиком: строка пишется, когда изменилось хоть одно поле
+    (`FundsWatch._say_raw_margin`). `None` — «не прочитано», а не ноль.
+    """
+
+    ticker: str
+    #: Почему строки `T0` тикера нет: позиции нет или разбор её отверг.
+    row_trouble: str | None
+    #: Портфель, строка `T0`: `quantity`, `lockedForFutures`, `locked`.
+    quantity: float | None
+    locked_for_futures: float | None
+    locked: float | None
+    #: «Лимиты», рублёвый блок `futuresLimits`: по счёту, а не по тикеру.
+    collateral_positions: float | None
+    collateral_orders: float | None
+    #: Список (15) `ACTIVE` по тикеру — тот, что уже читается для строки
+    #: «Счёт у брокера». `None` — не прочитан или не спрашивался.
+    active_orders: int | None
+    conditional_orders: int | None
+    #: Страниц больше одной: число — нижняя граница.
+    orders_cut: bool = False
+
+    @property
+    def told(self) -> str:
+        """Строка технического лога: подписи по-русски, имена полей брокера в скобках."""
+        row = self.row_trouble or ", ".join((
+            f"количество (quantity) {_raw(self.quantity)}",
+            f"занято под ГО (lockedForFutures) {_raw(self.locked_for_futures, ' ₽')}",
+            f"занято под заявки или ГО (locked) {_raw(self.locked)}",
+        ))
+        limits = ", ".join((
+            f"ГО под позиции (cbplUsedForPositions) {_raw(self.collateral_positions, ' ₽')}",
+            f"ГО под заявки (cbplUsedForOrders) {_raw(self.collateral_orders, ' ₽')}",
+        ))
+        if self.active_orders is None:
+            orders = _UNREAD
+        else:
+            orders = (
+                ("не меньше " if self.orders_cut else "")
+                + f"{self.active_orders}, из них условных {self.conditional_orders}"
+            )
+        return (
+            f"Сырые числа ГО по {self.ticker}. Портфель, строка {CURRENT_TERM}: {row}. "
+            f"Лимиты срочного рынка: {limits}. "
+            f"Активных заявок по списку брокера (orders/search): {orders}."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +332,45 @@ class AccountSnapshot:
             return None
         per_contract = locked / abs(position.quantity)
         return per_contract if per_contract > 0 else None
+
+    def raw_margin(self, ticker: str, orders: OrdersPage | None = None) -> RawMargin:
+        """Сырые числа ГО по тикеру для журнала (`B-117`). Отказа не бывает.
+
+        Непрочитанная позиция тикера — пометка в строке, а не исключение:
+        строка нужна ровно тогда, когда у брокера что-то непонятно.
+        Заявки считаются по тому же правилу, что в строке «Счёт у брокера»
+        (`app/account_panel.py::_live`): `ACTIVE`, тикер свой или не назван.
+        """
+        trouble: str | None = None
+        try:
+            position = self.position(ticker)
+        except UnexpectedAnswer as refusal:
+            position, trouble = None, f"не прочитана ({refusal.technical})"
+        else:
+            trouble = "позиции нет" if position is None else None
+        active: int | None = None
+        conditional: int | None = None
+        if orders is not None:
+            mine = [
+                order
+                for order in orders.records
+                if order.status is ListedOrderStatus.ACTIVE
+                and (order.ticker is None or _same_ticker(order.ticker, ticker))
+            ]
+            active = len(mine)
+            conditional = sum(1 for order in mine if order.conditional)
+        return RawMargin(
+            ticker=ticker,
+            row_trouble=trouble,
+            quantity=None if position is None else position.quantity,
+            locked_for_futures=None if position is None else position.locked_for_futures,
+            locked=None if position is None else position.locked,
+            collateral_positions=self.money.collateral_positions,
+            collateral_orders=self.money.collateral_orders,
+            active_orders=active,
+            conditional_orders=conditional,
+            orders_cut=orders is not None and (orders.total_pages or 0) > 1,
+        )
 
     def funds_missing(self) -> tuple[str, ...]:
         """Чего не хватает, чтобы сообщить движку деньги счёта. Пусто — всё есть.
@@ -879,6 +998,7 @@ def _position(item: Mapping[str, Any], quantity: float) -> Position:
         expires_on=moment(pick(item, ("expireDate", "expirationDate"))),
         locked_for_futures=number(pick(item, ("lockedForFutures",))),
         display_name=text(pick(item, ("displayName",))),
+        locked=number(pick(item, ("locked",))),
     )
 
 

@@ -718,3 +718,26 @@ def test_shutdown_takes_the_live_stream_down_before_the_run_and_the_database() -
     assert "live.aclose" in _calls(_function(tree, "_close_live")), (
         "`_close_live` не закрывает звено: обещание в докстринге без действия"
     )
+
+
+def test_shutdown_hands_the_port_to_the_live_link_closer() -> None:
+    """Порт узнаёт о закрытии раньше, чем снимается звено связи (B-116, ревью п. 3).
+
+    Звено закрывается первым (проверка выше), и пока оно закрывается, догрузка
+    при запуске может кончиться сама и открыть ждущую связь. `_close_live`
+    гасит это, только если ей передан порт (`HistoryPort.closing`); сама
+    функция проверена поведением в `tests/test_app_catch_up.py`, здесь —
+    что `_run` её этим портом зовёт. Мутация: `_close_live(live)` без порта.
+    """
+    tree = ast.parse((APP / "main.py").read_text(encoding="utf-8"))
+    passed = [
+        [ast.unparse(argument) for argument in node.args]
+        for statement in _shutdown_body(tree)
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "_close_live"
+    ]
+    assert passed == [["live", "port"]], (
+        f"завершение зовёт `_close_live` без порта: {passed} — связь, ждущая "
+        "догрузки, откроется посреди закрытия"
+    )

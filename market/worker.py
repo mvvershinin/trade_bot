@@ -797,11 +797,16 @@ class MarketWorker:
         chunk_days: int = CHUNK_DAYS,
         progress: Callable[[FetchResult], None] | None = None,
         write_report: bool = True,
+        proof_until: date | None = None,
     ) -> LoadReport:
         """Догрузить пропущенное с биржи. Сеть — в потоке сети, запись — в потоке базы.
 
         ⚠️ `progress` вызывается **в потоке сети**, на каждой странице.
         Доставка в окно — только `QueuedConnection`.
+
+        `proof_until` — до какого дня запрос вправе заходить за `until`, чтобы
+        доказать его последний день (`D-149`, `sync_minutes`); минуты за
+        `until` в базу не пишутся.
 
         Загрузка запоминается на время работы: `close()` попросит её
         остановиться, вместо того чтобы ждать её конца в очереди.
@@ -822,6 +827,7 @@ class MarketWorker:
                 chunk_days=chunk_days,
                 progress=progress,
                 write_report=write_report,
+                proof_until=proof_until,
             ),
             loader=loader,
         )

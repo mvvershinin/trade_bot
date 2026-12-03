@@ -521,6 +521,9 @@ class _Reporter:
     def halt(self, event: str, reason: str) -> None:
         self.halts.append((event, reason))
 
+    def backfilled(self, symbol: str) -> None:
+        return None
+
     def position_read(self, ticker: str, signed: int) -> None:
         """Позиция из снимка счёта (`B-097`): проводке опроса нужен получатель."""
 

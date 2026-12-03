@@ -1011,7 +1011,8 @@ def test_a_minute_with_nothing_accepted_is_not_written(monkeypatch) -> None:
     [(_, [candle], _)] = worker.written
     assert candle.time == MINUTE_B, "минута без единого принятого снимка попала в базу"
     # Текст сверяется слово в слово: его читает владелец счёта, и обещать
-    # в нём догрузку, которой в этой версии нет, нельзя (шапка модуля).
+    # в нём догрузку внутри дня нельзя — биржа заменит минуты только при
+    # следующем запуске (B-116, шапка модуля).
     # Названы все четыре цены, а не одна `close`: свеча с нулевым `low`
     # выглядит касанием любого уровня выхода (`_shape_problem`).
     # Про график сказано отдельной фразой: отвергнутый снимок не рисуется
@@ -1020,8 +1021,8 @@ def test_a_minute_with_nothing_accepted_is_not_written(monkeypatch) -> None:
     assert [reason for event, reason, _ in heard.said if event == "Сомнительная минута"] == [
         "Минута 08:38 МСК: цена не положительна: 0, 0, 0, 0. Снимок отброшен "
         "и на график не пошёл: растущая свеча стоит на прошлом принятом снимке. "
-        "Объём и цены этой минуты могут быть неточными; догрузки с биржи "
-        "в этой версии нет."
+        "Объём и цены этой минуты могут быть неточными; при следующем запуске "
+        "программы минуты этого дня заменятся биржевыми."
     ]
 
 
@@ -1352,6 +1353,10 @@ class FakePort:
         self.growing: list[tuple[str, Candle]] = []
         self.control: Callable[[bool], str | None] | None = None
         self.retarget: Callable[[str], None] | None = None
+        #: Обещала ли сборка догрузку на каждом подключении (B-116).
+        self.backfills = False
+        #: Отчёты догрузки по инструментам (B-116, `backfilled`).
+        self.reported: list[str] = []
         self.commands: list[bool] = []
         #: Минуты первого снимка, объявленные звеном. Настоящий порт кладёт
         #: их в границу доверия по инструменту (`HistoryPort.stream_leads`).
@@ -1402,9 +1407,14 @@ class FakePort:
         control: Callable[[bool], str | None],
         *,
         retarget: Callable[[str], None] | None = None,
+        backfills: bool = False,
     ) -> None:
         self.control = control
         self.retarget = retarget
+        self.backfills = backfills
+
+    def backfilled(self, symbol: str) -> None:
+        self.reported.append(symbol)
 
     def stream_leads(self, symbol: str, minute: datetime) -> None:
         self.leads.append((symbol, minute))
@@ -3620,6 +3630,10 @@ def test_the_assembly_wires_both_the_switch_and_the_retarget(
     assert port.retarget == link.retarget, (
         "смена инструмента до звена не доходит: поток останется на инструменте, "
         "выбранном при сборке"
+    )
+    assert port.backfills is True, (
+        "сборка не обещала порту догрузку на подключении: первый ход соберётся "
+        "до неё, и хвост, подтверждённый брокером, в среднюю не войдёт (B-116)"
     )
 
 

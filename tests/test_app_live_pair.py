@@ -65,7 +65,7 @@ from market.journal import RunOrigin, SessionRecord, redact
 from tests.exchange_card import exchange
 from tests.fake_broker import CREATE, BookOrder, FakeBroker, _unavailable
 from tests.test_broker_session import FAKE_REFRESH, START, Clock, no_sleep
-from ui.models import ChartData, DecisionRow, Layer, MinuteBarLimit, Mode
+from ui.models import ChartData, Connection, DecisionRow, Layer, MinuteBarLimit, Mode
 from ui.models import DecisionLevel as RowLevel
 from ui.models import RunOrigin as WindowOrigin
 from ui.models import Settings as UiSettings
@@ -2079,3 +2079,99 @@ def test_returning_the_settings_clears_the_held_line(
     held, after = loop.run_until_complete(go())
     assert "Период средней: 15 → 20" in held, held
     assert after == "", after
+
+
+#: Позиция «факта», тейки у брокера, число команд — то, что обрыв трогать не вправе.
+_Look = tuple[object, Takes, int]
+
+
+async def _connect_after_backfill(bench: Bench) -> None:
+    """Как `_connect`, но сборка обещает догрузку (B-116): ход — после её отчёта."""
+    port = bench.port
+    port.attach_stream(lambda on: None, backfills=True)
+    bench.exchange.now = LIVE_FROM - timedelta(seconds=58)
+    port.stream(True)
+    account_read(bench)
+    await port.wait()
+    port.stream_leads(SYMBOL, LIVE_FROM)
+    port.backfilled(SYMBOL)
+    await port.wait()
+    port.set_live(True)
+    await port.wait()
+
+
+async def _drop_and_resume(port: HistoryPort, resumed: datetime) -> None:
+    """Обрыв и восстановление — как их видит порт: связь, снимок, новая первая минута.
+
+    `app/live_feed.py` при обрыве меняет только `connection` и шлёт `restate`;
+    после восстановления объявляет новую первую минуту (`stream_leads`) и заново
+    запускает догрузку, чей отчёт здесь намеренно не приходит. `_observe` —
+    только по кнопке связи, здесь его нет.
+    """
+    port.connection = Connection.RECONNECTING
+    port.restate()
+    await port.wait()
+    port.connection = Connection.ONLINE
+    port.restate()
+    port.stream_leads(SYMBOL, resumed)
+    await port.wait()
+
+
+def test_a_dropped_link_in_live_keeps_the_built_pair_its_position_and_take(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B-116: обрыв связи посреди боя не пересобирает пару и не закрывает ворота сборки.
+
+    Ворота сборки хода (`_hold_robot`) стоят только перед первой сборкой
+    подключения. Обрыв меняет только состояние связи (`app/live_feed.py`,
+    `_show_connection`); после восстановления звено объявляет новую первую
+    минуту (`stream_leads`) и заново запускает догрузку, а `_observe` зовётся
+    лишь кнопкой связи. Пересобранная пара родилась бы без позиции и без
+    сторожа её тейка; закрытые ворота оставили бы позицию без робота до отчёта
+    догрузки. Стережёт: после обрыва ни одной новой сборки, позиция и тейк у брокера те же,
+    команд за обрыв нет, бой включён, строк «Робот ждёт…» и «Робот собран без
+    догрузки…» после обрыва нет — и после обрыва, ещё до отчёта догрузки,
+    ход доводит позицию до выхода по концу окна.
+    Мутации: при обрыве пересобирать ход (`_observe` по смене связи);
+    после новой первой минуты снова закрыть ворота сборки.
+    """
+    monkeypatch.delitem(_SPIKES, ENTRY_SPIKE)
+    builds: list[str] = []
+    original = vars(HistoryPort)["_watcher"]
+
+    async def watcher(self: HistoryPort, frame: object, symbol: str, candles: object) -> object:
+        builds.append(symbol)
+        return await original(self, frame, symbol, candles)
+
+    monkeypatch.setattr(HistoryPort, "_watcher", watcher)
+    resumed = LIVE_FROM + timedelta(minutes=52)
+
+    async def go() -> tuple[_Look, _Look, bool, list[str], int, int]:
+        bench, session = await _bench(tmp_path, broker, FIXED_TAKE)
+        port = bench.port
+
+        def look() -> _Look:
+            return port.live_status().position, _takes(broker), len(broker.commands)
+
+        try:
+            await _connect_after_backfill(bench)
+            await _ride(bench, LIVE_FROM + timedelta(minutes=50))
+            before, said, paired = look(), len(bench.notes), len(builds)
+            await _drop_and_resume(port, resumed)
+            after, on = look(), port.live_status().on
+            await _ride(bench, since=resumed)
+            events = [event for event, _ in bench.notes[said:]]
+            return before, after, on, events, broker.position(SYMBOL), paired
+        finally:
+            await _close(bench, session)
+
+    before, after, on, events, at_broker, paired = loop.run_until_complete(go())
+    assert before[0] is not None and before[1], "к 09:50 нет позиции с тейком — проверять нечего"
+    assert paired and len(builds) == paired, (
+        f"сборок хода до обрыва {paired}, всего {len(builds)}: обрыв пересобрал ход"
+    )
+    assert after == before, f"обрыв тронул позицию, тейк или команды: было {before}, стало {after}"
+    assert on, "после обрыва бой выключен"
+    assert "Робот ждёт первой минуты торгов" not in events, events
+    assert "Робот собран без догрузки у брокера" not in events, events
+    assert at_broker == 0, "после обрыва ход не довёл позицию до выхода по концу окна"

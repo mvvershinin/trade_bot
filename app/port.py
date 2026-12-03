@@ -95,6 +95,7 @@ from engine import Position as EnginePosition
 from engine import Side as EngineSide
 from market import (
     FUTURES,
+    MAX_SPAN,
     WARMUP_LOOK_BACK_DAYS,
     ChainNotQuarterly,
     ContractError,
@@ -121,6 +122,7 @@ from market import (
     asset_of,
     bar_start,
     build_bars,
+    catch_up_span,
     chain_around,
     chain_covering,
     expiry_verdict,
@@ -136,6 +138,7 @@ from market import (
     DecisionLevel as JournalLevel,
 )
 from market.contracts import monthly_assets
+from market.sync import contiguous_ranges
 from ui.formatting import fmt_datetime, fmt_level, fmt_money
 from ui.models import (
     FIELD_CAPTIONS,
@@ -260,6 +263,13 @@ _TRAILING_IN_LIVE = (
 _LOAD_IN_LIVE = (
     "Загрузка истории в бою недоступна: выключите бой. Загрузка занимает поток данных "
     "и откладывает решения робота — заявка ушла бы к брокеру с опозданием на всю загрузку."
+)
+
+#: Почему бой не включается до сборки робота по первой минуте потока (B-116).
+_ROBOT_WAITS = (
+    "Робот соберётся после догрузки истории у брокера по первой минуте торгов — "
+    "чтобы средняя считалась по полной истории, — и не позже закрытия первого бара. "
+    "Включите бой после сборки."
 )
 
 #: Почему бой не включается без шага цены (`D-147`, `D-148`).
@@ -569,6 +579,13 @@ class _Term:
     failed: str = ""
     #: Часы суточного уточнения; заводит первое `sync_contracts`.
     daily: QTimer | None = None
+    #: Ворота связи на время догрузки пропущенной истории при запуске (B-116):
+    #: наблюдатель собирается при подключении, и прогрев его средней обязан
+    #: лечь на догруженную базу. Ставит `sync_contracts(hold=True)`, снимает
+    #: `_sync` на любом своём выходе (`_caught_up`).
+    catching: bool = False
+    #: Строка «Подключение отложено» за эти ворота уже сказана.
+    catch_said: bool = False
 
 
 @dataclass(slots=True)
@@ -698,6 +715,17 @@ class _Watch:
     #: С какими настройками собран ход. Пока пересборка пары отложена,
     #: проход идёт по ним — свечами **этого** хода (`_held_frame`, N1).
     frame: _Frame | None = None
+    #: Сборка обещала догрузку у брокера на каждом подключении (`attach_stream`):
+    #: тогда первый ход подключения собирается после её отчёта (B-116,
+    #: `_hold_robot`). Без обещания ждать нечего — ход собирается сразу.
+    backfills: bool = False
+    #: Инструменты, по которым сборка хода в этом подключении больше не ждёт:
+    #: догрузка отчиталась (`backfilled`) либо вышла граница ожидания.
+    released: set[str] = dataclasses.field(default_factory=set)
+    #: Минута первого снимка **этого** подключения по инструменту (`stream_leads`).
+    led: dict[str, datetime] = dataclasses.field(default_factory=dict)
+    #: «Робот ждёт первой минуты торгов» в этом подключении уже сказано.
+    wait_said: bool = False
 
 
 class _WatchKey(NamedTuple):
@@ -1026,6 +1054,11 @@ class _Trust:
     seen: set[str] = dataclasses.field(default_factory=set)
     streamed: set[str] = dataclasses.field(default_factory=set)
     lead: dict[str, datetime] = dataclasses.field(default_factory=dict)
+    #: Первый день короткого неподтверждённого хвоста по вчера (`_short_tail`),
+    #: найденного догрузкой при запуске. Его неполные бары `_trusted` отбрасывает
+    #: строкой в техлог, а не в журнал: хвост закроет догрузка у брокера
+    #: по первой минуте потока (решение владельца счёта 02.12.2026).
+    tail: dict[str, date] = dataclasses.field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1393,8 +1426,14 @@ class HistoryPort(TerminalPort):
         control: Callable[[bool], str | None],
         *,
         retarget: Callable[[str], None] | None = None,
+        backfills: bool = False,
     ) -> None:
         """Назначить, чем включается поток котировок. Зовётся при сборке.
+
+        `backfills` — каждое подключение догружает пропущенное у брокера
+        по первой минуте потока и отчитывается (`backfilled`). Тогда первый
+        ход подключения собирается после отчёта (B-116). Умолчание `False` —
+        для проверок без звена: отчёта у них не будет, и ждать его нечего.
 
         `control` возвращает `None`, если команда принята, и причину
         человеческим языком, если включить нельзя, — токен не введён, файл
@@ -1410,6 +1449,7 @@ class HistoryPort(TerminalPort):
         """
         self._stream = control
         self._retarget = retarget
+        self._watch.backfills = backfills
 
     def attach_exchange(self, ask: Callable[[str], Awaitable[PointValue]]) -> None:
         """Чем спрашивать у биржи карточку инструмента. Зовётся при сборке.
@@ -1666,6 +1706,9 @@ class HistoryPort(TerminalPort):
                 # уточнитель (`_sync`), когда станет ясно, какой код живой.
                 self._history.term.waiting = True
                 return
+            if self._history.term.catching:
+                self._wait_for_catch_up()
+                return
             if self._history.term.rows is None:
                 # Таблица ещё не прочитана — ждать её, а не подписываться
                 # вслепую: истёкший код отсюда не отличить от живого.
@@ -1689,6 +1732,27 @@ class HistoryPort(TerminalPort):
         self.connection = Connection.OFFLINE
         self._refuse("Подключение к брокеру", refusal)
         self.restate()
+
+    def _wait_for_catch_up(self) -> None:
+        """Связь попросили, пока идёт догрузка при запуске: ждать её — вслух, один раз.
+
+        Подключение продолжит `_caught_up`. Без строки нажатая кнопка
+        не делала бы ничего видимого до нескольких минут (правило 13).
+        """
+        term = self._history.term
+        term.waiting = True
+        if term.catch_said:
+            return
+        term.catch_said = True
+        self.note(
+            "Подключение отложено",
+            "Сначала программа проверяет и догружает с биржи пропущенные дни "
+            "истории, чтобы средняя на старте считалась по полной истории. "
+            "Подключение к брокеру откроется само, как только это кончится. "
+            "Обычно это секунды; при зависшей бирже — около трёх минут "
+            "(уточнение контрактов и четыре попытки по 40 с на загрузку), "
+            "а при переходе на новый контракт — всё время загрузки его истории.",
+        )
 
     def history_confirmed(self, symbol: str, until: datetime) -> bool:
         """Биржа подтвердила полноту минуток по `until` (не включая его).
@@ -1755,6 +1819,26 @@ class HistoryPort(TerminalPort):
         и ожидание здесь остановило бы приём снимков.
         """
         self._trust.lead.setdefault(symbol, in_moscow(minute))
+        # Своё у каждого подключения: от неё отсчитывается граница ожидания
+        # сборки хода (`_bar_after_lead`).
+        self._watch.led[symbol] = in_moscow(minute)
+
+    def backfilled(self, symbol: str) -> None:
+        """Догрузка у брокера по первой минуте подключения отчиталась. Возврат немедленный.
+
+        Зовёт `app/backfill.py` после захода — успешного, пустого или
+        с отказом (`Backfiller._guarded`); снятая догрузка не отчитывается.
+        С этого момента ход по инструменту собирается (`_hold_robot`), и прогон
+        ставится сразу: догрузка, не записавшая ничего, прогона сама не просит,
+        а без него робот собрался бы только на закрытии бара — и этот бар
+        ушёл бы в прогрев, а не в решение.
+        """
+        watch = self._watch
+        if symbol in watch.released:
+            return
+        watch.released.add(symbol)
+        if watch.observing and watch.observer is None:
+            self.refresh("догрузка у брокера отчиталась")
 
     def _confirm(self, symbol: str, last_minute: datetime | None) -> bool:
         """Подвинуть границу подтверждённого по инструменту. Сдвинулась ли она."""
@@ -2917,6 +3001,10 @@ class HistoryPort(TerminalPort):
         term.syncing = True
         term.holding = term.holding or hold
         if hold:
+            # Догрузка пропущенного — только при запуске: в суточном
+            # уточнении может идти бой (0066), и держать связь нельзя.
+            term.catching = True
+            term.catch_said = False
             self._send(self.busy_changed, True, "Уточняю у биржи действующий контракт…")
         self._history.load = self._begin("load", self._sync(symbol, chain, why))
 
@@ -2926,12 +3014,41 @@ class HistoryPort(TerminalPort):
             self.sync_contracts("смена суток")
 
     async def _sync(self, symbol: str, chain: list[str], why: str) -> None:
+        """Уточнение (`_sync_steps`) и ворота связи догрузки при запуске (B-116).
+
+        Ворота `catching` снимаются на **любом** выходе: отказ биржи, месячный
+        актив, переход на новый код, исключение — иначе ждущая связь
+        не открылась бы никогда и без единой строки. Кроме одного:
+        ⚠️ отмена — это закрытие программы (`aclose`), связь к этому моменту
+        уже снята (`app/main.py`), и открыть её здесь значило бы поднять
+        сессию брокера в закрывающейся программе. Тогда ворота только
+        снимаются.
+        """
+        try:
+            await self._sync_steps(symbol, chain, why)
+        except asyncio.CancelledError:
+            self._history.term.catching = False
+            raise
+        finally:
+            self._caught_up()
+
+    def _caught_up(self) -> None:
+        """Догрузка при запуске кончилась или не начнётся: открыть ждущую связь."""
+        term = self._history.term
+        if not term.catching:
+            return
+        term.catching = False
+        if term.waiting:
+            self.stream(True)
+
+    async def _sync_steps(self, symbol: str, chain: list[str], why: str) -> None:
         """Уточнить таблицу, при истёкшем коде перейти на действующий, догрузить.
 
         Порядок — данные решения, а не вкус: сначала биржа (без неё истёкший
         код не отличить от живого), потом переход, потом отпустить прогон
-        и подключение (`_release_sync`), и только потом загрузка минут —
-        она долгая, и держать ради неё окно пустым незачем.
+        (`_release_sync`), и только потом загрузка минут — она долгая,
+        и держать ради неё окно пустым незачем. Связь при запуске ждёт
+        загрузки (`_catch_up`): прогрев средней — по догруженной базе.
         """
         now = self._clock()
         today = in_moscow(now).date()
@@ -2939,12 +3056,13 @@ class HistoryPort(TerminalPort):
         if term.syncing and await self._vouched(symbol):
             # Таблица в базе уже ручается за код: он живой. Держать окно
             # пустым на время похода к бирже (замер 29.09.2026: 27 с) незачем —
-            # прогон и подключение идут сразу, биржа — после первого прогона.
+            # прогон идёт сразу, биржа — после первого прогона.
             # ⚠️ Именно после: поток данных один, и уточнение, занявшее его
             # раньше, задержало бы чтение свечей для графика на те же 27 с.
+            # Догрузка — до уточнения (B-116): связь ждёт её, а не 27 с
+            # уточнения, и отказ уточнения не отменяет догрузку.
             self._release_sync()
-            if self._task is not None:
-                await _quiet(self._task)
+            await self._catch_up(symbol, now)
         try:
             term.asking = True
             try:
@@ -2976,24 +3094,198 @@ class HistoryPort(TerminalPort):
                 term.failed = text
                 self.note("Контракты не уточнены у биржи", text, DecisionLevel.WARNING)
             self._release_sync()
+            if term.catching:
+                await self._say_not_caught_up(symbol, today, error)
             return
         term.failed = ""
         term.synced = today
         term.rows = rows
         switched = self._switch_and_release(symbol, notice, rows)
         if switched:
-            # Сначала прогон на новом коде (по склейке — то, что уже есть
-            # в базе), потом загрузка: поток данных один, и загрузка, занявшая
-            # его раньше, оставила бы окно пустым на всё своё время (замер
-            # 29.09.2026 на копии базы владельца счёта: 51 с до первого графика).
-            if self._task is not None:
-                await _quiet(self._task)
-            self._history.chunk = None
-            self._history.candles = 0
-            self._history.pages = 0
-            await self._load_contract(
-                HistoryLoadRequest(symbol=switched), chain_around(switched)
+            await self._load_switched(switched)
+        else:
+            await self._catch_up(symbol, now)
+
+    async def _load_switched(self, switched: str) -> None:
+        """Перешли на новый код: история его контракта, догрузки пропущенного нет.
+
+        Сначала прогон на новом коде (по склейке — то, что уже есть в базе),
+        потом загрузка: поток данных один, и загрузка, занявшая его раньше,
+        оставила бы окно пустым на всё своё время (замер 29.09.2026 на копии
+        базы владельца счёта: 51 с до первого графика). Связь при запуске
+        ждёт её конца (`_sync`, ворота `catching`).
+        """
+        if self._task is not None:
+            await _quiet(self._task)
+        self._history.chunk = None
+        self._history.candles = 0
+        self._history.pages = 0
+        await self._load_contract(HistoryLoadRequest(symbol=switched), chain_around(switched))
+
+    async def _catch_up(self, symbol: str, now: datetime) -> None:
+        """Догрузить с биржи пропущенные дни по вчера и открыть ворота связи (B-116).
+
+        Только при запуске (`catching`). Сначала дожидается первого прогона:
+        первый взгляд (`_first_look`) обязан поставить границу доверия
+        по базе **до** загрузки — иначе он принял бы за проверенное и дни,
+        которых биржа не подтвердила. Код, отвергнутый сроком, не догружается:
+        связь на нём не откроется, а плашка уже сказала почему.
+        """
+        if not self._history.term.catching:
+            return
+        if self._task is not None:
+            await _quiet(self._task)
+        if not self._expiry(symbol).kind.refused:
+            await self._fetch_missed(symbol, now)
+        self._caught_up()
+
+    async def _fetch_missed(self, symbol: str, now: datetime) -> None:
+        """Отрезок, минуты с биржи, граница доверия, прогон. Отказ — строкой, не запретом боя."""
+        today = in_moscow(now).date()
+        depth = self._days
+        started = False
+        try:
+            span = await self._worker.call(
+                lambda store: catch_up_span(store, symbol, today, depth_days=depth)
             )
+            if span is None:
+                return
+            since, until = span
+            started = True
+            self._history.chunk = None
+            self._history.candles = self._history.pages = 0
+            self._send(self.busy_changed, True, "Догружаю историю с биржи за пропущенные дни…")
+            report = await self._filling(self._worker.sync(
+                symbol, market=FUTURES, since=since, until=until, now=now,
+                proof_until=today,
+                progress=lambda result: self._load_tick(since, until, result),
+            ))
+            unproven = await self._worker.call(
+                lambda store: store.days_to_request(symbol, since, until)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # бой не запрещается (владелец счёта, 01.12.2026)
+            log.exception("история не догружена с биржи при запуске", extra={"panel": False})
+            self._say_missed(symbol, f"пропущенные дни с биржи не догружены: {_plain(error)}")
+            return
+        finally:
+            if started:
+                self._send(self.busy_changed, False, "")
+        self._trust_caught_up(
+            symbol, today, unproven, written=bool(report.inserted or report.updated)
+        )
+
+    def _trust_caught_up(
+        self, symbol: str, today: date, unproven: list[date], *, written: bool
+    ) -> None:
+        """Граница доверия — по полночь первого неподтверждённого дня; затем прогон.
+
+        Через неотмеченный день граница не двигается (0027): обрезанная
+        выдача ISS оставляет дни неотмеченными, и бар на краю обрыва —
+        огрызок.
+
+        Что сказать — решение владельца счёта 02.12.2026. Неподтверждённый
+        **хвост** — дни подряд по вчера включительно, не длиннее окна
+        брокера (`MAX_SPAN`) — штатное утро до торгов: будни (вчера),
+        понедельник (пт–вс), короткие праздники. Доказать его нечем, пока
+        биржа не отдала минуты сегодняшней сессии (`D-149`); его закроет
+        догрузка у брокера по первой минуте потока (`app/backfill.py`).
+        Строка в журнале была бы каждую неделю — поэтому технический лог.
+        Дыра в середине и хвост длиннее окна брокера сами не закроются —
+        WARNING.
+        """
+        yesterday = today - timedelta(days=1)
+        named = ", ".join(
+            f"{first:%d.%m}" if first == last else f"{first:%d.%m}–{last:%d.%m}"
+            for first, last in contiguous_ranges(unproven)
+        )
+        if _short_tail(unproven, yesterday):
+            self._trust.tail[symbol] = unproven[0]
+        else:
+            self._trust.tail.pop(symbol, None)
+        if unproven and not _short_tail(unproven, yesterday):
+            self._say_missed(
+                symbol,
+                f"биржа не подтвердила дни {named}: её ответ мог оборваться, либо "
+                "торги сегодня ещё не начались — пустые дни биржа подтверждает "
+                "только минутами следующей сессии",
+            )
+        elif unproven:
+            log.info(
+                "%s: биржа ещё не подтвердила %s (хвост до вчера, до торгов) — "
+                "закроет догрузка у брокера по первой минуте потока", symbol, named,
+            )
+        if unproven:
+            moved = self._trust_until(
+                symbol, datetime.combine(unproven[0], datetime.min.time(), MSK)
+            )
+        else:
+            moved = self.history_confirmed(
+                symbol, datetime.combine(today, datetime.min.time(), MSK)
+            )
+        if written or moved:
+            # Просьба, отложенная на время загрузки, исполняется этим прогоном.
+            self._history.after_load = ""
+            self.refresh("история догружена с биржи")
+
+    def _trust_until(self, symbol: str, until: datetime) -> bool:
+        """Граница доверия — ровно до `until` (не включая), вверх **или вниз**.
+
+        Единственное место, где граница опускается, и причина названа (ревью
+        02.12.2026). Первый взгляд ставит её по последней минутке базы,
+        не проверяя, что перед ней: в базе с потоком после дыры это минута
+        потока, и огрызок на месте обрыва ответа ISS шёл бы в прогон закрытым,
+        хотя строка «История не догружена» говорит обратное. Догрузка знает
+        больше первого взгляда: дни до `until` биржа подтвердила, день `until`
+        — нет. Первый взгляд после этого границу не переставит (`seen`).
+        """
+        edge = in_moscow(until) - timedelta(minutes=1)
+        self._trust.seen.add(symbol)
+        if self._trust.end.get(symbol) == edge:
+            return False
+        self._trust.end[symbol] = edge
+        return True
+
+    async def _say_not_caught_up(self, symbol: str, today: date, error: Exception) -> None:
+        """Уточнение не удалось — догрузку не начинать, но назвать пропущенное и путь.
+
+        Не начинать: биржа только что не ответила, и вторая попытка стоила бы
+        связи ещё до трёх минут. Сказать: «повторится само через час» в строке
+        уточнения к догрузке не относится — сама она не повторится.
+        """
+        if self._expiry(symbol).kind.refused:
+            return
+        depth = self._days
+        try:
+            span = await self._worker.call(
+                lambda store: catch_up_span(store, symbol, today, depth_days=depth)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # пропуск не прочитан — сказать без дат
+            log.exception("отрезок догрузки не прочитан", extra={"panel": False})
+            span = (today, today)
+        if span is None:
+            return
+        days = "" if span[0] == today else f" {span[0]:%d.%m}–{span[1]:%d.%m}"
+        self._say_missed(
+            symbol,
+            f"пропущенные дни{days} с биржи не догружались: не удалось уточнить "
+            f"у биржи контракты ({_plain(error)})",
+        )
+
+    def _say_missed(self, symbol: str, what: str) -> None:
+        """Одна строка «История не догружена»: что случилось, чем грозит, как догрузить."""
+        self.note(
+            "История не догружена",
+            f"{symbol}: {what}. Бой не запрещён, но средняя на старте может "
+            "считаться по неполной истории: бар, собранный не из всех минут, "
+            "после непроверенного места в решениях не участвует. Догрузится "
+            "при следующем запуске программы или кнопкой «Загрузить историю» — "
+            "бесплатно и без токена.",
+            DecisionLevel.WARNING,
+        )
 
     def _monthly_found(self, symbol: str, error: ChainNotQuarterly) -> None:
         """Биржа назвала актив месячным: пометить, сказать правду, отпустить.
@@ -3615,8 +3907,21 @@ class HistoryPort(TerminalPort):
             for task in self._tasks().values()
         )
 
+    def closing(self) -> None:
+        """Программа закрывается: связь, ждущая уточнения или догрузки, не откроется.
+
+        Зовёт сборка **до** снятия связи (`app/main.py`), и `aclose` — первой
+        строкой. Без этого `_sync`, кончившийся сам (а не отменой) — догрузку
+        остановил `stop_loading`, или она просто дошла до конца, пока
+        закрывается связь, — открыл бы ждущее подключение, и поток брокера
+        поднялся бы в закрывающейся программе (ревью B-116, 02.12.2026).
+        """
+        term = self._history.term
+        term.waiting = term.catching = False
+
     async def aclose(self) -> None:
         """Снять незаконченный прогон. Зовётся при завершении программы."""
+        self.closing()
         # Сторож долгих работ гасится ПЕРВЫМ. Он просыпается раз в секунду
         # и говорит в окно; проснувшись посреди закрытия, он писал бы плашку
         # в окно, которого уже нет.
@@ -4272,6 +4577,10 @@ class HistoryPort(TerminalPort):
         if on == self._watch.observing:
             return
         self._watch.observing = on
+        # Новое подключение — новая догрузка по его первой минуте (B-116).
+        self._watch.released.clear()
+        self._watch.led.clear()
+        self._watch.wait_said = False
         self._halt.said = ""
         self._halt.explained = False
         if on:
@@ -4375,6 +4684,8 @@ class HistoryPort(TerminalPort):
             if self._halt.reason:
                 self._say_no_restart()
                 return await self._replay(frame, symbol, candles)
+            if self._hold_robot(symbol):
+                return await self._replay(frame, symbol, candles)
             self._watch.observer = await self._watcher(frame, symbol, candles)
             self._watch.key, self._watch.frame = key, frame
             await self._watch.observer.start()
@@ -4445,6 +4756,66 @@ class HistoryPort(TerminalPort):
             self._watch.key = current._replace(engine=engine)
             self._say_unmanaged(observer, frame)
         self._say_held(busy)
+
+    def _robot_waits(self, symbol: str) -> bool:
+        """Первый ход этого подключения ждёт отчёта догрузки у брокера (B-116).
+
+        Решение владельца счёта 03.12.2026: ход собирается **после** того, как
+        догрузка по первой минуте потока отчиталась, — успехом или отказом.
+        Иначе прогрев средней лёг бы на ряд без хвоста, который брокер
+        подтвердит минутой позже, и бары хвоста пришли бы «поздно» — в среднюю
+        не вошли бы весь сеанс (`app/observe.py`, `Seam.late`). Пересборки нет:
+        ворота стоят только перед первой сборкой, собранный ход не трогают.
+        """
+        watch = self._watch
+        return watch.backfills and watch.observing and symbol not in watch.released
+
+    def _bar_after_lead(self, symbol: str) -> bool:
+        """Закрылся ли бар после первой минуты подключения — граница ожидания сборки.
+
+        Дальше ждать нельзя: ход, собранный на этом проходе, примет закрывшийся
+        бар прогревом, а не решением, и каждый следующий бар ожидания — ещё
+        одно потерянное решение. Граница — один бар рабочего размера свечи
+        (настройка «Размер свечи»), нового числа нет.
+        """
+        led = self._watch.led.get(symbol)
+        seen = self._settled_seen
+        return led is not None and seen is not None and seen > led
+
+    def _hold_robot(self, symbol: str) -> bool:
+        """Не собирать ход сейчас — и сказать об этом; конец ожидания без отчёта — вслух.
+
+        Пока ход не собран, на экране прогон по истории, помеченный как прогон
+        (`_origin`), заявок нет, «Включить бой» отказывает с причиной
+        (`_live_blockers`). Догрузка упала или отказала — она отчитывается
+        и говорит причину сама (`Backfiller._guarded`, `run`). Зависла —
+        ход собирается на первом закрытом баре после первой минуты потока,
+        со строкой-предупреждением.
+        """
+        watch = self._watch
+        if not self._robot_waits(symbol):
+            return False
+        if self._bar_after_lead(symbol):
+            watch.released.add(symbol)
+            self.note(
+                "Робот собран без догрузки у брокера",
+                f"{symbol}: догрузка пропущенного у брокера по первой минуте потока "
+                "не отчиталась до закрытия первого бара — робот собран без неё, "
+                "решение по этому бару ушло в прогрев. Бары, которые она допишет "
+                "позже, в среднюю не войдут (строка «Свеча пришла поздно»).",
+                DecisionLevel.WARNING,
+            )
+            return False
+        if not watch.wait_said:
+            watch.wait_said = True
+            self.note(
+                "Робот ждёт первой минуты торгов",
+                f"{symbol}: робот соберётся после догрузки истории у брокера по первой "
+                "минуте торгов — чтобы средняя считалась по полной истории — и не "
+                "позже закрытия первого бара. До того на экране прогон по истории, "
+                "заявок нет; «Включить бой» — после сборки.",
+            )
+        return True
 
     # ------------------------------------------------- бой: пара движков
 
@@ -4758,6 +5129,8 @@ class HistoryPort(TerminalPort):
             (self._history.term.holding, "дождитесь уточнения контрактов у биржи\n"
              "Идёт первое уточнение контрактов у биржи: решения робота ждут его ответа. "
              "Включите бой после него."),
+            (self._watch.observer is None and self._robot_waits(self._values.instrument.strip()),
+             f"дождитесь сборки робота\n{_ROBOT_WAITS}"),
             (self._live.hand is not None and not self._live.hand.done(),
              "дождитесь итога ручного действия\n"
              "Идёт снятие заявки или закрытие позиции руками: включите бой после его итога."),
@@ -6232,7 +6605,9 @@ class HistoryPort(TerminalPort):
            потока дыр в незакрытом дне не бывало — базу наполняла биржа,
            и минута без строки означала «сделок не было». Поток делает дыры
            штатными: обрыв, отключение по кнопке, отвергнутый снимок, — а
-           догрузки пропущенного в этой версии нет. Различить «сделок не было»
+           догрузка (биржа при запуске — `_catch_up`, брокер при подключении —
+           `app/backfill.py`) двигает границу только по подтверждённому
+           и только вверх (`history_confirmed`). Различить «сделок не было»
            и «связи не было» по самому ряду нельзя, поэтому бар, собранный
            не из всех минут и заходящий за то, что было в базе при запуске
            (`_Trust.end`), закрытым не показывается.
@@ -6265,17 +6640,40 @@ class HistoryPort(TerminalPort):
             candle.time for candle in settled
             if candle.is_partial and self._arrived_this_session(symbol, candle)
         }
-        if doubtful:
+        if doubtful and self._in_short_tail(symbol, doubtful):
+            log.info(
+                "%s: %d неполных баров короткого хвоста до вчера не в прогоне — "
+                "до подтверждения у брокера по первой минуте потока", symbol, len(doubtful),
+            )
+        elif doubtful:
+            end = self._trust.end.get(symbol)
+            proven = (
+                f"проверенной программа считает историю по {end:%d.%m %H:%M} — то, "
+                "что лежало в базе до этого сеанса, и то, что подтвердила догрузка"
+                if end is not None else "проверенной истории по инструменту нет"
+            )
             self.note(
                 "Неполные свечи не в прогоне",
                 f"{len(doubtful)} шт. размера {timeframe.name} отброшено: собраны "
-                "не из всех минут и пришли уже в этом сеансе. Были ли пропущенные "
-                "минуты без сделок или потеряны при обрыве связи, программа не знает, "
-                "а догрузки пропущенного с биржи в этой версии нет. Такой бар "
-                "закрытым не показывается.",
+                "не из всех минут и лежат за подтверждённой историей. Были ли "
+                "пропущенные минуты без сделок или потеряны при обрыве связи, "
+                f"программа не знает: {proven}. Такой бар закрытым не показывается.",
                 DecisionLevel.WARNING,
             )
         return [candle for candle in settled if candle.time not in doubtful]
+
+    def _in_short_tail(self, symbol: str, doubtful: set[datetime]) -> bool:
+        """Все отброшенные бары лежат в коротком хвосте до вчера (`_Trust.tail`).
+
+        Такой хвост — штатное утро до торгов, и его закроет догрузка у брокера
+        по первой минуте потока; ход до неё не собирается (`_robot_waits`).
+        Строка в журнале была бы каждую неделю (решение владельца 02.12.2026).
+        """
+        first = self._trust.tail.get(symbol)
+        today = in_moscow(self._clock()).date()
+        return first is not None and all(
+            first <= in_moscow(moment).date() < today for moment in doubtful
+        )
 
     def _first_look(self, symbol: str, last_minute: datetime | None) -> None:
         """Запомнить, что лежало в базе по инструменту до потока этого сеанса.
@@ -7638,6 +8036,22 @@ def _asset_or_empty(symbol: str) -> str:
         return asset_of(symbol)
     except ContractError:
         return ""
+
+
+def _short_tail(unproven: list[date], yesterday: date) -> bool:
+    """Неподтверждённые дни — подряд, по вчера включительно и не длиннее окна брокера.
+
+    Такой хвост закроет догрузка у брокера по первой минуте потока
+    (`MAX_SPAN`); дыру в середине и хвост длиннее — нет (B-116).
+    `unproven` — по возрастанию, без повторов, не позже вчера
+    (`days_to_request` по вчера). Поэтому «подряд по вчера» — одно
+    условие: дней ровно столько, сколько от первого из них до вчера.
+    """
+    return (
+        bool(unproven)
+        and (yesterday - unproven[0]).days + 1 == len(unproven)
+        and len(unproven) <= MAX_SPAN.days
+    )
 
 
 def _chain_of(symbol: str) -> list[str]:

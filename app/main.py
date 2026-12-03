@@ -804,7 +804,7 @@ async def _run(
         await closed.wait()
         return 0
     finally:
-        await _close_live(live)
+        await _close_live(live, port)
         if port is not None:
             await port.aclose()
         await worker.close()
@@ -1152,7 +1152,7 @@ def _say_what_was_read(
         )
 
 
-async def _close_live(live: LiveLink | None) -> None:
+async def _close_live(live: LiveLink | None, port: HistoryPort | None = None) -> None:
     """Снять живой поток и подключение к брокеру. Первыми в завершении.
 
     ⚠️ Порядок не произвольный: поток котировок пишет в базу, значит снимается
@@ -1164,7 +1164,12 @@ async def _close_live(live: LiveLink | None) -> None:
     `None` — сборка до звена не дошла (база не открылась). Звено без
     подключения — обычное состояние, если кнопку не нажимали: закрывается
     ровно то, что было построено (`LiveLink.aclose`).
+
+    Порт — **до** звена (`HistoryPort.closing`): связь, ждущая догрузки
+    при запуске, иначе открылась бы, пока звено закрывается (B-116).
     """
+    if port is not None:
+        port.closing()
     if live is None:
         return
     await live.aclose()
@@ -1214,7 +1219,9 @@ def _live_feed(
     # «поток включается, но за сменой инструмента в окне не идёт» — это `B-020`:
     # тикер задавался при сборке, `apply_settings` его не трогал, и после смены
     # инструмента поток продолжал писать старый, молча.
-    port.attach_stream(link.switch, retarget=link.retarget)
+    # `backfills`: каждое подключение догружает пропущенное по первой минуте
+    # и отчитывается — первый ход подключения собирается после отчёта (B-116).
+    port.attach_stream(link.switch, retarget=link.retarget, backfills=True)
     # Снимок счёта — порту (Э4 2г, `D-044`): без него бой не включается.
     # ⚠️ Здесь, до `port.stream(True)` ниже, и ни в каком другом месте: опрос
     # собирается при первом включении потока, после него получателя не

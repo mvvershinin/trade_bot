@@ -185,6 +185,7 @@ from market.sync import (
     CHUNK_DAYS,
     EMPTY_CHUNK_TRUSTED_DAYS,
     GAP_THRESHOLD_MINUTES,
+    catch_up_span,
     sync_minutes,
 )
 from market.synthetic import (
@@ -344,6 +345,7 @@ __all__ = [
     "redact",
     "LoadReport",
     "sync_minutes",
+    "catch_up_span",
     "GAP_THRESHOLD_MINUTES",
     "CHUNK_DAYS",
     "EMPTY_CHUNK_TRUSTED_DAYS",

@@ -62,9 +62,10 @@
 Две минуты в базу не попадают, и это сказано
 вслух: **последняя минута перед остановкой потока** (следующего снимка
 не будет) и **минута, закончившаяся за время обрыва** (счёт начинается заново
-на каждом подключении). ⚠️ Обе **остаются дырами**: догрузки пропущенного
-в этой версии нет — `app/` не зовёт `worker.sync` ни разу, — это долг полной
-задачи Э1-5 (§4.6 миниплана). Бар, задетый такой дырой, окно закрытым
+на каждом подключении). ⚠️ Обе **остаются дырами до следующего запуска**:
+тогда законченные дни догружаются с биржи, и минуты потока за них заменяются
+биржевыми (`app/port.py::_catch_up`, B-116); внутри дня догрузки нет.
+Бар, задетый такой дырой, окно закрытым
 не показывает (`app/port.py`, `HistoryPort._trusted`).
 
 ⚠️ Пока биржа закрыта, поток не подключается
@@ -198,11 +199,12 @@ from app.account_panel import AccountPanel, AccountSeen, robot_live_orders
 from app.backfill import Backfiller
 from app.halt import halt_on_unknown_outcome
 from app.live_trading import LiveDesks
-from broker.account import SNAPSHOT_INTERVAL, Account, AccountSnapshot
+from broker.account import SNAPSHOT_INTERVAL, Account, AccountSnapshot, RawMargin
 from broker.candles import History
 from broker.clock import Verdict
 from broker.errors import BrokerError, OutcomeUnknown, WrongAddress
 from broker.margin import MarginBook, MarginPerContract, MarginSource
+from broker.orders import OrdersPage
 from broker.schedule import DailySchedule, Schedule, TradingStatus
 from broker.session import BrokerSession
 from broker.stream import CandleSnapshot, candle_stream, snapshot_of
@@ -448,8 +450,8 @@ def tally_after(previous: MinuteTally | None, snapshot: CandleSnapshot) -> Minut
     это либо чужой порядок сообщений, либо сброс счётчика на сервере, и что
     из двух, не узнать. Отвергнутый снимок не открывает новой минуты,
     не сдвигает базу и не добавляет контрактов: программа объём не выдумывает.
-    Минута помечается сомнительной (`refused`); догрузки, которая заменила бы
-    её точной, в этой версии нет — строка остаётся какая есть.
+    Минута помечается сомнительной (`refused`); точной её заменит биржа
+    при следующем запуске программы (B-116), до тех пор строка остаётся какая есть.
     """
     minute = floor_to_minute(snapshot.opened_at)
     problem = _shape_problem(snapshot)
@@ -1414,7 +1416,8 @@ class LiveFeed:
         Счёт минуты начинается заново на каждом подключении. Минута,
         закончившаяся за время обрыва, в базу не пишется — сколько в ней было
         сделок после обрыва, поток не знает, а усечённая минута под видом
-        целой хуже отсутствующей; дыра остаётся, догрузки в этой версии нет.
+        целой хуже отсутствующей; дыра остаётся до следующего запуска,
+        когда законченные дни догружаются с биржи (B-116).
         Минута, в которой связь только мигнула, считается от нарастающего
         итога первого снимка после подключения: он несёт всю минуту целиком.
         """
@@ -1649,8 +1652,8 @@ class LiveFeed:
                     "Сомнительная минута",
                     f"Минута {after.minute:%H:%M} МСК: {after.refusal}. Снимок отброшен "
                     "и на график не пошёл: растущая свеча стоит на прошлом принятом "
-                    "снимке. Объём и цены этой минуты могут быть неточными; догрузки "
-                    "с биржи в этой версии нет.",
+                    "снимке. Объём и цены этой минуты могут быть неточными; при "
+                    "следующем запуске программы минуты этого дня заменятся биржевыми.",
                     DecisionLevel.WARNING,
                 )
             return
@@ -1949,6 +1952,8 @@ class FundsWatch:
         #: ключом не годится — у недавнего брокерского числа в ней стоит время,
         #: и оно меняется каждые полминуты.
         self._margin_told: tuple[MarginSource, float] | None = None
+        #: Последние сказанные в журнал сырые числа ГО (`B-117`).
+        self._raw_told: RawMargin | None = None
         #: Поход на биржу за `INITIALMARGIN`. Отдельной задачей, а не внутри
         #: захода: ждать биржу в цикле опроса нельзя (`_margin_now`).
         self._margin_task: asyncio.Task[None] | None = None
@@ -2045,17 +2050,38 @@ class FundsWatch:
                 await asyncio.wait_for(self._wake.wait(), self._every)
 
     async def _once(self) -> None:
-        """Один заход: деньги в движок, затем — что видно в строке «Счёт у брокера»."""
+        """Один заход: деньги в движок, строка «Счёт у брокера», сырые числа ГО."""
         got = await self._funds_once()
+        orders = None
         if self._watch.account is not None:
-            await self._account_once(got)
+            orders = await self._account_once(got)
+        if not isinstance(got, str):
+            self._say_raw_margin(got, orders)
 
-    async def _account_once(self, got: AccountSnapshot | str) -> None:
+    def _say_raw_margin(self, snapshot: AccountSnapshot, orders: OrdersPage | None) -> None:
+        """Сырые числа ГО по инструменту — в технический лог, на смене любого (`B-117`).
+
+        Пишется и по неполному снимку: числа нужны именно тогда, когда
+        у брокера что-то не сходится. Заявки — из списка, уже прочитанного
+        для строки счёта; своего запроса здесь нет. Наружу не бросает:
+        строка журнала не вправе уронить опрос денег.
+        """
+        try:
+            raw = snapshot.raw_margin(self._ticker, orders)
+            if raw == self._raw_told:
+                return
+            self._raw_told = raw
+            log.info("%s", raw.told)
+        except Exception:  # трассировка уходит в log.exception
+            log.exception("сырые числа ГО не записаны")
+
+    async def _account_once(self, got: AccountSnapshot | str) -> OrdersPage | None:
         """Живые заявки по инструменту и всё прочитанное — получателю строки (0070).
 
         Снимок не прочитан — получатель узнаёт почему, а список заявок
         не спрашивается: строка без позиции и денег всё равно скажет «не прочитан».
         Ничего наружу не бросает: строка окна не вправе уронить опрос денег.
+        Возвращает прочитанный список заявок — для сырых чисел ГО (`B-117`).
         """
         receiver = self._watch.account
         assert receiver is not None, "зовётся только при получателе"
@@ -2080,6 +2106,7 @@ class FundsWatch:
             receiver(seen)
         except Exception:  # строка окна не роняет опрос денег
             log.exception("строка «Счёт у брокера» не собрана", extra={"panel": False})
+        return seen.orders
 
     async def _robot_seen(self, seen: AccountSeen, account: str | None) -> AccountSeen:
         """Живые заявки робота по ключам журнала — в заход (`B-105`). Наружу не бросает."""
