@@ -19,9 +19,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from broker.tokens import expiry_notice
+from broker.errors import TokenRefused
 from ui.formatting import MSK
 from market import redact
 from ui.models import (
@@ -36,9 +36,6 @@ from ui.models import (
     TradesSummary,
 )
 from ui.notices import Context, guard_note, halt_note, position_line, unmanaged_note
-
-#: Конец срока токена для плашки на экране — она тоже в обходе всех текстов окна.
-SOON = datetime(2026, 12, 3, 8, 30, tzinfo=MSK)
 
 #: Разделитель тысяч в этой программе — **неразрывный** пробел (`ui/formatting.py`):
 #: «211 050» не должно переноситься на две строки посреди числа. Обычный пробел
@@ -513,7 +510,7 @@ def test_no_window_text_promises_the_position_will_survive(
             simulation=simulation, position=position,
         )
         window.apply_state(state)
-        window.show_token_notice(expiry_notice(SOON, SOON - timedelta(days=6)).text, False)
+        window.show_token_notice(TokenRefused("Token is not active").human)
         # Журналы наполняются, иначе итоговая строка и таблицы остаются
         # пустыми и из-под проверки выпадают: дефект переезжает и туда.
         window.set_trades(TRADES, SUMMARY)

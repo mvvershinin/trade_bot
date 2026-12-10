@@ -30,7 +30,7 @@ from broker.errors import (
     ServerFailure,
     Throttled,
     Timeout,
-    TokenExpired,
+    TokenRefused,
     UnexpectedAnswer,
     WrongAddress,
 )
@@ -237,21 +237,23 @@ def test_concurrent_callers_cause_one_exchange(store: TokenStore) -> None:
     assert run(scenario()) == 1
 
 
-def test_expired_refresh_token_is_not_even_sent(store: TokenStore) -> None:
-    """Просроченный токен не отправляется: брокеру нечего отвечать."""
+def test_an_old_issue_date_does_not_stop_the_exchange(store: TokenStore) -> None:
+    """Дата выпуска в файле давно прошла — токен всё равно идёт к брокеру (B-120).
+
+    Решение владельца 10.12.2026: годен ли токен, говорит ответ брокера.
+    По дате «выпущен + 90 дней» программа заказчика с 03.12.2026 не отправила
+    брокеру ни одного запроса.
+    """
     recorder = Recorder(json_reply(200, good_auth()))
-    clock = Clock(START + timedelta(days=91))
+    clock = Clock(START + timedelta(days=400))
 
-    async def scenario() -> BrokerError:
+    async def scenario() -> None:
         async with session(store, recorder, clock) as broker:
-            with pytest.raises(TokenExpired) as caught:
-                await broker.access_token()
-            return caught.value
+            await broker.access_token()
 
-    error = run(scenario())
-    assert recorder.requests == [], "запрос ушёл на заведомо мёртвом токене"
-    assert "истёк" in error.human
-    assert "Токены API" in error.human
+    run(scenario())
+    assert len(recorder.requests) == 1, "токен со старой датой к брокеру не ушёл"
+    assert str(recorder.requests[0].url) == AUTH_URL
 
 
 def test_answer_without_a_working_token_is_an_error(store: TokenStore) -> None:
@@ -1812,34 +1814,53 @@ def test_the_clock_reading_never_carries_a_request_header(store: TokenStore) -> 
     )
 
 
-# --- токен, заменённый в файле на ходу; отказ — сразу в окно ---
+# --- отказ брокера по токену: в окно, и новый токен из файла без перезапуска ---
+
+FAKE_NEW = "FAKE-session-renewed-2222-NOT-A-REAL-TOKEN"
 
 
-def test_an_expired_token_replaced_in_the_file_is_used_without_a_restart(
+def invalid_grant(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        400, json={"error": "invalid_grant", "error_description": "Token is not active"}
+    )
+
+
+def sent_token(request: httpx.Request) -> str:
+    """Значение токена из формы обмена — только для сравнения внутри проверки."""
+    form = dict(item.split("=", 1) for item in request.content.decode().split("&"))
+    return form.get("refresh_token", "")
+
+
+def test_a_new_token_in_the_file_after_a_refusal_goes_to_the_next_exchange(
     store: TokenStore,
 ) -> None:
-    """Срок вышел, человек вписал новый токен в файл — обмен идёт по новому.
+    """Брокер отказал — человек вписал новый токен — «Подключиться» обменивает уже его.
 
-    Сессия читает файл один раз; без перечитывания на отказе обмен шёл бы
-    прежним токеном до перезапуска, а плашка окна, читающая тот же файл,
-    уже сказала бы «всё в порядке».
+    Отказ запоминается до «Подключиться» (`B-062`): без него обмен не идёт.
+    После — файл читается заново, без перезапуска программы (B-120).
     """
-    recorder = Recorder(json_reply(200, good_auth()))
-    clock = Clock(START + timedelta(days=91))
+    recorder = Recorder(invalid_grant, json_reply(200, good_auth()))
+    clock = Clock()
 
     async def scenario() -> None:
         async with session(store, recorder, clock) as broker:
-            with pytest.raises(TokenExpired):
+            with pytest.raises(TokenRefused):
                 await broker.access_token()
-            store.save(Secret(FAKE_REFRESH), TokenScope.TRADE, issued_at=clock.now)
+            store.save(Secret(FAKE_NEW), TokenScope.TRADE, issued_at=START - timedelta(days=500))
+            with pytest.raises(TokenRefused):
+                await broker.access_token()
+            assert len(recorder.requests) == 1, "запомненный отказ не удержал повтор"
+            broker.allow_token_retry()
             await broker.access_token()
 
     run(scenario())
-    assert len(recorder.requests) == 1, "новый токен из файла не дошёл до обмена"
+    assert len(recorder.requests) == 2
+    assert sent_token(recorder.requests[0]) == FAKE_REFRESH
+    assert sent_token(recorder.requests[1]) == FAKE_NEW, "обмен пошёл прежним токеном"
 
 
-def test_a_live_token_is_not_reread_from_the_file(store: TokenStore) -> None:
-    """Действующий токен сеанса под ногами не меняется: файл перечитывается только на истёкшем."""
+def test_a_token_is_read_once_while_the_broker_accepts_it(store: TokenStore) -> None:
+    """Принятый токен сеанса под ногами не меняется: файл перечитывается только после отказа."""
     recorder = Recorder(json_reply(200, good_auth()))
     clock = Clock()
 
@@ -1853,29 +1874,36 @@ def test_a_live_token_is_not_reread_from_the_file(store: TokenStore) -> None:
     assert len(recorder.requests) == 1
 
 
-def test_an_expired_exchange_tells_the_listener_before_refusing(store: TokenStore) -> None:
-    """Отказ `TokenExpired` зовёт получателя — плашку окна — до подъёма, один раз на отказ.
+@pytest.mark.parametrize(
+    ("refusal", "kind"),
+    [(invalid_grant, TokenRefused), (json_reply(401, {"error": "unauthorized"}), AuthFailed)],
+    ids=["invalid_grant", "401"],
+)
+def test_the_broker_answer_reaches_the_listener(
+    store: TokenStore, refusal: Callable[[httpx.Request], httpx.Response], kind: type
+) -> None:
+    """Отказ обмена — получателю тем же отказом, удачный обмен — `None`.
 
-    Получатель, упавший сам, отказу не мешает: человек обязан получить
-    `TokenExpired`, а не чужую ошибку.
+    Упавший получатель отказу не мешает: человек получает отказ брокера,
+    а не чужую ошибку.
     """
-    recorder = Recorder(json_reply(200, good_auth()))
+    recorder = Recorder(refusal, json_reply(200, good_auth()))
     clock = Clock()
-    heard: list[str] = []
+    heard: list[object] = []
 
-    def broken() -> None:
+    def broken(_answer: object) -> None:
         raise RuntimeError("получатель упал")
 
     async def scenario() -> None:
-        async with session(store, recorder, clock) as broker:
-            broker.on_token_expired(broken)
-            broker.on_token_expired(lambda: heard.append("истёк"))
-            await broker.access_token()
-            assert heard == [], "получатель позван на действующем токене"
-            clock.advance(days=91)
-            broker.forget_access_token()
-            with pytest.raises(TokenExpired):
+        async with session(store, recorder, clock, attempts=1) as broker:
+            broker.on_token_answer(broken)
+            broker.on_token_answer(heard.append)
+            with pytest.raises(kind):
                 await broker.access_token()
+            broker.allow_token_retry()
+            await broker.access_token()
 
     run(scenario())
-    assert heard == ["истёк"]
+    assert len(heard) == 2, heard
+    assert isinstance(heard[0], kind), heard
+    assert heard[1] is None, "удачный обмен не сказан"

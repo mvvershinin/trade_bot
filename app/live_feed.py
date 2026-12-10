@@ -200,11 +200,11 @@ from app.backfill import Backfiller
 from app.halt import halt_on_unknown_outcome
 from app.live_trading import LiveDesks
 from app.ownership import Split, split_position
-from app.token_watch import CHECK_EVERY_MS, TokenWatch
+from app.token_banner import TokenBanner
 from broker.account import SNAPSHOT_INTERVAL, Account, AccountSnapshot, RawMargin
 from broker.candles import History
 from broker.clock import Verdict
-from broker.errors import BrokerError, OutcomeUnknown, WrongAddress
+from broker.errors import AuthFailed, BrokerError, OutcomeUnknown, WrongAddress
 from broker.margin import MarginBook, MarginPerContract, MarginSource
 from broker.orders import OrdersPage
 from broker.schedule import DailySchedule, Schedule, TradingStatus
@@ -2501,8 +2501,8 @@ class LiveLink:
         self._hours: Schedule | None = None
         #: Слова строки «Счёт у брокера» и последнее удачное чтение (0070).
         self._account_panel = AccountPanel()
-        #: Кого позвать, когда обмен отказал `TokenExpired` (`on_token_expired`).
-        self._token_expired: Callable[[], None] | None = None
+        #: Кому отдавать ответ брокера на обмен токена (`watch_token`).
+        self._token_answer: Callable[[AuthFailed | None], None] | None = None
         #: Боевая сторона — одна на звено: порт собирает по ней бой, а строка
         #: счёта читает её память раздела позиции (`LiveDesks.known`, 0073).
         self._desks = LiveDesks(lambda: self._session, worker, class_code=class_code)
@@ -2548,21 +2548,15 @@ class LiveLink:
         self._exchange = exchange
 
     def watch_token(self) -> None:
-        """Срок токена — плашкой в окне: сейчас, раз в минуту и на отказе обмена.
+        """Отказ брокера по токену — плашкой в окне; удачный обмен её снимает (`B-120`).
 
         Зовёт сборка (`app/main.py::_live_feed`), до первого включения. Файл
-        читается тихо (`TokenStore.expires_at`): без сети, без значения токена,
-        без правки прав — то есть шапке класса «токен не трогается, пока связь
-        не попросили» это не противоречит: сессия по-прежнему не строится.
-
-        Когда спрашивать, решает порт (`HistoryPort.watch_token`, таймер),
-        а отказ обмена `TokenExpired` зовёт ту же проверку сразу: сессии она
-        передаётся при сборке (`_build`) — тем же приёмом, что
-        `deliver_funds_to`, потому что до первого включения сессии нет.
+        с токеном здесь не читается: плашку ставит только ответ брокера на обмен
+        (`BrokerSession.on_token_answer`). Сессии получатель передаётся при её
+        сборке (`_build`) — тем же приёмом, что `deliver_funds_to`: до первого
+        включения сессии нет.
         """
-        watch = TokenWatch(self._userdata, self._port.show_token)
-        self._token_expired = watch.check
-        self._port.watch_token(watch.check, CHECK_EVERY_MS)
+        self._token_answer = TokenBanner(self._port.show_token).heard
 
     @property
     def session(self) -> BrokerSession | None:
@@ -2703,8 +2697,8 @@ class LiveLink:
             # Имя каталога проверяет `TokenStore` (решение 0003); файл
             # на этом шаге ещё не читается.
             self._session = BrokerSession(TokenStore(self._userdata))
-            if self._token_expired is not None:
-                self._session.on_token_expired(self._token_expired)
+            if self._token_answer is not None:
+                self._session.on_token_answer(self._token_answer)
         # Есть ли файл, какие права, тот ли формат. Отказ — ответ на нажатие;
         # успех сессия запоминает, и при подключении второго чтения не будет.
         stored = self._session.stored()

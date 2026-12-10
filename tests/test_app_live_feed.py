@@ -1387,11 +1387,8 @@ class FakePort:
         #: Настройки порта (`HistoryPort.values`): звено читает отсюда порог
         #: сторожа отставания потока (`LiveLink._lag_after`).
         self.values = Settings()
-        #: Проверка срока токена и её период (`HistoryPort.watch_token`).
-        self.token_checks: list[tuple[Callable[[], None], int]] = []
-        #: Сказанное окну о сроке токена (`HistoryPort.show_token`).
-        self.tokens: list[tuple[str, bool]] = []
-        self.check_at_once = True
+        #: Сказанное окну об отказе брокера по токену (`HistoryPort.show_token`).
+        self.tokens: list[str] = []
 
     def note(self, event: str, reason: str, level: DecisionLevel = DecisionLevel.INFO) -> None:
         self.notes.append((event, reason, level))
@@ -1436,18 +1433,8 @@ class FakePort:
     def attach_live(self, desks: object) -> None:
         self.desks = desks
 
-    def watch_token(self, check: Callable[[], None], every_ms: int) -> None:
-        """Как настоящий порт: первая проверка сразу; таймер — только записан.
-
-        `check_at_once = False` — без первой проверки: так проверка видит,
-        что окно услышало отказ обмена от самой сессии, а не от запуска.
-        """
-        self.token_checks.append((check, every_ms))
-        if self.check_at_once:
-            check()
-
-    def show_token(self, text: str, expired: bool) -> None:
-        self.tokens.append((text, expired))
+    def show_token(self, text: str) -> None:
+        self.tokens.append(text)
 
     def account_read(self, account: str, funds: object) -> None:
         self.accounts.append((account, funds))
@@ -2256,15 +2243,15 @@ def test_the_stream_flag_presses_the_same_button_as_the_window(
     )
 
 
-def test_the_assembly_checks_the_token_at_start_and_sets_the_minute_timer(
+def test_the_assembly_says_nothing_about_the_token_before_the_broker_answers(
     tmp_path: pathlib.Path, foreign_loggers_clean: None
 ) -> None:
-    """`_live_feed` (сборка программы) проверяет срок сразу и ставит таймер на минуту.
+    """Сборка (`_live_feed`) о токене до ответа брокера не говорит ничего (B-120).
 
-    Стережёт «написано, но не вызывается»: проверка срока жила в `broker/`
-    с первых дней и нигде не звалась — токен заказчика истёк молча.
+    Файл с токеном, где дата выпуска давно прошла, при запуске не читается
+    и плашки не даёт: прежняя плашка «истёк» по дате из файла врала бы, если
+    дата неверна, — а решает ответ брокера на обмен.
     """
-    from app.token_watch import CHECK_EVERY_MS
     from broker.secret import Secret
     from broker.token_store import TokenStore
     from broker.tokens import TokenScope
@@ -2272,20 +2259,15 @@ def test_the_assembly_checks_the_token_at_start_and_sets_the_minute_timer(
     userdata = tmp_path / "userdata"
     TokenStore(userdata).save(
         Secret("FAKE-assembly-5e2d-NOT-A-REAL-TOKEN"), TokenScope.TRADE,
-        issued_at=datetime.now(timezone.utc) - timedelta(days=91),
+        issued_at=datetime.now(timezone.utc) - timedelta(days=400),
     )
     port: Any = FakePort()
     worker: Any = FakeWorker()
 
     _live_feed(port, worker, userdata, Settings(), _arguments([]))
 
-    assert [every for _, every in port.token_checks] == [CHECK_EVERY_MS], (
-        "проверка срока не поставлена на таймер"
-    )
-    assert len(port.tokens) == 1, "при запуске окну ничего не сказано"
-    text, expired = port.tokens[0]
-    assert expired and "истёк" in text, text
-    assert port.commands == [], "проверка срока нажала «Подключиться» за человека"
+    assert port.tokens == [], "окну сказано о токене до ответа брокера"
+    assert port.commands == [], "сборка нажала «Подключиться» за человека"
 
 
 def test_a_verbose_log_does_not_carry_the_handshake_token(
@@ -2437,8 +2419,8 @@ def quiet_session(monkeypatch) -> None:
         def after_commands(self, listener: object) -> None:
             """Опрос счёта после команд (0070); дублёр команд не подаёт."""
 
-        def on_token_expired(self, listener: object) -> None:
-            """Плашка срока на отказе обмена; дублёр токен не обменивает."""
+        def on_token_answer(self, listener: object) -> None:
+            """Плашка отказа брокера по токену; дублёр токен не обменивает."""
 
     monkeypatch.setattr(live_feed, "BrokerSession", Session)
 

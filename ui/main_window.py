@@ -569,9 +569,9 @@ class MainWindow(QMainWindow):
     #: по тому же доводу, что `_loading`: строка неизменяемая, а сборка окна
     #: стоит на пределе длины.
     _missing_data: str = ""
-    #: Плашка о сроке токена (`show_token_notice`): текст и «истёк ли».
+    #: Плашка об отказе брокера по токену (`show_token_notice`); пусто — нет.
     #: У класса — по тому же доводу, что `_missing_data`.
-    _token_notice: tuple[str, bool] = ("", False)
+    _token_notice: str = ""
     #: Открытый вопрос владельцу по отказу боя (`_ask_owner`). `None` — не открыт.
     #: У класса — по тому же доводу, что `_missing_data`.
     _question_box: QMessageBox | None = None
@@ -1076,28 +1076,23 @@ class MainWindow(QMainWindow):
         else:
             self.data_banner.hide_text()
 
-    def show_token_notice(self, text: str, expired: bool) -> None:
-        """Плашка о сроке токена брокера: текст готовый, окно его не сочиняет.
+    def show_token_notice(self, text: str) -> None:
+        """Плашка «брокер не принял токен»: текст готовый, окно его не сочиняет.
 
-        Срок и фразу считает `broker/` (`tokens.expiry_notice`), когда
-        спрашивать — `app/token_watch.py`: при запуске до «Подключиться»,
-        раз в минуту и сразу на отказе обмена. Пустая строка — плашки нет.
-        Истёк — `danger`, кончается — `warning`; других решений окно здесь
-        не принимает. Крестика нет: снять плашку может только новый токен.
+        Текст — ответ брокера на обмен токена и что делать (`app/token_banner.py`,
+        `B-120`); пустая строка — плашки нет: обмен прошёл. Всегда `danger`:
+        с отвергнутым токеном брокер не примет ни одного запроса. Крестика нет:
+        снять плашку может только удачный обмен.
 
-        До 08.12.2026 плашку рисовало окно само по `RobotState.token_days_left`
-        со своим порогом в десять дней и своим текстом — а поле не заполнял
-        никто, и токен заказчика истёк молча.
+        Плашки по дате в файле больше нет (решение владельца 10.12.2026): дата
+        бывает неверной, и плашка «истёк» или «осталось N дней» тогда врала бы.
         """
-        self._token_notice = (text, expired)
+        self._token_notice = text
         self._paint_token()
 
     def _paint_token(self) -> None:
-        text, expired = self._token_notice
-        if text:
-            self.token_banner.show_text(
-                text, self.theme.danger if expired else self.theme.warning
-            )
+        if self._token_notice:
+            self.token_banner.show_text(self._token_notice, self.theme.danger)
         else:
             self.token_banner.hide_text()
 

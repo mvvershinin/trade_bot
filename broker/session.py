@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any, Callable, Final, Mapping
 from uuid import UUID, uuid4
 
@@ -55,7 +56,6 @@ from broker.errors import (
     ReadOnlyToken,
     ServerFailure,
     Timeout,
-    TokenExpired,
     TokenRefused,
     UnexpectedAnswer,
     WrongAddress,
@@ -90,7 +90,6 @@ from broker.tokens import (
     ACCESS_REFRESH_MARGIN,
     AccessToken,
     RefreshToken,
-    TokenNotice,
     now_utc,
 )
 
@@ -535,8 +534,8 @@ class BrokerSession:
         self._refused: tuple[str, str] | None = None
         #: Кого позвать после каждой команды брокеру (`after_commands`).
         self._after_command: list[Callable[[], None]] = []
-        #: Кого позвать, когда обмен отказал `TokenExpired` (`on_token_expired`).
-        self._on_expired: list[Callable[[], None]] = []
+        #: Кого позвать с исходом обмена токена (`on_token_answer`).
+        self._token_heard: list[Callable[[AuthFailed | None], None]] = []
 
     # --- жизненный цикл ---
 
@@ -553,14 +552,16 @@ class BrokerSession:
         """Позвать получателей `after_commands`; упавший — в лог, команде не мешает."""
         _call_each(self._after_command, "после команды")
 
-    def on_token_expired(self, listener: Callable[[], None]) -> None:
-        """Звать `listener`, когда обмен отказал: срок токена вышел (`TokenExpired`).
+    def on_token_answer(self, listener: Callable[[AuthFailed | None], None]) -> None:
+        """Звать `listener` с ответом брокера на каждый обмен токена.
 
-        Зачем: плашка окна о сроке токена (`app/token_watch.py`) перечитывает
-        файл сразу, а не на следующем круге своего таймера. Получатель обязан
-        вернуться немедленно; его исключение в отказ не идёт — только в лог.
+        Отказ (`AuthFailed`, в том числе `TokenRefused`) — им; обмен прошёл —
+        `None`. Зачем: плашка окна (`app/token_banner.py`) говорит отказ
+        брокера над графиком и снимает его на первом удачном обмене — годен ли
+        токен, решает брокер, а не дата в файле (`B-120`). Получатель обязан
+        вернуться немедленно; его исключение в обмен не идёт — только в лог.
         """
-        self._on_expired.append(listener)
+        self._token_heard.append(listener)
 
     async def __aenter__(self) -> "BrokerSession":
         return self
@@ -575,17 +576,18 @@ class BrokerSession:
     # --- токен ---
 
     def stored(self) -> StoredToken:
-        """Токен из файла. Читается один раз за сеанс."""
+        """Токен из файла. Читается один раз за сеанс — и заново после отказа брокера.
+
+        После отказа (`_token_refused`) прочитанное забывается: человек впишет
+        в файл новый токен, и следующий обмен («Подключиться») пойдёт уже с ним,
+        без перезапуска программы.
+        """
         if self._stored is None:
             self._stored = self._store.load()
         return self._stored
 
     def cabinet_token(self) -> RefreshToken:
         return self.stored().token
-
-    def token_notice(self) -> TokenNotice:
-        """Обратный отсчёт до конца срока токена и предупреждение за 10 дней."""
-        return self.cabinet_token().notice(self._clock())
 
     def can_trade(self) -> bool:
         return self.cabinet_token().scope.can_trade
@@ -613,8 +615,8 @@ class BrokerSession:
             однажды за сеанс (`D-175`). Пишущий путь перечитывает всегда:
             подмена файла на токен для чтения отнимает торговлю на следующей
             же команде, а не после перезапуска. Проверка прав — по тому, что
-            лежит в файле сейчас. Токен сеанса меняется, когда срок прежнего
-            вышел (`_unexpired_token`): обмен идёт уже токеном из файла, и это
+            лежит в файле сейчас. Токен сеанса меняется, когда брокер отказал
+            прежнему (`_token_refused`): обмен идёт уже токеном из файла, и это
             может быть токен другого счёта — исполнитель поэтому сверяет номер
             договора портфеля при каждом чтении позиции (B-119).
         """
@@ -630,6 +632,8 @@ class BrokerSession:
         Единственный способ снять запомненный отказ `invalid_grant`. Зовёт его
         только действие человека (`app/live_feed.LiveLink.switch`), а не цикл
         переподключения: повтор того же токена без изменений даёт тот же отказ.
+        Файл с токеном после отказа уже забыт (`_token_refused`), поэтому
+        новый токен, вписанный туда, идёт на этот обмен без перезапуска.
         """
         self._refused = None
 
@@ -667,41 +671,40 @@ class BrokerSession:
                     description, f"{technical}; повтор без запроса — обмен уже отклонён"
                 )
             try:
-                return await self._exchange()
-            except TokenRefused as refused:
-                # Запоминается до действия человека: повтор того же токена
-                # получит тот же отказ, а опрос счёта и расписание спрашивали
-                # бы сервис авторизации на каждом круге (`B-062`).
-                self._refused = (refused.description, refused.technical)
+                access = await self._exchange()
+            except AuthFailed as refused:
+                self._token_refused(refused)
                 raise
+            self._tell_token(None)
+            return access
 
-    def _unexpired_token(self) -> RefreshToken:
-        """Токен личного кабинета для обмена; срок вышел — перечитать файл, потом отказ.
+    def _token_refused(self, refused: AuthFailed) -> None:
+        """Брокер не принял токен на обмене: запомнить, забыть файл, сказать.
 
-        Сессия читает файл один раз (`stored`), а токен меняют на ходу: человек
-        выпустил новый и вписал его в файл, не закрывая программу. Без
-        перечитывания обмен шёл бы прежним, просроченным, до перезапуска —
-        а плашка окна (`app/token_watch.py`), читающая тот же файл, уже
-        сказала бы, что всё в порядке. Перечитывается только просроченный:
-        действующий токен сеанса под ногами не меняется.
-
-        Отказ — `TokenExpired`; получатели `on_token_expired` узнают о нём
-        до подъёма.
+        * `invalid_grant` запоминается до действия человека (`B-062`): повтор
+          того же токена получит тот же отказ, а опрос счёта и расписание
+          спрашивали бы сервис авторизации на каждом круге;
+        * прочитанный файл забывается: следующий обмен прочтёт его заново,
+          и новый токен, вписанный туда после отказа, пойдёт к брокеру на ближайшем
+          «Подключиться» без перезапуска. Старый и новый токен программа
+          не сравнивает и ничего о старом не хранит — ни значения, ни отпечатка
+          (правило 7): решает ответ брокера на обмен;
+        * получатели `on_token_answer` узнают отказ — окно показывает его плашкой.
         """
-        token = self.stored().token
-        if not token.expired(self._clock()):
-            return token
+        if isinstance(refused, TokenRefused):
+            self._refused = (refused.description, refused.technical)
         self._stored = None
-        token = self.stored().token
-        if not token.expired(self._clock()):
-            log().info("срок прежнего токена вышел; в файле новый, обмен идёт по нему")
-            return token
-        _call_each(self._on_expired, "об истёкшем токене")
-        raise TokenExpired(f"срок токена вышел {token.expires_at.isoformat()}")
+        self._tell_token(refused)
+
+    def _tell_token(self, refused: AuthFailed | None) -> None:
+        """Ответ брокера на обмен — получателям `on_token_answer`; упавший — в лог."""
+        _call_each([partial(listener, refused) for listener in self._token_heard], "токен")
 
     async def _exchange(self) -> AccessToken:
         """Обменять токен личного кабинета на рабочий."""
-        token = self._unexpired_token()
+        # Срок по дате из файла не проверяется (решение владельца 10.12.2026,
+        # `B-120`): токен идёт к брокеру всегда, годен ли он — его ответ.
+        token = self.stored().token
 
         # Значение достаётся в отдельную короткую переменную, а не подставляется
         # выражением прямо в словарь: имя поля рядом с длинным выражением —

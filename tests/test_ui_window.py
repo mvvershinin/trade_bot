@@ -585,9 +585,9 @@ def test_theme_change_repaints_what_is_already_on_screen(window, qapp) -> None:
 
     from ui.theme import DARK, LIGHT
 
-    window.port.token_changed.emit("Токен брокера действует ещё 6 дней.", False)
+    window.port.token_changed.emit("Брокер не принял токен: токен не действует.")
     assert window.token_banner.isVisibleTo(window)
-    assert LIGHT.warning in window.token_banner.styleSheet()
+    assert LIGHT.danger in window.token_banner.styleSheet()
 
     original = QPalette(qapp.palette())
     try:
@@ -597,7 +597,7 @@ def test_theme_change_repaints_what_is_already_on_screen(window, qapp) -> None:
         qapp.processEvents()
 
         assert window.theme.dark, "смена темы не перехвачена"
-        assert DARK.warning in window.token_banner.styleSheet(), (
+        assert DARK.danger in window.token_banner.styleSheet(), (
             "плашка осталась в цветах прежней темы"
         )
     finally:
@@ -613,31 +613,25 @@ def test_read_only_token_blocks_start_with_explanation(window) -> None:
     assert "только на чтение" in window.start_action.toolTip()
 
 
-def test_expiring_token_is_shouted_not_whispered(window) -> None:
-    """Сигнал порта о сроке токена — плашкой над графиком, текстом порта как есть.
+def test_a_refused_token_is_shouted_not_whispered(window) -> None:
+    """Отказ брокера по токену — красной плашкой над графиком, текстом порта как есть.
 
-    Стережёт проводку `token_changed` → `show_token_notice` и цвет по «истёк ли»:
-    до 08.12.2026 плашка ждала поля `RobotState`, которого не заполнял никто,
-    и токен заказчика истёк молча.
+    Стережёт проводку `token_changed` → `show_token_notice` (B-120): до неё
+    отказ брокера жил строкой журнала, и робот заказчика стоял молча. Снимок
+    состояния плашку не смывает, пустой текст — снимает.
     """
     from ui.theme import LIGHT
 
-    warning = "Токен брокера действует ещё 6 дней — до 03.12.2026 08:30 МСК."
-    window.port.token_changed.emit(warning, False)
-    assert window.token_banner.isVisibleTo(window), "предупреждение о сроке не показано"
-    assert window.token_banner.text() == warning, "окно переписало текст порта"
-    assert LIGHT.warning in window.token_banner.styleSheet()
+    refused = "Брокер не принял токен: токен не действует — срок истёк или токен отозван."
+    window.port.token_changed.emit(refused)
+    assert window.token_banner.isVisibleTo(window), "отказ брокера не показан"
+    assert window.token_banner.text() == refused, "окно переписало текст порта"
+    assert LIGHT.danger in window.token_banner.styleSheet(), "отказ брокера не красный"
 
-    expired = "Срок токена брокера истёк 03.12.2026 08:30 МСК — робот не может торговать."
-    window.port.token_changed.emit(expired, True)
-    assert window.token_banner.text() == expired
-    assert LIGHT.danger in window.token_banner.styleSheet(), "истёкший токен не красный"
-
-    # Плашку не смывает снимок состояния: срок едет своим сигналом.
     window.apply_state(synthetic.state())
-    assert window.token_banner.isVisibleTo(window), "снимок состояния снял плашку срока"
+    assert window.token_banner.isVisibleTo(window), "снимок состояния снял плашку"
 
-    window.port.token_changed.emit("", False)
+    window.port.token_changed.emit("")
     assert not window.token_banner.isVisibleTo(window), "пустой текст плашку не снял"
 
 

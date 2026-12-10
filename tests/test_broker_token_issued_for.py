@@ -303,15 +303,17 @@ def test_the_payload_reaches_neither_the_log_nor_exceptions(
     """Стережёт правило 7: из нагрузки JWT наружу выходит только `azp`.
 
     Проверяются лог (DEBUG) на загрузке с расхождением и на обмене, строка
-    человеку, и отказ файла, поднятый **после** разбора токена (испорченная
-    дата выпуска): его трассировка с переменными кадров — там, где разобранная
-    нагрузка осталась бы, держи её `_build` в своей переменной.
+    человеку, и отказ файла, поднятый **после** разбора токена (клиент
+    в токене незнаком, тип в файле не указан): его трассировка с переменными
+    кадров — там, где разобранная нагрузка осталась бы, держи её `_build`
+    в своей переменной. До 10.12.2026 этот отказ давала испорченная дата
+    выпуска; дата больше ни на что не влияет (решение 0074).
     """
     store = token_file(tmp_path, fake_jwt(READ), WRITE)
     exchanged_form(store)
     notice = store.load().scope_notice or ""
 
-    broken = token_file(tmp_path / "other", fake_jwt(READ), WRITE, issued="испорчено")
+    broken = token_file(tmp_path / "other", fake_jwt("unknown-client"), "какой-то")
     with pytest.raises(TokenFileError) as caught:
         broken.load()
 

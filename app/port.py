@@ -1267,9 +1267,6 @@ class HistoryPort(TerminalPort):
     #: «Считается на: …» последнего прогона по склейке (B-069) — в шапку
     #: отчёта и в «Отчёты». Пусто — прогон одним рядом.
     _basis: str = ""
-    #: Таймер проверки срока токена (`watch_token`). `None` — не проведена.
-    #: У класса — по тому же доводу, что `_context`.
-    _token_timer: QTimer | None = None
 
     def __init__(
         self,
@@ -1495,21 +1492,12 @@ class HistoryPort(TerminalPort):
         self._live.desks = desks
         self._publish_live()
 
-    def watch_token(self, check: Callable[[], None], every_ms: int) -> None:
-        """Проверка срока токена: сейчас и дальше по таймеру. Зовётся при сборке.
+    def show_token(self, text: str) -> None:
+        """Отказ брокера по токену — плашкой в окно; пустой текст — снять (`token_changed`).
 
-        Порт решает **когда** (таймер живёт и умирает с ним), сборка — **чем**
-        (`app/token_watch.py`). Первая проверка — сразу: плашка об истёкшем
-        токене обязана стоять до «Подключиться», а не через минуту.
+        Текст готовый (`app/token_banner.py`): что ответил брокер и что делать.
         """
-        self._token_timer = QTimer(self)
-        self._token_timer.timeout.connect(check)
-        self._token_timer.start(every_ms)
-        check()
-
-    def show_token(self, text: str, expired: bool) -> None:
-        """Плашка о сроке токена брокера в окно; пустой текст — снять (`token_changed`)."""
-        self._send(self.token_changed, text, expired)
+        self._send(self.token_changed, text)
 
     def start_from_zero(self) -> None:
         """Ответ «Начать с нуля» на любой из двух вопросов окна (решение 0073, ответы 1, 4).
@@ -4010,9 +3998,6 @@ class HistoryPort(TerminalPort):
         # в окно, которого уже нет.
         if self._stuck.timer is not None:
             self._stuck.timer.stop()
-        # Проверка срока токена — по той же причине: плашка в окно, которого нет.
-        if self._token_timer is not None:
-            self._token_timer.stop()
         # Отложенный прогон закрывающейся программе не нужен.
         self._history.after_load = ""
         if self._history.term.daily is not None:
