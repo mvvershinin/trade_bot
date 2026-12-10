@@ -45,6 +45,7 @@ os.environ.setdefault("QT_API", "pyside6")  # до первого импорта
 
 from app.fact import FactDesk, FactPosition, FactRequest, LiveStatus, signed_position
 from app.live_trading import LiveDesk, LiveDesks
+from app.ownership import AdoptAsk, Unsplit
 from app.port import HistoryPort
 from backtest import HistoryRun
 from broker.secret import Secret
@@ -53,7 +54,16 @@ from broker.throttle import Throttle
 from broker.token_store import TokenStore
 from broker.tokens import TokenScope
 from engine import AccountFunds, ExitReason, Fill, fixed_level
-from market import MSK, Candle, CandleStore, DecisionLevel, MarketWorker, PriceBand, Source
+from market import (
+    MSK,
+    Candle,
+    CandleStore,
+    DecisionLevel,
+    MarketWorker,
+    PriceBand,
+    RobotHolding,
+    Source,
+)
 from market.commands import (
     BrokerCommand,
     BrokerExecution,
@@ -444,6 +454,12 @@ class _Spy:
         self.opened.append(desk)
         return desk
 
+    def start_from_zero(self, unsplit: Unsplit | AdoptAsk) -> str:
+        return self.real.start_from_zero(unsplit)
+
+    def confirm_adoption(self, ask: AdoptAsk) -> str:
+        return self.real.confirm_adoption(ask)
+
 
 @pytest.fixture
 def broker(monkeypatch: pytest.MonkeyPatch) -> FakeBroker:
@@ -547,23 +563,67 @@ def test_fact_deals_equal_forecast_deals_on_an_ideal_broker(
 # --------------------------------------------------------------- отказы включения
 
 
-def test_live_adopts_a_short_at_the_broker_with_a_take_from_its_average(
+#: Ключ входа робота прошлого запуска в журнале команд (решение 0073).
+ROBOT_ENTRY = "00000000-0000-4000-8000-0000000000e1"
+
+
+def _robot_short(broker: FakeBroker, price: float) -> Callable[[MarketWorker], Awaitable[None]]:
+    """Журнал прошлого запуска: вход робота в шорт 1 исполнен по `price` (0073).
+
+    Позиция у брокера — робота, только если журнал команд это знает.
+    """
+
+    async def plant(worker: MarketWorker) -> None:
+        def write(store: CandleStore) -> None:
+            run = store.open_journal_session(
+                SessionRecord(RunOrigin.LIVE, symbol=SYMBOL), now=DAY.replace(hour=8)
+            )
+            store.record_broker_command(run.id, BrokerCommand(
+                client_order_id=ROBOT_ENTRY, action=CommandAction.CREATE,
+                order_id="open:short:прошлый", symbol=SYMBOL, side=CommandSide.SELL,
+                volume=1, price=price, account=broker.account,
+            ))
+            store.set_broker_command_status(ROBOT_ENTRY, CommandStatus.FILLED)
+            store.record_broker_execution(BrokerExecution(
+                execution_id="E-robot-entry", client_order_id=ROBOT_ENTRY, volume=1,
+                price=price, at=DAY.replace(hour=8, minute=5), commission=None,
+            ))
+
+        await worker.call(write)
+
+    return plant
+
+
+def test_live_adopts_the_robots_short_at_the_broker_with_a_take_from_its_average(
     loop, tmp_path: pathlib.Path, broker: FakeBroker
 ) -> None:
-    """Стережёт 0070: «Включить бой» при шорте 1 у брокера — подхват, а не отказ.
+    """Стережёт 0070 и 0073: шорт 1 робота прошлого запуска у брокера — подхват, а не отказ.
 
-    Шорт открыт мимо программы по 249 650. Бой включён, позиция «факта» —
-    шорт 1 по средней брокера, и на первой закрытой свече у брокера одна
-    лимитная покупка — тейк движка от этой средней на сетке шага. Окно
-    с 09:00: свеча 09:15 в окне, вне окна движок закрыл бы позицию сам.
+    Вход робота в шорт по 249 650 есть в журнале команд, у брокера ровно этот
+    шорт. Бой включён, позиция «факта» — шорт 1 по средней брокера, и на
+    первой закрытой свече у брокера одна лимитная покупка — тейк движка
+    от этой средней на сетке шага. Окно с 09:00: свеча 09:15 в окне.
     """
     values = dataclasses.replace(FIXED_TAKE, window_start=time(9, 0))
 
     async def go() -> tuple[LiveStatus, Takes, str]:
-        bench, session = await _bench(tmp_path, broker, values)
+        bench, session = await _bench(
+            tmp_path, broker, values, before=_robot_short(broker, 249_650.0)
+        )
         try:
             broker.foreign_trade("2", 1, 249_650.0, ticker=SYMBOL)
             await _connect(bench)
+            # После перезапуска подхват по одному журналу спрашивается (0073,
+            # ответ 4): бой не включён, брокеру ни одной команды.
+            asked = bench.port.live_status()
+            assert not asked.on and "решаете вы" in asked.refused, asked.refused
+            assert not [one for one in broker.commands if one[0] == "create"]
+            said = bench.desks.confirm_adoption(AdoptAsk(
+                broker.account, SYMBOL, -1, RobotHolding(-1, 249_650.0)
+            ))
+            assert "заявок брокеру не было" in said, said
+            bench.port.set_live(True)
+            await bench.port.wait()
             await _ride(bench, LIVE_FROM + timedelta(minutes=16))  # закрытие 09:15
             status = bench.port.live_status()
             return status, _takes(broker), bench.said("Подхвачена позиция у брокера")
@@ -579,36 +639,77 @@ def test_live_adopts_a_short_at_the_broker_with_a_take_from_its_average(
     assert "Шорт 1" in said, said
 
 
-def test_live_refuses_to_adopt_a_position_with_a_foreign_take_at_the_broker(
+def test_live_leaves_a_foreign_short_and_its_take_alone(
     loop, tmp_path: pathlib.Path, broker: FakeBroker
 ) -> None:
-    """Стережёт `/risk` 13.11.2026, п. 1: чужая живая заявка на закрытие — отказ, а не подхват.
+    """Стережёт 0073: шорт не робота и его тейк — только в списке, бой включается.
 
-    Шорт 1 и лимитная покупка, поданная мимо программы (тейк владельца).
-    Подхват поставил бы второй тейк, при касании исполнились бы оба — лонг 1.
-    Бой не включён, брокеру ни одной команды, отказ называет заявку.
+    Шорт 1 открыт мимо программы, журнал команд о нём не знает; у брокера
+    лимитная покупка не робота (её тейк). Бой включён без позиции: робот
+    шорт не подхватывает и не закрывает, чужую заявку не снимает, а строкой
+    сверки называет и позицию не робота, и заявку. Прежде (0070, `/risk`
+    13.11 п. 1) это был отказ: подхват поставил бы второй тейк.
     """
     values = dataclasses.replace(FIXED_TAKE, window_start=time(9, 0))
+    owner_key = "00000000-0000-4000-8000-0000000000ff"
 
-    async def go() -> tuple[LiveStatus, str]:
+    async def go() -> tuple[LiveStatus, str, str]:
         bench, session = await _bench(tmp_path, broker, values)
         try:
             broker.foreign_trade("2", 1, 249_650.0, ticker=SYMBOL)
             broker.orders.append(BookOrder(
-                key="00000000-0000-4000-8000-0000000000ff", side="1", order_type="2",
+                key=owner_key, side="1", order_type="2",
                 quantity=1, ticker=SYMBOL, class_code="SPBFUT", price=248_400.0,
                 exchange_id="FAKE-EXCH-OWNER", time_in_force="1",
             ))
             await _connect(bench)
             await _ride(bench, LIVE_FROM + timedelta(minutes=16))
-            return bench.port.live_status(), bench.said("Бой не включён")
+            return (
+                bench.port.live_status(), bench.said("Сверка с брокером"),
+                bench.said("Подхвачена позиция у брокера"),
+            )
         finally:
             await _close(bench, session)
 
-    status, refused = loop.run_until_complete(go())
-    assert not status.on, "бой включён при чужом тейке у брокера"
+    status, reconciled, adopted = loop.run_until_complete(go())
+    assert status.on, (status.refused, status.halted)
+    assert adopted == "", f"подхвачена позиция не робота: {adopted}"
+    assert "не робота — шорт 1" in reconciled, reconciled
+    assert "248400" in reconciled, reconciled
+    owner = broker.order(owner_key)
+    assert owner is not None and owner.live, "чужая заявка снята"
+    assert not [one for one in broker.commands if one[0] == "cancel"], broker.commands
+
+
+def test_a_foreign_short_outside_the_window_is_not_closed(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """B-119, 07.12.2026: шорт не робота вне окна при «Закрывать в конце окна» не закрывается.
+
+    Так и было в бою: «Включить бой» подхватил чужой шорт 9, и первая
+    свеча вне окна 12:00–15:00 его закрыла (−5 175 ₽). Теперь шорт не робота
+    робот не подхватывает: свеча 09:15 вне окна заявок не даёт вовсе.
+    """
+    values = dataclasses.replace(
+        FIXED_TAKE, window_start=time(12, 0), window_end=time(15, 0), close_on_time_end=True
+    )
+
+    async def go() -> tuple[LiveStatus, str]:
+        bench, session = await _bench(tmp_path, broker, values)
+        try:
+            broker.foreign_trade("2", 9, 223_375.0, ticker=SYMBOL)
+            await _connect(bench)
+            await _ride(bench, LIVE_FROM + timedelta(minutes=16))  # закрытие 09:15
+            return bench.port.live_status(), bench.said("Сверка с брокером")
+        finally:
+            await _close(bench, session)
+
+    status, reconciled = loop.run_until_complete(go())
+    assert status.on and not status.halted, (status.refused, status.halted)
+    assert status.position is None, status.position
     assert not [one for one in broker.commands if one[0] == "create"], broker.commands
-    assert "не робота" in refused and "248400" in refused, refused
+    assert broker.position(SYMBOL) == -9
+    assert "не робота — шорт 9" in reconciled, reconciled
 
 
 def test_live_is_refused_with_an_unsettled_command(
@@ -728,7 +829,8 @@ def test_an_executor_halt_reaches_the_robot_halt_in_its_words(
     вида «состояние счёта» с **текстом исполнителя** — в окне и в таблице
     `robot_halt` (переживает перезапуск). Новых заявок робот не подаёт.
     «Возобновить» пересобирает исполнитель **после сверки** (С3): чужой лонг
-    у брокера остался — бой подхватывает его (0070), и это сказано словами.
+    у брокера остался — бой его **не** подхватывает (0073), а называет
+    позицией не робота.
     """
 
     async def go() -> tuple[str, list[str], int, str]:
@@ -744,7 +846,8 @@ def test_an_executor_halt_reaches_the_robot_halt_in_its_words(
             halted = bench.port.halted
             bench.port.resume()
             await bench.port.wait()
-            return halted, stored, sent, bench.said("Подхвачена позиция у брокера")
+            adopted = bench.said("Подхвачена позиция у брокера")
+            return halted, stored, sent, bench.said("Сверка с брокером") + adopted
         finally:
             await _close(bench, session)
 
@@ -753,7 +856,8 @@ def test_an_executor_halt_reaches_the_robot_halt_in_its_words(
     assert words in halted, halted
     assert any(words in reason for reason in stored), stored
     assert sent == 0
-    assert "Лонг 1" in after_resume, after_resume
+    assert "не робота — лонг 1" in after_resume, after_resume
+    assert "Подхвачена" not in after_resume, after_resume
 
 
 def test_after_a_restart_on_a_take_day_neither_engine_enters(
@@ -1432,15 +1536,16 @@ def test_a_fill_not_yet_given_to_the_engine_is_the_position_left_at_the_broker(
         assert "лонг 1" in off, off
 
 
-def test_after_close_everything_the_left_position_shows_no_take(
+def test_after_a_mismatch_the_left_position_shows_no_take_of_another_position(
     loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """N3: «закрыть всё» сняло тейк, закрывающая не подана (К2) — уровня у позиции нет.
+    """N3 и 0073: сверка встала без заявок — у позиции по брокеру нет чужого уровня.
 
     За обрыв потока статусов у брокера прошла чужая покупка; после связи
-    сверка видит лонг 2 против лонга 1, снимает тейк и встаёт. Стережёт:
-    окно показывает лонг 2 по брокеру без уровня тейка, с пометкой «на момент
-    остановки»; тейка у брокера нет.
+    сверка видит лонг 2 против лонга 1 и встаёт, ничего не снимая (0073):
+    тейк робота под лонг 1 жив. Стережёт: окно показывает лонг 2 по брокеру
+    без уровня тейка (тейк стоит не под эту позицию), с пометкой «на момент
+    остановки».
     """
     from tests.test_app_live_ride import _fast_reconnect, _relink
 
@@ -1465,7 +1570,7 @@ def test_after_close_everything_the_left_position_shows_no_take(
 
     status = loop.run_until_complete(go())
     assert status.halted, "сверка не остановила бой — проверять нечего"
-    assert _takes(broker) == [], "тейк у брокера жив — сценарий не тот"
+    assert _takes(broker) != [], "тейк робота у брокера снят — 0073 этого не позволяет"
     assert status.position is not None and status.position.signed == 2, status.position
     assert status.position.take_level is None, "окно показывает тейк, которого у брокера нет"
     assert "на момент остановки" in status.position_note, status.position_note
@@ -1871,11 +1976,13 @@ def test_off_pressed_during_the_enable_check_does_not_turn_the_live_on(
 def test_a_refusal_with_a_fresh_position_updates_the_remembered_one(
     loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """З5: бой выключен при лонге 1; за это время у брокера лонг 2 — новый отказ обновляет окно.
+    """З5 и 0073: бой выключен при лонге 1; у брокера стал лонг 2 — окно не держит прежний.
 
     Отказ включения прочитал у брокера свежую позицию: запомненная «лонг 1
-    с тейком» уже неправда. Стережёт: окно — лонг 2 без уровня, с пометкой
-    «при попытке включить бой».
+    с тейком» уже неправда. Чья вторая единица, не разобрать (журнал знает
+    лонг 1 робота), — отказ «не разобрать», и позиции робота у окна нет
+    вовсе: ни прежнего лонга 1 с тейком, ни лонга 2 брокера, названного
+    позицией робота (`/review` B-119, 5).
     """
     monkeypatch.delitem(_SPIKES, ENTRY_SPIKE)
 
@@ -1894,12 +2001,11 @@ def test_a_refusal_with_a_fresh_position_updates_the_remembered_one(
             await _close(bench, session)
 
     status = loop.run_until_complete(go())
-    assert "лонг 2" in status.refused, status.refused
-    assert status.position is not None and status.position.signed == 2, status.position
-    assert status.position.take_level is None
-    assert "при попытке включить бой" in status.position_note, status.position_note
-    # Слова о тейке — тоже не от прежней позиции: за лонг 2 тейк не известен.
-    assert "неизвестно" in status.take_note and "жив —" not in status.take_note, status.take_note
+    assert "лонг 2" in status.refused and "лонг 1" in status.refused, status.refused
+    assert "не знает" in status.refused, status.refused
+    assert status.position is None, status.position
+    # Слова о тейке — тоже не от прежней позиции: позиции робота у окна нет.
+    assert "жив —" not in status.take_note, status.take_note
 
 
 def test_cancelling_an_off_passes_the_same_gates_as_turning_on(

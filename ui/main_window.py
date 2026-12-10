@@ -38,6 +38,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QSignalBlocker, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -141,8 +142,6 @@ RECENT_HINT = (
     "Снять отрезок прогона на истории и снова показывать последние дни "
     "вместе с живыми свечами. Включение боя снимает его само."
 )
-TOKEN_WARNING_DAYS = 10
-
 #: Подсказка пункта «Загрузить историю…» в обычном виде.
 HISTORY_HINT = (
     "Скачать свечи с Московской биржи и положить их в базу программы. "
@@ -570,6 +569,12 @@ class MainWindow(QMainWindow):
     #: по тому же доводу, что `_loading`: строка неизменяемая, а сборка окна
     #: стоит на пределе длины.
     _missing_data: str = ""
+    #: Плашка о сроке токена (`show_token_notice`): текст и «истёк ли».
+    #: У класса — по тому же доводу, что `_missing_data`.
+    _token_notice: tuple[str, bool] = ("", False)
+    #: Открытый вопрос владельцу по отказу боя (`_ask_owner`). `None` — не открыт.
+    #: У класса — по тому же доводу, что `_missing_data`.
+    _question_box: QMessageBox | None = None
     #: Последний снимок боя (`TerminalPort.live_changed`). `None` — порт ещё
     #: не ответил. У класса — по тому же доводу, что `_loading`.
     _live: LiveView | None = None
@@ -987,6 +992,9 @@ class MainWindow(QMainWindow):
         port.settings_refused.connect(self._on_settings_refused)
         port.backtest_refused.connect(self.show_backtest_refusal)
         port.stuck_changed.connect(self.show_stuck)
+        port.token_changed.connect(self.show_token_notice)
+        port.zero_asked.connect(self.ask_start_from_zero)
+        port.adopt_asked.connect(self.ask_adoption)
         port.busy_changed.connect(self._on_busy)
         port.progress_changed.connect(self._on_progress)
         port.backtest_options_ready.connect(self.show_backtest_dialog)
@@ -1042,6 +1050,7 @@ class MainWindow(QMainWindow):
         self.status_panel.apply_state(self._state)
         self._update_banners(self._state)
         self._paint_missing_data()
+        self._paint_token()
         self._mirror_live(self._live)
 
     def show_missing_data(self, text: str) -> None:
@@ -1066,6 +1075,31 @@ class MainWindow(QMainWindow):
             self.data_banner.show_text(self._missing_data, self.theme.warning)
         else:
             self.data_banner.hide_text()
+
+    def show_token_notice(self, text: str, expired: bool) -> None:
+        """Плашка о сроке токена брокера: текст готовый, окно его не сочиняет.
+
+        Срок и фразу считает `broker/` (`tokens.expiry_notice`), когда
+        спрашивать — `app/token_watch.py`: при запуске до «Подключиться»,
+        раз в минуту и сразу на отказе обмена. Пустая строка — плашки нет.
+        Истёк — `danger`, кончается — `warning`; других решений окно здесь
+        не принимает. Крестика нет: снять плашку может только новый токен.
+
+        До 08.12.2026 плашку рисовало окно само по `RobotState.token_days_left`
+        со своим порогом в десять дней и своим текстом — а поле не заполнял
+        никто, и токен заказчика истёк молча.
+        """
+        self._token_notice = (text, expired)
+        self._paint_token()
+
+    def _paint_token(self) -> None:
+        text, expired = self._token_notice
+        if text:
+            self.token_banner.show_text(
+                text, self.theme.danger if expired else self.theme.warning
+            )
+        else:
+            self.token_banner.hide_text()
 
     def apply_state(self, state: RobotState) -> None:
         """Показать состояние робота. Ничего не вычисляет — только отображает."""
@@ -1135,23 +1169,6 @@ class MainWindow(QMainWindow):
         # видимая там, где нажатие ничего не делает, — обещание, которого
         # программа не выполнит.
         self.resume_action.setVisible(bool(state.halt_causes))
-
-        if state.token_days_left is not None and state.token_days_left <= TOKEN_WARNING_DAYS:
-            days = state.token_days_left
-            if days <= 0:
-                self.token_banner.show_text(
-                    "Токен брокера истёк. Робот не сможет подавать заявки, "
-                    "пока вы не получите новый токен в кабинете брокера.",
-                    self.theme.danger,
-                )
-            else:
-                self.token_banner.show_text(
-                    f"Токен брокера истекает через {days} дн. Получите новый в кабинете "
-                    "брокера заранее: после истечения робот перестанет подавать заявки.",
-                    self.theme.warning,
-                )
-        else:
-            self.token_banner.hide_text()
 
         # Плашка режима молчит, пока показана плашка остановки: вторая говорит
         # про ту же позицию всё то же самое и вдобавок называет причину.
@@ -1485,6 +1502,77 @@ class MainWindow(QMainWindow):
         ):
             return
         self.port.set_live(False)
+
+    def ask_start_from_zero(self, text: str) -> None:
+        """Вопрос «Позиция у брокера не робота — начать с нуля?» (решение 0073, ответ 1).
+
+        Текст с обоими числами готовый — от порта (`Unsplit.question`); окно
+        только спрашивает. «Начать с нуля» — `port.start_from_zero()`,
+        «Отмена» и Esc — ничего: отказ «Бой не включён» остаётся как был.
+        """
+        self._ask_owner(
+            "Начать с нуля?", text, (("Начать с нуля", self.port.start_from_zero),)
+        )
+
+    def ask_adoption(self, text: str) -> None:
+        """Вопрос «вести как позицию робота?» (решение 0073, ответ 4).
+
+        Позиция робота известна только по журналу команд — после перезапуска
+        программы робот берёт её с ответа владельца. Текст с числами — от порта
+        (`AdoptAsk.question`). «Вести как позицию робота» — `confirm_adoption`,
+        «Начать с нуля» — `start_from_zero`, «Отмена» и Esc — ничего.
+        """
+        self._ask_owner("Вести как позицию робота?", text, (
+            ("Вести как позицию робота", self.port.confirm_adoption),
+            ("Начать с нуля", self.port.start_from_zero),
+        ))
+
+    def _ask_owner(
+        self, title: str, text: str, answers: tuple[tuple[str, Callable[[], None]], ...]
+    ) -> None:
+        """Вопрос по отказу боя: ответы порту и «Отмена» — по умолчанию и на Esc.
+
+        «Отмена» по умолчанию: оба других ответа меняют, чья позиция у брокера,
+        и случайный Enter этого делать не должен.
+
+        Без `exec()`: вопрос открывается `open()` и отвечает сигналом. Сигнал
+        порт шлёт изнутри шага корутины (`_open_modal`, `B-026`), а вложенный
+        цикл событий здесь не нужен вовсе — ответа никто не ждёт.
+
+        Вопрос один — последний: новый отказ закрывает прежний вопрос без
+        ответа (порт его уже снял) и открывает свой, а не второе окно поверх.
+        """
+        previous, self._question_box = self._question_box, None
+        if previous is not None:
+            previous.close()
+            previous.deleteLater()
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        buttons = tuple(
+            (box.addButton(label, QMessageBox.ButtonRole.AcceptRole), command)
+            for label, command in answers
+        )
+        cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.setWindowModality(Qt.WindowModality.WindowModal)
+        box.finished.connect(lambda _code: self._owner_answered(box, buttons))
+        self._question_box = box
+        box.open()
+
+    def _owner_answered(
+        self, box: QMessageBox, buttons: tuple[tuple[QAbstractButton, Callable[[], None]], ...]
+    ) -> None:
+        """Ответ на вопрос: нажатая кнопка — её команда порту; «Отмена» — ничего."""
+        if box is not self._question_box:
+            return  # вопрос закрыт новым: на старый не отвечают
+        self._question_box = None
+        clicked = box.clickedButton()
+        box.deleteLater()
+        for button, command in buttons:
+            if clicked is button:
+                command()
+                return
 
     def request_start(self) -> None:
         """«Старт» — тот же вопрос, что у «Включить бой», и команда порту `start`.

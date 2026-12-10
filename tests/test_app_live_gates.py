@@ -44,6 +44,7 @@ os.environ.setdefault("QT_API", "pyside6")  # до первого импорта
 
 from app.fact import FactDesk, FactRequest, LiveStatus
 from app.live_trading import LiveDesks
+from app.ownership import AdoptAsk, Unsplit
 from app.port import HistoryPort
 from broker.session import BrokerSession
 from broker.throttle import Throttle
@@ -453,6 +454,12 @@ class _Broken:
 
     async def open(self, request: FactRequest) -> FactDesk:
         raise RuntimeError("сборка исполнителя сломалась на проверке")
+
+    def start_from_zero(self, unsplit: Unsplit | AdoptAsk) -> str:
+        return self.real.start_from_zero(unsplit)
+
+    def confirm_adoption(self, ask: AdoptAsk) -> str:
+        return self.real.confirm_adoption(ask)
 
 
 def test_a_crash_while_building_the_executor_is_said_and_releases_the_button(

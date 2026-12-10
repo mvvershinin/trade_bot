@@ -32,7 +32,13 @@ from engine import MSK
 from engine import Position as EnginePosition
 from engine import Side as EngineSide
 from market import CandleStore, MarketWorker
-from market.commands import BrokerCommand, CommandAction, CommandSide
+from market.commands import (
+    BrokerCommand,
+    BrokerExecution,
+    CommandAction,
+    CommandSide,
+    CommandStatus,
+)
 from market.journal import RunOrigin, SessionRecord
 from tests.fake_broker import CANCEL, CREATE, FakeBroker, _unavailable
 from tests.test_app_live_pair import (
@@ -75,6 +81,7 @@ def _journal(broker: FakeBroker) -> Callable[[MarketWorker], Awaitable[None]]:
             run = base.open_journal_session(
                 SessionRecord(RunOrigin.LIVE, symbol=SYMBOL), now=DAY.replace(hour=8)
             )
+            _robot_entry(base, run.id, broker.account)
             for key, account in (
                 (ROBOT_TAKE, broker.account), (OTHER_ACCOUNT_ORDER, "OTHER-ACCOUNT"),
             ):
@@ -87,6 +94,28 @@ def _journal(broker: FakeBroker) -> Callable[[MarketWorker], Awaitable[None]]:
         await worker.call(write)
 
     return plant
+
+
+#: Ключ входа робота прошлого запуска в журнале команд.
+ROBOT_ENTRY = "00000000-0000-4000-8000-00000000e001"
+
+
+def _robot_entry(base: CandleStore, run_id: int, account: str) -> None:
+    """Вход робота прошлого запуска — исполненная команда и её исполнение (0073).
+
+    Лонг 1 у брокера — позиция робота, только если журнал команд это знает:
+    иначе он не робота, и «Закрыть позицию» его не закрывает.
+    """
+    base.record_broker_command(run_id, BrokerCommand(
+        client_order_id=ROBOT_ENTRY, action=CommandAction.CREATE,
+        order_id="open:long:прошлый", symbol=SYMBOL, side=CommandSide.BUY,
+        volume=1, price=250_000.0, account=account,
+    ))
+    base.set_broker_command_status(ROBOT_ENTRY, CommandStatus.FILLED)
+    base.record_broker_execution(BrokerExecution(
+        execution_id="E-entry", client_order_id=ROBOT_ENTRY, volume=1, price=250_000.0,
+        at=DAY.replace(hour=8, minute=5), commission=None,
+    ))
 
 
 async def _at_the_broker(broker: FakeBroker, key: str, price: float) -> None:
@@ -506,3 +535,194 @@ def test_open_position_row_is_priced_by_the_forming_candle_with_commission() -> 
     assert "по текущей" in now.exit_reason and "с комиссией" in now.exit_reason, now
     assert closed.profit_rub == pytest.approx(75.0 - 33.52), closed
     assert now.exit_time is None and now.exit_price is None, now
+
+
+def test_close_without_live_leaves_a_position_that_is_not_the_robots(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """Решение 0073: «Закрыть позицию» без боя не трогает позицию не робота.
+
+    Лонг 1 у брокера открыт мимо программы — журнал команд о нём не знает.
+    Кнопка закрывает только позицию робота: её нет, заявок ноль, лонг 1
+    остаётся, и итог это говорит.
+    """
+
+    async def go() -> tuple[str, int]:
+        bench, session = await _bench(tmp_path, broker, FIXED_TAKE)
+        try:
+            broker.foreign_trade("1", 1, 250_000.0, ticker=SYMBOL)
+            await _connect(bench, live=False)
+            sent = _creates(broker)
+            bench.port.close_position()
+            await bench.port.wait()
+            return bench.said("Закрытие позиции руками"), _creates(broker) - sent
+        finally:
+            await _close(bench, session)
+
+    said, sent = loop.run_until_complete(go())
+    assert sent == 0, said
+    assert broker.position(SYMBOL) == 1, said
+    assert "Позиции робота у брокера нет" in said and "не робота (лонг 1)" in said, said
+
+
+def test_close_without_live_refuses_when_the_robots_part_is_unclear(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """Решение 0073: «не разобрать», какая часть робота, — кнопка ничего не трогает.
+
+    По журналу у робота лонг 1 и его тейк у брокера, а у брокера лонг 2:
+    второй контракт куплен мимо программы. Тейк не снимается, закрывающей
+    нет, итог называет обе позиции.
+    """
+
+    async def go() -> tuple[str, int]:
+        bench, session = await _restart(tmp_path, broker)
+        try:
+            broker.foreign_trade("1", 1, 250_100.0, ticker=SYMBOL)
+            sent = _creates(broker)
+            bench.port.close_position()
+            await bench.port.wait()
+            return bench.said("Закрытие позиции руками"), _creates(broker) - sent
+        finally:
+            await _close(bench, session)
+
+    said, sent = loop.run_until_complete(go())
+    assert sent == 0, said
+    take = broker.order(ROBOT_TAKE)
+    assert take is not None and take.live, "тейк робота снят при «не разобрать»"
+    assert broker.position(SYMBOL) == 2, said
+    assert "лонг 2" in said and "лонг 1" in said and "не подана" in said, said
+
+
+def test_after_a_trade_not_by_the_robot_the_close_button_sends_nothing_and_names_the_numbers(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Решение 0073, ответ владельца 3: после сделки не робота «Закрыть позицию» не подаёт ничего.
+
+    Бой вошёл в лонг 1 и поставил тейк; владелец закрыл этот лонг руками
+    в приложении брокера (продажа 1 мимо программы). Поток принёс сделку,
+    робот встал без заявок, боевая сторона закрылась — и кнопка идёт тем
+    путём, которым её нажмёт человек: исполнителем на одну команду.
+
+    Такая сделка могла закрыть позицию робота — здесь именно так. Закрытие
+    «брокер минус не робота» продало бы 1, и у брокера появился бы шорт 1
+    без робота. Поэтому: ни снятия, ни заявки, позиция у брокера — ноль,
+    тейк робота жив, в итоге — числа «у брокера / у робота» и совет закрыть
+    в приложении брокера, а не «закрыта».
+
+    test-expert 08.12.2026: сторож этого ответа стоял только на исполнителе
+    боя (`close_by_hand` того же исполнителя), а боевая сторона после
+    остановки закрывается, и раздел «робот лонг 1 / не робота шорт 1»
+    уходит в память сборки (`LiveDesks.remember`). Кнопка делила по нему,
+    снимала тейк и продавала 1: у брокера шорт 1, а итог — «закрыта;
+    после закрытия позиции нет».
+    """
+    monkeypatch.delitem(_SPIKES, ENTRY_SPIKE)
+
+    async def go() -> tuple[str, int]:
+        bench, session = await _bench(tmp_path, broker, FIXED_TAKE)
+        try:
+            await _connect(bench)
+            await _ride(bench, LIVE_FROM + timedelta(minutes=50))
+            assert broker.position(SYMBOL) == 1, "бой не вошёл — проверять нечего"
+            assert broker.live(), "тейка у брокера нет — проверять нечего"
+            broker.foreign_trade("2", 1, 250_000.0, ticker=SYMBOL)
+            await _ride(
+                bench, LIVE_FROM + timedelta(minutes=52), since=LIVE_FROM + timedelta(minutes=51)
+            )
+            assert bench.port.halted, "сделка не робота не остановила бой — проверять нечего"
+            commands = len(broker.commands)
+            bench.port.close_position()
+            await bench.port.wait()
+            return bench.said("Закрытие позиции руками"), len(broker.commands) - commands
+        finally:
+            await _close(bench, session)
+
+    said, moved = loop.run_until_complete(go())
+    assert moved == 0, f"кнопка после сделки не робота сняла или подала заявку: {said}"
+    assert broker.position(SYMBOL) == 0, f"у брокера после кнопки позиция: {said}"
+    assert broker.live(), f"тейк робота снят: {said}"
+    assert "закрыта" not in said, said
+    assert "не подана" in said and "приложении брокера" in said, said
+    assert "лонг 1" in said and "позиции нет" in said, f"числа не названы: {said}"
+    assert "продажа 1 по 250000" in said, f"сделка не робота не названа: {said}"
+
+
+def test_resume_after_a_trade_not_by_the_robot_at_its_position_asks_start_from_zero(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0073, находка 2 test-expert 08.12: «Возобновить» после чужой сделки при позиции робота.
+
+    Бой в лонге 1 с тейком; владелец продал руками 2 — лонг робота закрыт,
+    открыт шорт 1 не робота. Робот встал; тейк снят кнопкой «Снять заявку».
+    «Возобновить» не подхватывает несуществующий лонг 1 по запомненному
+    разделу: отказ «не разобрать» и вопрос «начать с нуля?», заявок ноль.
+    """
+    monkeypatch.delitem(_SPIKES, ENTRY_SPIKE)
+
+    async def go() -> tuple[list[str], int, str]:
+        bench, session = await _bench(tmp_path, broker, FIXED_TAKE)
+        asked: list[str] = []
+        bench.port.zero_asked.connect(asked.append)
+        try:
+            await _connect(bench)
+            await _ride(bench, LIVE_FROM + timedelta(minutes=50))
+            assert broker.position(SYMBOL) == 1, "бой не вошёл — проверять нечего"
+            [take] = [order.key for order in broker.orders if order.live]
+            broker.foreign_trade("2", 2, 250_000.0, ticker=SYMBOL)
+            await _ride(
+                bench, LIVE_FROM + timedelta(minutes=52), since=LIVE_FROM + timedelta(minutes=51)
+            )
+            assert bench.port.halted, "сделка не робота не остановила бой — проверять нечего"
+            bench.port.cancel_robot_order(take)
+            await bench.port.wait()
+            assert not broker.live(), "тейк не снят — сценарий не тот"
+            creates = _creates(broker)
+            bench.port.resume()
+            await bench.port.wait()
+            return asked, _creates(broker) - creates, bench.port.live_status().refused
+        finally:
+            await _close(bench, session)
+
+    asked, sent, refused = loop.run_until_complete(go())
+    assert sent == 0, refused
+    assert broker.position(SYMBOL) == -1
+    assert asked and "продажа 2" in asked[-1], asked
+    assert "шорт 1" in refused and "не знает" in refused, refused
+
+
+def test_a_split_lost_in_live_leaves_the_window_saying_not_split_instead_of_a_number(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """После чужой сделки при позиции робота окно пишет «не разобрать», а не число (0073).
+
+    Бой в лонге 1; владелец продал 1 руками. Робот встал, боевая сторона
+    закрылась, и какая часть позиции у брокера робота, не разобрать
+    (`LiveDesk.holding` — `(None, None)`). Окно не показывает ни прежний
+    лонг 1, ни «брокер минус не робота»: позиции у окна нет, ячейка
+    «не разобрать», в журнале строка почему. Мутации (test-expert 08.12.2026,
+    третий проход): ветка `signed is None` в `_remember_left` без «не
+    разобрать» или без строки журнала — весь набор был зелёным.
+    """
+    monkeypatch.delitem(_SPIKES, ENTRY_SPIKE)
+
+    async def go() -> tuple[object, bool, str]:
+        bench, session = await _bench(tmp_path, broker, FIXED_TAKE)
+        try:
+            await _connect(bench)
+            await _ride(bench, LIVE_FROM + timedelta(minutes=50))
+            assert broker.position(SYMBOL) == 1, "бой не вошёл — проверять нечего"
+            broker.foreign_trade("2", 1, 250_000.0, ticker=SYMBOL)
+            await _ride(
+                bench, LIVE_FROM + timedelta(minutes=52), since=LIVE_FROM + timedelta(minutes=51)
+            )
+            assert bench.port.halted, "сделка не робота не остановила бой — проверять нечего"
+            status = bench.port.live_status()
+            return status.position, status.position_unsplit, bench.said("Позиция у брокера")
+        finally:
+            await _close(bench, session)
+
+    position, unsplit, said = loop.run_until_complete(go())
+    assert position is None, f"окно показывает позицию робота после потерянного раздела: {position}"
+    assert unsplit, "ячейка позиции не говорит «не разобрать»"
+    assert "Не разобрать" in said and "сделка не робота" in said, said

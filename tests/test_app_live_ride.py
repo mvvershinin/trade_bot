@@ -39,6 +39,7 @@ os.environ.setdefault("QT_API", "pyside6")  # до первого импорта
 
 from app.fact import FactDesk, FactPosition, FactRequest
 from app.live_trading import LiveDesks
+from app.ownership import AdoptAsk, Unsplit
 from backtest import HistoryRun
 from broker.session import BrokerSession
 from engine import DayRecord, OrderExecutor
@@ -122,7 +123,7 @@ class _Desk:
     def flat_taken(self) -> None:
         self.real.flat_taken()
 
-    async def holding(self) -> tuple[int, float | None]:
+    async def holding(self) -> tuple[int | None, float | None]:
         return await self.real.holding()
 
     async def resting_levels(self) -> tuple[float, ...]:
@@ -141,6 +142,12 @@ class _Desks:
 
     async def open(self, request: FactRequest) -> FactDesk:
         return _Desk(await self.real.open(request))
+
+    def start_from_zero(self, unsplit: Unsplit | AdoptAsk) -> str:
+        return self.real.start_from_zero(unsplit)
+
+    def confirm_adoption(self, ask: AdoptAsk) -> str:
+        return self.real.confirm_adoption(ask)
 
 
 def _said(notes: list[tuple[str, str]], event: str) -> str:

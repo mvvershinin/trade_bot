@@ -89,7 +89,7 @@ from market.contracts import (
     refresh_contracts,
     rows_of_asset,
 )
-from market.day import OpeningFunds, TradingDay
+from market.day import OpeningFunds, OrderNames, RobotHolding, TradingDay
 from market.depth import Depth, declared_depth, measured_depth
 from market.fee import Commission, read_commission
 from market.gaps import Gap, count_missing_minutes, find_gaps
@@ -339,6 +339,8 @@ __all__ = [
     "OrderFillTimes",
     "StoredCommand",
     "OpeningFunds",
+    "OrderNames",
+    "RobotHolding",
     "TradingDay",
     "BACKTEST_SESSIONS_KEPT",
     "SECRET_MASK",

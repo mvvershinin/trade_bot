@@ -199,6 +199,8 @@ from app.account_panel import AccountPanel, AccountSeen, robot_live_orders
 from app.backfill import Backfiller
 from app.halt import halt_on_unknown_outcome
 from app.live_trading import LiveDesks
+from app.ownership import Split, split_position
+from app.token_watch import CHECK_EVERY_MS, TokenWatch
 from broker.account import SNAPSHOT_INTERVAL, Account, AccountSnapshot, RawMargin
 from broker.candles import History
 from broker.clock import Verdict
@@ -210,8 +212,8 @@ from broker.session import BrokerSession
 from broker.stream import CandleSnapshot, candle_stream, snapshot_of
 from broker.token_store import TokenStore
 from broker.tokens import now_utc
-from engine import AccountFunds
-from market import MSK, MarketWorker, floor_to_minute
+from engine import AccountFunds, is_entry_order
+from market import MSK, MarketWorker, RobotHolding, floor_to_minute
 from market import Candle as MarketCandle
 from market.commands import StoredCommand
 from market.storage import Source
@@ -1872,8 +1874,9 @@ class FundsWatchers:
     #: Позиция по инструменту у брокера из того же снимка: тикер и количество
     #: со знаком (`B-097`). Получатель — порт: запомненная позиция боя
     #: «на момент остановки» сменяется свежей. Возврат немедленный. `None` —
-    #: позицию никому не отдавать.
-    position: Callable[[str, int], None] | None = None
+    #: позицию никому не отдавать. Количество `None` — какая часть позиции
+    #: у брокера робота, не разобрать (решение 0073): окно пишет «не разобрать».
+    position: Callable[[str, int | None], None] | None = None
     #: Что брокер ответил заходом — для строки «Счёт у брокера» (решение 0070):
     #: снимок и живые заявки по инструменту, или почему не прочитано. `None` —
     #: строки нет, и список заявок не спрашивается вовсе. Возврат немедленный.
@@ -1882,6 +1885,16 @@ class FundsWatchers:
     #: спрашивает брокера по ключу (`B-105`: условную робота список заявок
     #: может не показать). `None` — по ключу не спрашивать.
     journal: Callable[[], Awaitable[Sequence[StoredCommand]]] | None = None
+    #: Позиция робота по журналу команд — счёт и тикер → проигрыш его
+    #: исполнений (решение 0073). По ней позиция у брокера делится на робота
+    #: и не робота: порту уходит только часть робота, строке — обе. `None` —
+    #: не делить, порту — вся позиция у брокера.
+    robot: Callable[[str, str], Awaitable[RobotHolding]] | None = None
+    #: Раздел позиции, известный в этом запуске: счёт и тикер → робота и не робота
+    #: (`LiveDesks.known`, 0073) — ответ «начать с нуля» и исполнитель живого боя.
+    #: Без него позиция делится по одному журналу команд, и после «да» строка
+    #: писала «не разобрать». `None` — делить только по журналу. Возврат немедленный.
+    known: Callable[[str, str], Split | None] | None = None
 
 
 class FundsWatch:
@@ -1954,6 +1967,8 @@ class FundsWatch:
         self._margin_told: tuple[MarginSource, float] | None = None
         #: Последние сказанные в журнал сырые числа ГО (`B-117`).
         self._raw_told: RawMargin | None = None
+        #: Позиция робота по журналу команд этого захода (0073); `None` — не читалась.
+        self._holding: RobotHolding | None = None
         #: Поход на биржу за `INITIALMARGIN`. Отдельной задачей, а не внутри
         #: захода: ждать биржу в цикле опроса нельзя (`_margin_now`).
         self._margin_task: asyncio.Task[None] | None = None
@@ -2089,7 +2104,9 @@ class FundsWatch:
         if isinstance(got, str):
             seen = AccountSeen(ticker, None, trouble=got)
         else:
-            seen = AccountSeen(ticker, got)
+            seen = AccountSeen(
+                ticker, got, holding=self._holding, known=self._known_now(got.account)
+            )
             try:
                 seen = dataclasses.replace(seen, orders=await self._account.live_orders(ticker))
             except asyncio.CancelledError:
@@ -2185,7 +2202,7 @@ class FundsWatch:
             )
             self._blind(trouble)
             return trouble
-        self._tell_position(snapshot)
+        await self._tell_position(snapshot)
         self._refresh_exchange_margin(snapshot.taken_at)
         margin = self._margin_now(snapshot)
         money = funds_of(snapshot, self._ticker, margin=margin)
@@ -2210,13 +2227,17 @@ class FundsWatch:
         self._watch.funds(snapshot.account or "", money)
         return snapshot
 
-    def _tell_position(self, snapshot: AccountSnapshot) -> None:
-        """Позиция по инструменту из снимка — порту (`B-097`), хоть деньги и неполны.
+    async def _tell_position(self, snapshot: AccountSnapshot) -> None:
+        """Позиция **робота** по инструменту из снимка — порту (`B-097`, 0073).
 
         Непрочитанная позиция своего тикера (`UnexpectedAnswer`) и дробное
         количество — не отдаются: запомненная позиция остаётся со своей
-        пометкой «на момент остановки», а не подменяется догадкой.
+        пометкой «на момент остановки», а не подменяется догадкой. Позиция,
+        которую по журналу команд не разобрать на робота и не робота
+        (`app.ownership.split_position`), отдаётся `None`: позиция не робота
+        позицией боя не становится, а окно пишет «не разобрать».
         """
+        self._holding = await self._robot_holding(snapshot.account)
         receiver = self._watch.position
         if receiver is None:
             return
@@ -2226,8 +2247,38 @@ class FundsWatch:
         except BrokerError:
             return
         quantity = 0.0 if mine is None else float(mine.quantity)
-        if quantity.is_integer():
+        if not quantity.is_integer():
+            return
+        if self._holding is None:
             receiver(ticker, int(quantity))
+            return
+        split = split_position(
+            int(quantity), self._holding, self._known_now(snapshot.account),
+            account=snapshot.account or "", ticker=ticker,
+        )
+        # Не разобрать — не число, а «не разобрать» (`/review` B-119, 2): позиция
+        # не робота позицией боя не становится, но и старое число не остаётся молча.
+        receiver(ticker, split.robot if isinstance(split, Split) else None)
+
+    def _known_now(self, account: str | None) -> Split | None:
+        """Раздел позиции, известный в этом запуске (`FundsWatchers.known`); `None` — нет."""
+        read = self._watch.known
+        if read is None or not account:
+            return None
+        return read(account, self._ticker)
+
+    async def _robot_holding(self, account: str | None) -> RobotHolding | None:
+        """Позиция робота по журналу команд (0073); `None` — не спрашивать или не прочиталась."""
+        read = self._watch.robot
+        if read is None or not account:
+            return None
+        try:
+            return await read(account, self._ticker)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # строка окна и позиция боя не роняют опрос денег
+            log.exception("позиция робота по журналу команд не прочитана", extra={"panel": False})
+            return None
 
     def _margin_now(self, snapshot: AccountSnapshot) -> MarginPerContract | None:
         """ГО под контракт: у брокера, в памяти или оценкой по бирже. `None` — никак.
@@ -2450,6 +2501,11 @@ class LiveLink:
         self._hours: Schedule | None = None
         #: Слова строки «Счёт у брокера» и последнее удачное чтение (0070).
         self._account_panel = AccountPanel()
+        #: Кого позвать, когда обмен отказал `TokenExpired` (`on_token_expired`).
+        self._token_expired: Callable[[], None] | None = None
+        #: Боевая сторона — одна на звено: порт собирает по ней бой, а строка
+        #: счёта читает её память раздела позиции (`LiveDesks.known`, 0073).
+        self._desks = LiveDesks(lambda: self._session, worker, class_code=class_code)
 
     def deliver_funds_to(
         self,
@@ -2491,6 +2547,23 @@ class LiveLink:
         self._funds_to = receiver
         self._exchange = exchange
 
+    def watch_token(self) -> None:
+        """Срок токена — плашкой в окне: сейчас, раз в минуту и на отказе обмена.
+
+        Зовёт сборка (`app/main.py::_live_feed`), до первого включения. Файл
+        читается тихо (`TokenStore.expires_at`): без сети, без значения токена,
+        без правки прав — то есть шапке класса «токен не трогается, пока связь
+        не попросили» это не противоречит: сессия по-прежнему не строится.
+
+        Когда спрашивать, решает порт (`HistoryPort.watch_token`, таймер),
+        а отказ обмена `TokenExpired` зовёт ту же проверку сразу: сессии она
+        передаётся при сборке (`_build`) — тем же приёмом, что
+        `deliver_funds_to`, потому что до первого включения сессии нет.
+        """
+        watch = TokenWatch(self._userdata, self._port.show_token)
+        self._token_expired = watch.check
+        self._port.watch_token(watch.check, CHECK_EVERY_MS)
+
     @property
     def session(self) -> BrokerSession | None:
         """Сессия брокера, если поток хоть раз включали; `None` — ещё нет.
@@ -2506,8 +2579,10 @@ class LiveLink:
 
         Сборка исполнителя — только по команде «Включить бой»
         (`HistoryPort.set_live`); здесь ничего не строится и токен не читается.
+        Одна на звено: её память раздела позиции (0073) читает и строка
+        «Счёт у брокера» (`funds_watchers`).
         """
-        return LiveDesks(lambda: self._session, self._worker, class_code=self._class_code)
+        return self._desks
 
     def switch(self, on: bool) -> str | None:
         """Команда окна: включить или выключить поток. Причина — если нельзя.
@@ -2628,6 +2703,8 @@ class LiveLink:
             # Имя каталога проверяет `TokenStore` (решение 0003); файл
             # на этом шаге ещё не читается.
             self._session = BrokerSession(TokenStore(self._userdata))
+            if self._token_expired is not None:
+                self._session.on_token_expired(self._token_expired)
         # Есть ли файл, какие права, тот ли формат. Отказ — ответ на нажатие;
         # успех сессия запоминает, и при подключении второго чтения не будет.
         stored = self._session.stored()
@@ -2706,7 +2783,13 @@ class LiveLink:
             position=self._port.position_read,
             account=self._account_seen,
             journal=self._open_commands,
+            robot=self._robot_holding,
+            known=self._desks.known,
         )
+
+    async def _robot_holding(self, account: str, ticker: str) -> RobotHolding:
+        """Позиция робота по журналу команд — для строки счёта и позиции боя (0073)."""
+        return await self._worker.robot_holding(account, ticker, is_entry=is_entry_order)
 
     async def _open_commands(self) -> tuple[StoredCommand, ...]:
         """Незакрытые команды журнала — ключи заявок робота для строки счёта (`B-105`)."""

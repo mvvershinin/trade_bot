@@ -772,9 +772,11 @@ class HaltCause:
 class RobotState:
     """Снимок состояния для панели сверху.
 
-    Ни одно поле окно не вычисляет. `simulation`, `token_read_only`,
-    `token_days_left` приходят от `app/` и `engine/`; окно превращает их
-    в предупреждения и в блокировку кнопок.
+    Ни одно поле окно не вычисляет. `simulation` и `token_read_only`
+    приходят от `app/` и `engine/`; окно превращает их в предупреждения
+    и в блокировку кнопок. Срок токена здесь не едет: у него свой сигнал
+    (`TerminalPort.token_changed`), потому что спрашивается он по таймеру,
+    а не на прогоне.
 
     `halted` — причина остановки движка, пустая строка значит «не остановлен».
     Это **не** то же самое, что `running=False`. «Робот стоит» — обычное
@@ -799,7 +801,6 @@ class RobotState:
     day_commission_rub: float | None = None
     day_trades: int | None = None
     token_read_only: bool = False
-    token_days_left: int | None = None
     halted: str = ""
     #: Причины остановки поштучно, в порядке появления. Пусто — не остановлен.
     #:
@@ -903,6 +904,9 @@ class LiveView(Protocol):
     @property
     def position_note(self) -> str:
         """Почему позиции нельзя верить как текущей; пусто — она свежая."""
+    @property
+    def position_unsplit(self) -> bool:
+        """Какая часть позиции у брокера робота, не разобрать: окно пишет «не разобрать»."""
     @property
     def take_note(self) -> str:
         """Готовые слова о тейке оставшейся позиции; пусто — живой «факт».

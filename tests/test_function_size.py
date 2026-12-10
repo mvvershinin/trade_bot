@@ -63,7 +63,7 @@ KNOWN: dict[str, int] = {
     "broker/token_store.py::TokenStore.load": 136,
     "broker/token_store.py::TokenStore.save": 134,
     "ui/notices.py::guard_note": 109,
-    "broker/session.py::BrokerSession._exchange": 95,
+    "broker/session.py::BrokerSession._exchange": 87,
     "market/sync.py::sync_minutes": 93,
 }
 

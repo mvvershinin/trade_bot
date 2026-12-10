@@ -119,6 +119,7 @@ from engine.pipeline import (
     apply_unfilled,
     closes_entries_day,
     exit_signal,
+    is_entry_order,
     is_take_order,
     money,
     order_words,
@@ -225,6 +226,7 @@ __all__ = [
     "covers_commission",
     "take_order_id",
     "is_take_order",
+    "is_entry_order",
     "closes_entries_day",
     # свечи
     "Intake",

@@ -12,7 +12,13 @@
   позиция, которую считает движок (выход — та же сторона и объём, вход —
   позиции нет). Несвежая заявка и мёртвый поток — `ExecutionRefused`: заявки
   нет, сигнал пропущен (`DOMAIN.md` §7, план §8 №7, №15). Расхождение позиции —
-  «закрыть всё» (решение 0020) и `ExecutionHalted`.
+  остановка без единой команды брокеру (решение 0073, было «закрыть всё» 0020)
+  и `ExecutionHalted`.
+* **Позиция робота — «у брокера минус не робота»** (решение 0073, `B-119`).
+  Часть не робота (`hold_foreign`) называет сборка при включении; чужая сделка
+  из потока сдвигает её и останавливает робота. Все чтения позиции
+  (`_position_now`) — уже за вычетом: проверки, сверка, кнопки видят только
+  позицию робота и чужого объёма не закрывают.
 * **Рыночных заявок у брокера нет** (решение 0067). Вход, выход, переворот,
   выход по касанию трейлинга, остаток тейка и «закрыть всё» — лимитная
   «исполнить целиком или снять» (FOK) по планке биржи, без планки — по цене
@@ -32,7 +38,7 @@
   как есть: к шагу её приводит движок (Р1). Снятие ждёт `4`. Снята не нами
   (биржей, брокером, руками) без исполнения — решает позиция у брокера
   (владелец 13.11.2026, `_resolve_outside`): сходится — строка «продолжаю»
-  и тейк заново по уровню движка; не сходится — «закрыть всё» (0020).
+  и тейк заново по уровню движка; не сходится — остановка без заявок (0073).
   Исполнилась частично к снятию — остаток закрывается FOK,
   движку одна сделка на весь объём и `ALREADY_TRIGGERED`.
 * **Скользящий тейк** — сторож здесь, в программе (Р2). Касание судится по
@@ -94,7 +100,7 @@ from uuid import UUID
 
 from app.fact import LiveLimits, position_words, signed_position
 from app.halt import halt_reason
-from broker.account import read_holdings
+from broker.account import portfolio_account, read_holdings
 from broker.errors import (
     AuthFailed,
     BadRequest,
@@ -205,11 +211,11 @@ _HALT_TAIL: Final[str] = (
     "Робот остановлен. Прежде чем продолжать, проверьте позицию и заявки у брокера."
 )
 
-#: «Закрыть всё» без закрывающей заявки: своя заявка не снялась (D-198 п. 2).
-_KEPT_OPEN: Final[str] = (
-    "Позиция не закрывается, закрывающая заявка не подана: заявка робота осталась "
-    "у брокера и после закрытия исполнилась бы сама, открыв позицию заново. Снимите "
-    "её кнопкой «Снять заявку» или в приложении брокера, затем закройте позицию."
+#: Хвост кнопки в бою, когда робот уже стоял (`/risk` B-119, 2): «торгует дальше»
+#: было бы неправдой — остановку снимает только «Возобновить».
+_STILL_HALTED: Final[str] = (
+    " Робот остановлен и позицию никто не ведёт: выхода по сигналу и по концу окна "
+    "не будет, пока вы не нажмёте «Возобновить»."
 )
 
 #: Чужой текст (причина отказа биржи) — без управляющих знаков и не длиннее этого.
@@ -892,11 +898,29 @@ class LiveExecutor:
         self._signal_arrived: datetime | None = None
         self._halt: str | None = None
         self._flattened = False
-        #: Позиция по нашим сведениям: последнее чтение портфеля, совпавшее
-        #: с ожиданием движка, плюс каждое исполнение потока после него (наши
-        #: и чужие). `None` — ни одного совпавшего чтения ещё не было. По ней
-        #: «закрыть всё» проверяет, не отстал ли портфель (К2 `/risk` 01.11.2026).
+        #: Позиция робота по нашим сведениям: последнее чтение портфеля, совпавшее
+        #: с ожиданием движка, плюс каждое исполнение **своих** заявок из потока
+        #: после него; чужие сдвигают `_foreign_held` (0073). `None` — ни одного
+        #: совпавшего чтения ещё не было. По ней кнопка «Закрыть позицию»
+        #: проверяет, не отстал ли портфель (К2 `/risk` 01.11.2026).
         self._ledger: int | None = None
+        #: Позиция у брокера, которая не робота, со знаком (решение 0073):
+        #: её ставит сборка (`hold_foreign`), сдвигает чужая сделка из потока.
+        #: Каждое чтение позиции (`_position_now`) её вычитает.
+        self._foreign_held = 0
+        #: Сделка не робота при ненулевой (или не сверенной) позиции робота —
+        #: словами; пусто — раздел известен (0073). Разбор — `split_lost`.
+        self._split_lost = ""
+        #: Часть не робота в начале «Закрыть позицию» (`close_by_hand`): чужая
+        #: сделка во время нажатия — закрывающая не подаётся (`/risk` B-119, 1).
+        self._close_from: int | None = None
+        #: Исполнения не робота, уже учтённые, и сколько исполнено по каждой
+        #: чужой заявке: повтор события и нарастающий `executedQuantity` не
+        #: удваивают часть не робота (`/review` B-119, 6).
+        self._foreign_seen: set[str] = set()
+        #: Время последнего записанного исполнения — для исполнения без времени биржи.
+        self._last_exec_at: datetime | None = None
+        self._foreign_done: dict[str, int] = {}
         #: Последняя сверка журнала не закончилась: судьба команды неизвестна.
         self._unsettled = False
         #: Подача после остановки разрешена: идёт сверка из 2в или «закрыть всё».
@@ -986,6 +1010,39 @@ class LiveExecutor:
     def links(self) -> int:
         """Сколько раз поток статусов открылся. Рост после первого — связь вернулась."""
         return self._links
+
+    @property
+    def account(self) -> str:
+        """Номер договора, под которым исполнитель подаёт и пишет команды."""
+        return self._instrument.account
+
+    @property
+    def foreign_held(self) -> int:
+        """Позиция у брокера не робота, со знаком (решение 0073)."""
+        return self._foreign_held
+
+    @property
+    def split_lost(self) -> str:
+        """Сделка не робота, после которой раздел позиции неизвестен; пусто — известен.
+
+        Она могла закрыть позицию робота, а могла открыть чужую: «Закрыть
+        позицию» ничего не подаёт (`_hand_close`), сборка помнит раздел
+        неизвестным (`LiveDesks.remember`). При нулевой позиции робота чужая
+        сделка его часть задеть не могла — раздел остаётся.
+        """
+        return self._split_lost
+
+    @property
+    def robot_held(self) -> int | None:
+        """Позиция робота по сделкам потока (`_ledger`); `None` — не сверялась ни разу."""
+        return self._ledger
+
+    def hold_foreign(self, signed: int) -> None:
+        """Часть позиции у брокера, которая не робота: дальше она вычитается из чтений.
+
+        Ставит сборка до первой проверки позиции (`app/live_trading.py`).
+        """
+        self._foreign_held = signed
 
     async def wait_connected(self, timeout: float) -> bool:
         """Дождаться открытого потока статусов; `False` — не открылся за `timeout`."""
@@ -1121,7 +1178,8 @@ class LiveExecutor:
         вклинится между подсчётом и чтением. Совпало — основа позиции по
         сделкам. Не совпало — портфель перечитывается до схода, не дольше
         `position_settle`, как перед заявкой (B-099, D-198 п. 4): портфель
-        отстаёт от потока сделок. Не сошлось — `_settle_or_flatten`.
+        отстаёт от потока сделок. Не сошлось — `_settle_or_stop`: остановка
+        без единой команды брокеру (решение 0073).
 
         :returns: позиция у брокера, позиция робота, текст остановки или `None`.
         :raises BrokerError: портфель не прочитан.
@@ -1149,22 +1207,8 @@ class LiveExecutor:
                 f"Сверка с брокером: у брокера {position_words(actual)}, "
                 f"у робота {position_words(robot)}"
             )
-            with self._permitted():
-                halt = await self._settle_or_flatten(why, robot, started)
+            halt = await self._settle_or_stop(why, robot, started)
             return (robot if halt is None else actual), robot, halt
-
-    async def close_everything(self, why: str) -> str:
-        """Решение 0020 (0066): снять заявки, закрыть позицию заявкой FOK, остановиться.
-
-        Закрывающая заявка — одна за жизнь исполнителя: после поданной второй
-        вызов ничего не подаёт. Попытка, после которой заявка не ушла (цены
-        нет, позиция не прочиталась), не считается.
-
-        Остановка ставится **до** закрывающей заявки. Возврат — текст для журнала.
-        """
-        async with self._lock:
-            with self._permitted():
-                return await self._flatten(why)
 
     async def settle_open_commands(self, expected: int | None = None) -> tuple[str, ...]:
         """Решение 0017: незакрытые команды журнала — статусом по ключу; живые — снять.
@@ -1217,6 +1261,7 @@ class LiveExecutor:
         :returns: итог словами — в журнал решений.
         """
         async with self._lock:
+            halted = self._halt is not None
             rows = {row.command.client_order_id: row for row in await self._robot_rows(None)}
             row = rows.get(key)
             if row is None:
@@ -1228,7 +1273,7 @@ class LiveExecutor:
                 done = await self._hand_cancel(row)
             text = done.text
             if stop:
-                text += self._after_hand_cancel(row, done)
+                text += _STILL_HALTED if halted else self._after_hand_cancel(row, done)
             await self._flush()
         if stop:
             self._news()
@@ -1248,16 +1293,20 @@ class LiveExecutor:
         :returns: итог словами и «закрывающая заявка ушла к брокеру».
         """
         async with self._lock:
-            tried = self._flattened
+            tried, halted = self._flattened, self._halt is not None
+            self._close_from = self._foreign_held
             with self._permitted():
                 known = set(self._tickets)
-                text, flat = await self._hand_close(awaiting)
+                try:
+                    text, flat = await self._hand_close(awaiting)
+                finally:
+                    self._close_from = None
                 sent = any(
                     one.closing and one.answer is not _Answer.REFUSED
                     for key, one in self._tickets.items() if key not in known
                 )
             if stop:
-                text += self._after_hand_close(flat=flat, tried=tried)
+                text += self._after_hand_close(flat=flat, tried=tried, halted=halted)
             await self._flush()
         if stop:
             self._news()
@@ -1271,6 +1320,10 @@ class LiveExecutor:
         `False` — нет, `None` — ничего не тронуто (позиция не прочиталась,
         закрытие уже ждёт портфель).
 
+        0. После сделки не робота из потока при позиции робота (`_split_lost`) —
+           ничего не трогать (0073): она могла закрыть позицию робота, а могла
+           открыть чужую, и закрывающая по «брокер минус не робота» стала бы
+           сделкой против позиции, которой у робота, может быть, уже нет.
         1. **Позиция — первой** (Р3): не прочиталась — ничего не трогать,
            иначе позиция осталась бы без тейка.
         2. Закрытие уже подано, а портфель ещё не показал его (`awaiting`) —
@@ -1288,6 +1341,8 @@ class LiveExecutor:
         «Уже пыталась» (`_flattened`) здесь не держит: второе нажатие — решение
         человека, а не программа, стреляющая закрытиями (С2).
         """
+        if self._split_lost:
+            return await self._lost_words(), None
         try:
             before = await self._position_now()
         except BrokerError as error:
@@ -1311,7 +1366,7 @@ class LiveExecutor:
             shift += done.shift
             handled.append(row)
         # Тейк, исполнившийся при снятии, — сделка: движок узнает о ней
-        # вместе с остановкой (`_stop`), как у `_flatten`.
+        # вместе с остановкой (`_stop`).
         self._collect_takes()
         self._takes.clear()
         if alive:
@@ -1335,10 +1390,48 @@ class LiveExecutor:
             trusted = self._ledger is not None
             if not trusted:
                 self._ledger = before + shift
-            notes.append(await self._close_position(trusted=trusted))
+            notes.append(await self._close_position(trusted=trusted, cancelled=bool(handled)))
+        if self._foreign_held:
+            notes.append(
+                f"Позиция у брокера не робота ({position_words(self._foreign_held)}) "
+                "не тронута (решение 0073)."
+            )
         notes.append(await self._foreign_orders(handled))
         flat = not alive and not shift and not self._deals and self._ledger == 0
         return " ".join(note for note in notes if note), flat
+
+    async def _lost_words(self, *, cancelled: bool = False) -> str:
+        """«Закрыть позицию» после сделки не робота: числа «у брокера / у робота» (0073).
+
+        :param cancelled: это нажатие уже сняло заявки робота — тейка у позиции
+            робота больше нет, и «заявки не тронуты» было бы неправдой (`/risk`
+            B-119, находка А): владелец должен закрыть её сам.
+        """
+        try:
+            broker = position_words(await self._broker_whole())
+        except BrokerError as error:
+            broker = f"не прочитано ({error.human})"
+        robot = "не сверялась" if self._ledger is None else position_words(self._ledger)
+        trade = self._split_lost or "во время закрытия"
+        return (
+            f"По {self._instrument.ticker} прошла сделка не робота ({trade}): "
+            f"у брокера {broker}, у робота по его сделкам {robot} — не разобрать, закрыла "
+            f"эта сделка позицию робота или открыла позицию не робота. {self._untouched(cancelled)}"
+        )
+
+    def _untouched(self, cancelled: bool) -> str:
+        """Хвост `_lost_words`: что эта кнопка уже сделала с заявками робота."""
+        if not cancelled:
+            return (
+                "Заявки робота не тронуты, закрывающая заявка не подана — закройте позицию "
+                "в приложении брокера (решение 0073)."
+            )
+        held = "не сверялась" if self._ledger is None else position_words(self._ledger)
+        return (
+            "Заявки робота сняты этой кнопкой, закрывающая заявка не подана: позиция робота "
+            f"({held}) теперь без тейка и без выхода — закройте её в приложении брокера "
+            "(решение 0073)."
+        )
 
     def _after_hand_cancel(self, row: StoredCommand, done: _HandCancel) -> str:
         """Бой после «Снять заявку»: тейк позиции снят чисто — дальше; иначе стоп (0069).
@@ -1365,7 +1458,7 @@ class LiveExecutor:
             " Робот торгует дальше: позицию ведёт по сигналам, тейк заново не ставит."
         )
 
-    def _after_hand_close(self, *, flat: bool | None, tried: bool) -> str:
+    def _after_hand_close(self, *, flat: bool | None, tried: bool, halted: bool = False) -> str:
         """Бой после «Закрыть позицию»: чисто — дальше без позиции; не тронуто — как было.
 
         Иначе (заявка не снялась, исполнилось при снятии, позиция не сошлась
@@ -1383,6 +1476,8 @@ class LiveExecutor:
             return ""
         self._flattened = tried
         self._flat_by_hand = True
+        if halted:
+            return _STILL_HALTED
         return (
             " Робот торгует дальше и войдёт снова по сигналу ближайшей свечи; чтобы "
             "остаться без позиции — сначала выключите бой."
@@ -1405,21 +1500,16 @@ class LiveExecutor:
             "владелец кнопкой «Закрыть позицию», робот принимает это до следующей свечи."
         )
 
-    async def foreign_closing(self, position: int) -> tuple[str, str]:
-        """Живые заявки не робота при подхвате позиции `position` (0070, `/risk` п. 1).
+    async def foreign_listed(self) -> str:
+        """Живые заявки не робота по инструменту — словами; пусто — нет (решение 0073).
 
-        Возврат — заявки на закрывающей стороне словами (пусто — нет) и все
-        живые заявки не робота словами. Сторона не названа брокером — считается
-        закрывающей: второй тейк хуже отказа. Отказ чтения списка — `BrokerError`.
+        Только список: бой из-за них не отказывает. Чужую позицию робот не
+        подхватывает, и второго тейка на неё у него нет, а позиции по инструменту
+        у брокера складываются. Отказ чтения списка — `BrokerError`.
         """
-        closing = CommandSide.SELL if position > 0 else CommandSide.BUY
         async with self._lock:
             foreign, more = await self._foreign_listed(())
-        against = [one for one in foreign if _listed_side(one) in (closing, None)]
-        return (
-            "; ".join(_listed_words(one) for one in against),
-            self._foreign_words(foreign, more),
-        )
+        return self._foreign_words(foreign, more)
 
     async def _foreign_orders(self, handled: Sequence[StoredCommand]) -> str:
         """Живые заявки у брокера по инструменту, не найденные в журнале робота (Р2).
@@ -1896,9 +1986,9 @@ class LiveExecutor:
         паузе 1 с). Чтения идут шагом `_SETTLE_STEP`, пока позиция не сойдётся,
         но в сумме пауз не дольше `position_settle` (умолчание 30 с). Сошлось —
         дальше сразу, без доживания паузы, и строка INFO в журнал решений:
-        на сколько портфель отстал. Не сошлось за паузу — `_settle_or_flatten`:
-        сошлось при сверке перед закрытием — заявка идёт, иначе закрыть всё
-        и остановиться (0020). Пауза 0 — одно перечитывание сразу.
+        на сколько портфель отстал. Не сошлось за паузу — `_settle_or_stop`:
+        сошлось при втором перечитывании — заявка идёт, иначе остановка без
+        единой команды брокеру (0073). Пауза 0 — одно перечитывание сразу.
 
         Позицию по сделкам (`_ledger`) чтение основой не делает, если робот
         стоит или она уже другая (`/risk` 20.11.2026, находка 4): чужая сделка,
@@ -1925,7 +2015,7 @@ class LiveExecutor:
             f"Перед заявкой ({_order_words(order)}) у брокера {position_words(actual)}, "
             f"а робот считает {position_words(expected)}"
         )
-        halt = await self._settle_or_flatten(why, expected, started)
+        halt = await self._settle_or_stop(why, expected, started)
         if halt is not None:
             raise ExecutionHalted(halt)
         return True
@@ -1953,7 +2043,26 @@ class LiveExecutor:
             ) from None
 
     async def _position_now(self) -> int:
+        """Позиция **робота** у брокера: строка портфеля минус часть не робота (0073)."""
+        return await self._broker_whole() - self._foreign_held
+
+    async def _broker_whole(self) -> int:
+        """Позиция у брокера по инструменту целиком, свежим чтением портфеля.
+
+        Портфель другого договора — остановка без заявок (`/risk` B-119, 3):
+        токен в файле перечитывается перед каждой командой (`D-175`), и токен
+        другого счёта, вписанный на ходу, иначе переключил бы робота на чужой
+        счёт с позицией этого. Отказ — `UnexpectedAnswer`.
+        """
         payload = await self._session.read(PORTFOLIO_PATH)
+        read = portfolio_account(payload)
+        if read and read != self._instrument.account:
+            text = self._hands_off(
+                f"Портфель прочитан по договору {read}, а робот торгует по договору "
+                f"{self._instrument.account}: похоже, токен в файле заменён токеном "
+                "другого счёта."
+            )
+            raise UnexpectedAnswer(text, f"agreementId {read} != {self._instrument.account}")
         ticker = self._instrument.ticker
         # По одному тикеру (broker-expert 13.11.2026, B-096): строка срока
         # портфеля, а не сумма сроков; отказ — только по своему тикеру.
@@ -2870,27 +2979,21 @@ class LiveExecutor:
             f"исполнится без робота. {_HALT_TAIL}"
         )
 
-    # -- закрыть всё (решение 0020, 0066) --------------------------------------
+    # -- расхождение позиции (решение 0073; было «закрыть всё», 0020) ---------
 
-    async def _settle_or_flatten(self, why: str, robot: int, started: datetime) -> str | None:
-        """Расхождение после паузы: отставание портфеля — дальше без остановки, иначе 0020.
+    async def _settle_or_stop(self, why: str, robot: int, started: datetime) -> str | None:
+        """Расхождение после паузы: отставание портфеля — дальше, иначе остановка (0073).
 
-        B-111 (20.11.2026): портфель отстал дольше паузы, «закрыть всё»
-        перечитало его и нашло «закрывать нечего», а остановка, поставленная
-        до выяснения, осталась — робот стоял до человека без причины.
+        B-111 (20.11.2026): портфель отстал дольше паузы. Если расхождение
+        может быть только отставанием (`_only_lag_possible`), портфель
+        перечитывается ещё раз до схода с позицией робота: сошлось — строка
+        WARNING в журнал решений и `None`, заявка, ради которой шла сверка,
+        подаётся.
 
-        Выяснение без остановки — только когда оно ничего не трогает у брокера
-        (`_only_lag_possible`): снимать нечего, по сделкам потока у робота та же
-        позиция. Тогда чтения «закрыть всё» (`_closing_reads`) делаются **до**
-        остановки: сошлись с позицией робота — строка WARNING в журнал решений
-        и `None`, заявка, ради которой шла сверка, подаётся. Не сошлись — те же
-        чтения идут в `_flatten`, второй паузы нет; остановка там ставится до
-        закрывающей заявки, как прежде.
-
-        Иначе — `_flatten` целиком: остановка до снятия заявок (0020).
-
-        Робот, остановленный за время чтений (сбой потока, отказ биржи), —
-        прежний путь, без строки «работает дальше» (`/risk` 20.11.2026, находка 6).
+        Иначе — `_hands_off`: остановка без единой команды брокеру. Прежде
+        здесь было «закрыть всё» (0020); владелец 07.12.2026 (`B-119`, 0073):
+        по портфелю чужую сделку не отличить от своей, пропущенной потоком,
+        а «закрыть всё» на общем счёте закрыло бы и чужое.
 
         :param why: что не сошлось — без точки: хвост о времени ожидания
             (`_waited_words`) дописывается здесь, по настоящему времени обеих
@@ -2899,30 +3002,34 @@ class LiveExecutor:
         :param started: когда сверка прочитала портфель впервые.
         :returns: текст остановки; `None` — расхождения нет, робот работает.
         """
-        if not self._only_lag_possible(robot):
-            return await self._flatten(f"{why}{self._waited_words(started)}.")
-        pause = self._limits.position_settle
-        reads = await self._closing_reads(trusted=True)
-        if self._halt is None and isinstance(reads, _Reads) and reads.position == robot:
-            self._ledger = robot
-            self._tell(
-                f"{why}; за паузу {pause:g} с портфель не сошёлся. Расхождение разрешилось "
-                f"само: через {self._since(started)} с у брокера {position_words(robot)} — "
-                "как у робота и по сделкам программы, портфель брокера отставал. Робот "
-                "не остановлен и работает дальше."
-            )
-            return None
-        return await self._flatten(f"{why}{self._waited_words(started)}.", reads=reads)
+        if self._only_lag_possible(robot):
+            pause = self._limits.position_settle
+            try:
+                _, position = await self._read_until(lambda now: now == robot)
+            except BrokerError as error:
+                return self._hands_off(
+                    f"{why}{self._waited_words(started)}; перечитать портфель не удалось "
+                    f"({error.human})."
+                )
+            if self._halt is None and position == robot:
+                self._ledger = robot
+                self._tell(
+                    f"{why}; за паузу {pause:g} с портфель не сошёлся. Расхождение "
+                    f"разрешилось само: через {self._since(started)} с у брокера "
+                    f"{position_words(robot)} — как у робота и по сделкам программы, "
+                    "портфель брокера отставал. Робот не остановлен и работает дальше."
+                )
+                return None
+        return self._hands_off(f"{why}{self._waited_words(started)}.")
 
     def _only_lag_possible(self, robot: int) -> bool:
-        """Расхождение можно выяснить, ничего не трогая у брокера (B-111).
+        """Расхождение может быть отставанием портфеля, и его стоит перечитать (B-111).
 
         Робот не стоит; судьба команд известна; у брокера нет ни одной живой
-        заявки робота и у исполнителя ни одного сторожа уровня — снимать
-        нечего; по сделкам потока (`_ledger`) у робота та же позиция, что
-        у движка. Тогда «портфель показывает другое» — это или отставание
-        портфеля, или настоящее расхождение, и решают его чтения, а не
-        остановка. Любое условие не выполнено — прежний путь 0020.
+        заявки робота и у исполнителя ни одного сторожа уровня — позицию
+        между чтениями сдвинуть некому; по сделкам потока (`_ledger`) у робота
+        та же позиция, что у движка. Любое условие не выполнено — остановка
+        сразу (`_hands_off`).
         """
         return (
             self._halt is None
@@ -2933,79 +3040,56 @@ class LiveExecutor:
             and not self._alive_tickets()
         )
 
-    async def _flatten(self, why: str, *, reads: _Reads | str | None = None) -> str:
-        """Решение 0020: остановиться, снять свои заявки, закрыть позицию заявкой FOK.
+    def _hands_off(self, why: str) -> str:
+        """Решение 0073: остановиться и **ничего** не подавать, не снимать и не закрывать.
 
-        :param reads: чтения позиции, уже сделанные `_settle_or_flatten` (снимать
-            было нечего, и перечитывать второй раз незачем); `None` — читать здесь.
+        Владелец 07.12.2026: позиция у брокера поменялась не сделкой робота —
+        робот перестаёт подавать заявки и пишет причину; тейк робота у брокера
+        остаётся, дальше владелец решает кнопками. Причина называет живые
+        заявки робота у брокера (с ключами) и сторожа программы, которых
+        больше никто не ведёт: после остановки `_gate` их выход не подаст.
+
+        Возврат — текст остановки; прежняя причина, если была, остаётся в нём.
         """
-        if self._halt is not None and self._blocked():
-            # Робот уже стоит по другой причине, и человек, возможно, уже
-            # действует руками: само по себе не закрываем (`B-077`). Закрыть
-            # всё после остановки — только явной сверкой 2в (`close_everything`).
-            return self._halt
-        if self._flattened:
-            text = (
-                f"{why} Закрыть всё программа уже пыталась — второй раз не закрывает. "
-                f"{_HALT_TAIL}"
-            )
-            self._halt = text
-            return text
-        # «Уже пыталась» ставит `_close_position`, и только когда закрывающая
-        # заявка ушла к брокеру (`/risk` 04.11.2026 22:35, находка 1): попытка
-        # без заявки — позиция не прочиталась, цены нет — не гасит кнопку
-        # «Закрыть всё» до конца жизни исполнителя.
-        # Остановка — ДО закрывающей заявки: ни одна заявка движка больше не уйдёт.
-        self._halt = f"{why} Робот остановлен, позиция закрывается."
-        with self._permitted():
-            notes, alive = await self._cancel_all()
-            # Тейк, исполнившийся при снятии, — сделка, и движок о ней узнает
-            # вместе с остановкой (`_stop`): забыть его вместе со сторожами нельзя.
-            self._collect_takes()
-            self._takes.clear()
-            # Своя заявка не снялась — закрывающую не подавать, как у кнопки
-            # «Закрыть позицию» (`_hand_close`, `/risk` 14.11.2026 D-198 п. 2):
-            # тейк или условная, оставшись у брокера, после закрытия исполнились
-            # бы сами и открыли позицию заново — шорт без сигнала.
-            # Чтения, сделанные до остановки, годны, только если снимать было
-            # нечего: снятая заявка могла исполниться и сдвинуть позицию.
-            known = reads if not notes else None
-            notes.append(_KEPT_OPEN if alive else await self._close_position(reads=known))
-        text = " ".join(
-            [why, *notes, "Робот остановлен до вашего решения (решение 0020)."]
+        text = (
+            f"{why} Робот остановлен и ничего не подаёт, не снимает и не закрывает — "
+            "ни своё, ни чужое (решение 0073). Дальше решаете вы: кнопки «Снять заявку» "
+            f"и «Закрыть позицию» или приложение брокера.{self._unwatched_words()}"
+            f"{self._left_alive_words()}"
         )
-        self._halt = text
-        await self._flush()
-        log.warning("закрыть всё: %s", text)
-        self._news()
-        return text
+        return self._add_halt(text)
 
-    async def _cancel_all(self) -> tuple[list[str], bool]:
-        """Снять все свои живые заявки. Возврат — слова и «хоть одна осталась жива»."""
-        notes: list[str] = []
-        alive = False
-        for ticket in self._alive_tickets():
-            try:
-                await self._cancel_ticket(ticket)
-            except (ExecutionRefused, ExecutionHalted) as error:
-                notes.append(f"Заявку ({ticket.what}) снять не удалось: {error}")
-                alive = True
-                continue
-            done = "успела исполниться" if ticket.status is OrderStatus.FILLED else "снята"
-            notes.append(f"Заявка ({ticket.what}) {done}.")
-        return notes, alive
+    def _unwatched_words(self) -> str:
+        """Сторожа программы (скользящий тейк по минуткам) — их больше никто не ведёт."""
+        levels = [
+            take.order.price for take in self._takes.values()
+            if take.ticket is None and take.deal is None and take.order.price is not None
+        ]
+        if not levels:
+            return ""
+        listed = ", ".join(f"{level:g}" for level in levels)
+        return (
+            f" Скользящий тейк робота (уровень {listed}) вела программа по минуткам — "
+            "после остановки его не ведёт никто: позиция робота без тейка."
+        )
 
     def _alive_tickets(self) -> list[_Ticket]:
-        """Свои заявки, которые у брокера, возможно, ещё живы: их снимает «закрыть всё»."""
+        """Свои заявки, которые у брокера, возможно, ещё живы."""
         return [
             ticket for ticket in self._tickets.values()
             if not ticket.final and ticket.answer is not _Answer.REFUSED
         ]
 
+    # -- кнопка «Закрыть позицию» ----------------------------------------------
+
     async def _close_position(
-        self, *, trusted: bool | None = None, reads: _Reads | str | None = None
+        self, *, trusted: bool | None = None, reads: _Reads | str | None = None,
+        cancelled: bool = False,
     ) -> str:
-        """Одна заявка FOK на всё, что у брокера, — только по согласным сведениям (С2, К2).
+        """Одна заявка FOK на позицию робота у брокера — только по согласным сведениям (С2, К2).
+
+        Позиция робота — чтение за вычетом части не робота (0073): чужой объём
+        кнопка «Закрыть позицию» не закрывает.
 
         Цена — `_fok_now`: от свежей минутки, иначе по планке биржи, иначе
         от несвежей минутки с её возрастом в словах.
@@ -3042,10 +3126,12 @@ class LiveExecutor:
         first, position, band = reads.first, reads.position, reads.band
         if position == 0:
             self._forget_unfilled()
+            whose = "Позиции робота" if self._foreign_held else "Позиции"
+            whose += " у брокера нет"
             if first == 0:
-                return "Позиции у брокера нет — закрывать нечего."
+                return f"{whose} — закрывать нечего."
             return (
-                f"Позиции у брокера нет — закрывать нечего: чтением раньше было "
+                f"{whose} — закрывать нечего: чтением раньше было "
                 f"{position_words(first)}, но по сделкам программы позиции тоже нет — "
                 "портфель брокера отставал от сделок."
             )
@@ -3054,6 +3140,12 @@ class LiveExecutor:
         known = set(self._tickets)
         try:
             priced = await self._fok_now(side, abs(position), what, band)
+            if self._split_lost or (
+                self._close_from is not None and self._foreign_held != self._close_from
+            ):
+                # Пока шли чтения и цена, прошла сделка не робота (`/risk` B-119, 1):
+                # «брокер минус не робота» уже не позиция робота — не подавать.
+                return await self._lost_words(cancelled=cancelled)
             ticket = await self._send(
                 f"flatten:{self._clock().isoformat()}", what, priced, closing=True
             )
@@ -3130,7 +3222,7 @@ class LiveExecutor:
 
         Событие несёт движку «позиция открыта и без сторожа», и с остановкой
         оно встало бы строкой ERROR «закройте её» рядом со словами «закрыта
-        заявкой FOK» (ревью 10.11.2026, находка 2). Сторожа сняты в `_flatten`.
+        заявкой FOK» (ревью 10.11.2026, находка 2). Сторожа сняты в `_hand_close`.
         """
         self._unfilled.clear()
 
@@ -3432,9 +3524,23 @@ class LiveExecutor:
             client_order_id=str(ticket.key),
             volume=last,
             price=price,
-            at=report.transaction_time or self._clock(),
+            at=self._exec_at(report),
             commission=report.commission,
         )
+
+    def _exec_at(self, report: OrderReport) -> datetime:
+        """Время исполнения: биржи; не названо — время предыдущего исполнения (`/review` B-119, 5).
+
+        Позиция робота по журналу проигрывается в порядке `at`
+        (`CandleStore.robot_holding`). Часы программы рядом со временем биржи
+        переставили бы вход и выход; время предыдущего исполнения ставит
+        безвременное сразу за ним, а дальше порядок решает порядок записи.
+        Первое исполнение без времени биржи — часы программы: раньше ставить
+        его не за чем.
+        """
+        at = report.transaction_time or self._last_exec_at or self._clock()
+        self._last_exec_at = max(self._last_exec_at or at, at)
+        return at
 
     def _count(self, side: OrderSide, volume: int) -> None:
         """Исполнение — в позицию по нашим сведениям (покупка плюс, продажа минус)."""
@@ -3542,7 +3648,7 @@ class LiveExecutor:
         return next((take for take in self._takes.values() if take.ticket is ticket), None)
 
     async def _resolve_outside(self, expected: int | None) -> list[str]:
-        """Свои заявки, снятые не нами: позиция сходится — дальше, нет — стоп (0020).
+        """Свои заявки, снятые не нами: позиция сходится — дальше, нет — стоп без заявок (0073).
 
         Владелец счёта 13.11.2026: робот смотрит только на свои заявки, и своя
         заявка, снятая не его командой, — не остановка, если позиция у брокера
@@ -3567,7 +3673,7 @@ class LiveExecutor:
             self._add_halt(
                 f"Заявку робота ({pending[0].what}) сняли не командой программы, а позицию "
                 f"у брокера прочитать не удалось ({error.human}): сверить не с чем. "
-                f"{_HALT_TAIL}"
+                f"{_HALT_TAIL}{self._unwatched_words()}{self._left_alive_words()}"
             )
             return []
         lines: list[str] = []
@@ -3595,10 +3701,11 @@ class LiveExecutor:
     async def _outside_disagrees(
         self, ticket: _Ticket, take: _Take | None, actual: int, robot: int | None
     ) -> None:
-        """Сняли не мы, и позиция не сходится: у тейка — «закрыть всё» (0020), иначе стоп.
+        """Сняли не мы, и позиция не сходится: остановка без команд брокеру (0073).
 
-        Заявка прошлого запуска — только остановка: позицию, открытую не этим
-        включением, робот не закрывает (`app/live_trading.py`, `_prepare`).
+        Прежде у тейка здесь было «закрыть всё» (0020); теперь — как у любого
+        расхождения, `_hands_off`. Заявка прошлого запуска — та же остановка
+        с прежним хвостом.
         """
         mine = "неизвестна" if robot is None else position_words(robot)
         why = (
@@ -3607,10 +3714,11 @@ class LiveExecutor:
             f"{position_words(actual)}, у робота {mine}."
         )
         if take is None or robot is None:
-            self._add_halt(f"{why} {_HALT_TAIL}")
+            self._add_halt(
+                f"{why} {_HALT_TAIL}{self._unwatched_words()}{self._left_alive_words()}"
+            )
             return
-        with self._permitted():
-            await self._flatten(why)
+        self._hands_off(why)
 
     async def _take_again(self, take: _Take | None, actual: int) -> str:
         """Тейк живой позиции — заново, тем же путём, что после входа. Возврат — хвост строки.
@@ -3631,7 +3739,11 @@ class LiveExecutor:
         return f" Тейк поставлен заново по уровню движка {order.price or 0:g}."
 
     def _foreign(self, event: OrderEvent) -> None:
-        """Событие не по нашей заявке. Сделка по нашему инструменту — стоп (§8 №9)."""
+        """Событие не по нашей заявке. Сделка по нашему инструменту — стоп без команд (0073).
+
+        Объём сделки уходит в часть не робота (`_foreign_held`), а не в позицию
+        робота (`_ledger`). Заявки не робота без сделки — только строкой лога.
+        """
         report = event.report
         ticker = self._instrument.ticker
         if report.ticker is not None and report.ticker != ticker:
@@ -3640,7 +3752,11 @@ class LiveExecutor:
         if not report.is_execution:
             log.info("событие по заявке, поданной не программой: %s", report.status.value)
             return
-        volume = report.last_quantity or report.executed_quantity or 0
+        if report.execution_id is not None:
+            if report.execution_id in self._foreign_seen:
+                return  # повтор события: сделка уже учтена
+            self._foreign_seen.add(report.execution_id)
+        volume = self._foreign_volume(event)
         price = report.average_price or report.price
         verb = "покупка" if report.side is OrderSide.BUY else "продажа"
         if price is not None and volume and report.execution_id:
@@ -3649,19 +3765,50 @@ class LiveExecutor:
                 client_order_id=event.key or f"exchange:{report.exchange_order_id or '-'}",
                 volume=volume,
                 price=price,
-                at=report.transaction_time or self._clock(),
+                at=self._exec_at(report),
                 commission=report.commission,
             )
             self._writes.put_nowait(lambda: self._book.record_execution(execution))
-        if report.side is not None and volume:
-            self._count(report.side, volume)
         at = "" if price is None else f" по {price:g}"
-        self._set_halt(
-            f"По {ticker} прошла сделка, которой программа не подавала: {verb} {volume}{at}. "
-            "Похоже, заявка подана руками из приложения брокера — позиция у брокера "
-            f"разошлась с роботом. {_HALT_TAIL}{self._left_alive_words()}"
+        if report.side is not None and volume:
+            # Чужая сделка — в часть не робота, а не в позицию робота (0073).
+            # При позиции робота она могла и закрыть её: раздел больше не
+            # известен (`_split_lost`), и по нему не подаётся ничего.
+            self._foreign_held += volume if report.side is OrderSide.BUY else -volume
+            if self._ledger != 0 and not self._split_lost:
+                self._split_lost = f"{verb} {volume}{at}"
+        robot = ""
+        if self._ledger != 0:
+            held = "не сверялась" if self._ledger is None else position_words(self._ledger)
+            robot = (
+                f" Позиция робота — {held}: выхода по сигналу и по концу окна у неё "
+                "не будет."
+            )
+        self._hands_off(
+            f"По {ticker} прошла сделка, которой программа не подавала: {verb} {volume}{at} — "
+            "руками из приложения брокера или другой программой на этом счёте. Позиция "
+            f"у брокера поменялась не сделкой робота.{robot}"
         )
         self._notify()
+
+    def _foreign_volume(self, event: OrderEvent) -> int:
+        """Объём этого исполнения чужой заявки: `lastQuantity`, иначе прирост `executedQuantity`.
+
+        `executedQuantity` — нарастающий итог по заявке: частичные 4 и 5
+        без `lastQuantity` — это 9, а не 4 + 9 (`/review` B-119, 6).
+        """
+        report = event.report
+        key = event.key or f"exchange:{report.exchange_order_id or '-'}"
+        done = self._foreign_done.get(key, 0)
+        total = report.executed_quantity
+        if report.last_quantity is not None:
+            volume = report.last_quantity
+        elif total is not None:
+            volume = max(0, total - done)
+        else:
+            volume = 0
+        self._foreign_done[key] = max(done + volume, total or 0)
+        return volume
 
     def _left_alive_words(self) -> str:
         """Свои живые заявки у брокера с ключами — хвост строки остановки (D-198 п. 3).

@@ -264,7 +264,12 @@ class StatusPanel(QFrame):
         self.fact.setVisible(view.on or position is not None or bool(note))
         self._show_note(note)
         if position is None and note:
-            self.fact.set("не прочитана", self._theme.warning)
+            # «Не разобрать» — не «не прочитана»: портфель прочитан, а какая
+            # часть позиции робота, неизвестно (решение 0073, `/review` B-119, 2).
+            self.fact.set(
+                "не разобрать" if view.position_unsplit else "не прочитана",
+                self._theme.warning,
+            )
             self.fact.value.setToolTip(f"{note}\n\n{FACT_POSITION_HINT}")
             return
         if position is None:

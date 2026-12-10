@@ -43,8 +43,9 @@
 Здесь то же самое, по событиям (`DayEvent`). Источников два, путь один:
 
 * **бой** — исполнения брокера (`execution_events`): сторона и тикер берутся
-  из команды, по которой исполнение пришло, вход и выход различает проход
-  «первым вошёл — первым вышел» по каждому тикеру. Исполнения одной заявки
+  из команды, по которой исполнение пришло, вход и выход различает проигрыш
+  позиции робота по каждому тикеру (`_Replay`: вход начинает позицию заново,
+  выход через ноль не переходит, решение 0073). Исполнения одной заявки
   движок видит одной сделкой со средней ценой (Р6); сумма по исполнениям
   совпадает с ней, потому что результат линеен по объёму;
 * **симуляция** — журнал сделок её прогона (`trade_events`): у сделки вход
@@ -91,10 +92,13 @@ __all__ = [
     "AttributedExecution",
     "DayEvent",
     "OpeningFunds",
+    "OrderNames",
+    "RobotHolding",
     "TradingDay",
     "day_of",
     "entries_closed_date",
     "execution_events",
+    "robot_holding",
     "trade_events",
 ]
 
@@ -325,32 +329,132 @@ def _close_against(book: list[_Lot], sign: int, volume: int, price: float) -> tu
     return closed, points
 
 
+@dataclass(frozen=True, slots=True)
+class OrderNames:
+    """Что значат имена заявок движка — три предиката от сборки (`app/`).
+
+    Формат имён знает только движок (`engine.is_take_order`,
+    `closes_entries_day`, `is_entry_order`); слой данных получает их
+    значением и формат не повторяет. Предикаты исполняются **в потоке
+    базы** — обязаны быть чистыми функциями имени. Умолчаний нет нарочно:
+    забытый предикат — отказ вызова, а не тихо снятый запрет после перезапуска.
+
+    :param is_take: заявка — выход по уровню тейка.
+    :param closes_day: заявка закрыла день для входов.
+    :param is_entry: заявка — вход: с него позиция робота начинается заново (0073).
+    """
+
+    is_take: Callable[[str], bool]
+    closes_day: Callable[[str], bool]
+    is_entry: Callable[[str], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class RobotHolding:
+    """Позиция робота по инструменту — проигрыш журнала команд (решение 0073, `B-119`).
+
+    :param signed: со знаком; 0 — позиции нет.
+    :param price: средняя цена входа по исполнениям; `None` — позиции нет.
+    :param clear: журнал разобрался; `False` — выход в сторону позиции робота,
+        и какая у него позиция, не сказать.
+    :param since: момент последнего входа робота; `None` — входов не было.
+    """
+
+    signed: int = 0
+    price: float | None = None
+    clear: bool = True
+    since: datetime | None = None
+
+
+class _Replay:
+    """Проигрыш позиции робота по его исполнениям — **не сумма** (решение 0073, `B-119`).
+
+    Простая сумма исполнений робота врёт, проверено на базе владельца
+    08.12.2026: +10 при настоящем нуле. Позицию робота 13.11 закрыли мимо
+    программы (лишний лонг 1 с тех пор), а 07.12 выход робота купил 9 чужих
+    (подхват чужой позиции по 0070). Поэтому:
+
+    * **вход** робота (`is_entry`) начинает позицию заново: перед входом
+      брокер подтвердил, что позиции робота нет (`_admit(expected=0)`);
+      исполнения одного входа складываются;
+    * **выход** только уменьшает позицию и через ноль не переходит: остаток
+      сверх позиции робота у брокера — не робота;
+    * выход в сторону позиции — «не разобрать» до следующего входа.
+    """
+
+    def __init__(self, is_entry: Callable[[str], bool]) -> None:
+        self._is_entry = is_entry
+        self.books: dict[str, list[_Lot]] = {}
+        self.unclear: set[str] = set()
+        self.since: dict[str, datetime] = {}
+        self._entry_key: dict[str, str] = {}
+
+    def step(self, row: AttributedExecution) -> tuple[int, float]:
+        """Одно исполнение. Возврат — закрытый объём и пункты × объём."""
+        fill = row.execution
+        sign = 1 if CommandSide(row.side) is CommandSide.BUY else -1
+        book = self.books.setdefault(row.symbol, [])
+        if self._is_entry(row.order_id):
+            if self._entry_key.get(row.symbol) != fill.client_order_id:
+                book.clear()
+                self.unclear.discard(row.symbol)
+                self._entry_key[row.symbol] = fill.client_order_id
+                self.since[row.symbol] = fill.at
+            book.append(_Lot(sign, fill.volume, fill.price))
+            return 0, 0.0
+        self._entry_key.pop(row.symbol, None)
+        if book and book[0].sign == sign:
+            self.unclear.add(row.symbol)
+            return 0, 0.0
+        return _close_against(book, sign, fill.volume, fill.price)
+
+    def holding(self, symbol: str) -> RobotHolding:
+        book = self.books.get(symbol, [])
+        signed = sum(lot.sign * lot.volume for lot in book)
+        volume = sum(lot.volume for lot in book)
+        price = sum(lot.price * lot.volume for lot in book) / volume if volume else None
+        return RobotHolding(
+            signed=signed, price=price, clear=symbol not in self.unclear,
+            since=self.since.get(symbol),
+        )
+
+
+def robot_holding(
+    rows: Iterable[AttributedExecution], symbol: str, *, is_entry: Callable[[str], bool]
+) -> RobotHolding:
+    """Позиция робота по `symbol` — проигрыш его исполнений (`_Replay`). Порядок — исполнений."""
+    replay = _Replay(is_entry)
+    for row in rows:
+        replay.step(row)
+    return replay.holding(symbol)
+
+
 def execution_events(
     rows: Iterable[AttributedExecution],
     *,
     ruble_per_point: Mapping[str, float],
     is_take: Callable[[str], bool],
+    is_entry: Callable[[str], bool],
 ) -> tuple[DayEvent, ...]:
     """Исполнения счёта → события дня. Порядок строк — порядок исполнений.
 
-    Вход и выход различает проход по каждому тикеру: исполнение против
-    открытой позиции — выход (на закрытый объём), остаток — вход. Переворот
-    одним исполнением даёт одно событие с признаком выхода.
+    Вход и выход различает проигрыш позиции робота (`_Replay`, решение 0073):
+    до 08.12.2026 здесь было «первым вошёл — первым вышел» через всю историю
+    счёта, и лишний лонг 13.11 превратил бы первую продажу-вход робота
+    в выход с выдуманным результатом (−21 000 пунктов на базе владельца).
+    Выход сверх позиции робота считается только на закрытый объём.
 
     :param ruble_per_point: рублей за пункт по тикеру. Нужен только тикеру,
         у которого был выход; нет его — отказ, а не единица: результат
         в пунктах, выданный за рубли, ошибается в десятки раз.
+    :param is_entry: имя заявки движка → это вход (имя знает только движок).
     :raises ValueError: у тикера с выходом не назван вес пункта.
     """
-    books: dict[str, list[_Lot]] = {}
+    replay = _Replay(is_entry)
     events: list[DayEvent] = []
     for row in rows:
         fill = row.execution
-        sign = 1 if CommandSide(row.side) is CommandSide.BUY else -1
-        book = books.setdefault(row.symbol, [])
-        closed, points = _close_against(book, sign, fill.volume, fill.price)
-        if fill.volume > closed:
-            book.append(_Lot(sign, fill.volume - closed, fill.price))
+        closed, points = replay.step(row)
         gross = 0.0
         if closed:
             weight = ruble_per_point.get(row.symbol)

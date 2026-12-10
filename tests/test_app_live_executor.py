@@ -49,8 +49,6 @@ from engine import (
     EngineSettings,
     Mode,
     TradingWindow,
-    closes_entries_day,
-    is_take_order,
 )
 from engine.contracts import ExitReason, Fill, LevelTouch, OrderAction, OrderRequest, Side
 from engine.ports import ExecutionHalted, ExecutionRefused, Refusal
@@ -702,15 +700,16 @@ def test_position_closed_by_hand_stops_the_reversal(
     run(scenario())
 
 
-def test_position_mismatch_seen_by_the_stream_closes_everything_once(
+def test_a_foreign_trade_seen_by_the_stream_stops_without_any_order(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
-    """Расхождение, которое программа видела сама, — снять заявки, закрыть ОДИН раз, стоять.
+    """Решение 0073: чужая сделка из потока — остановка, ни снятий, ни закрытия.
 
-    Контракт докуплен руками, и сделка пришла потоком: робот встал (чужая
-    сделка), сверка 2в закрывает всё. У брокера лонг 2, по сделкам программы
-    тоже 2 — объём назван согласно, продажа на 2 ровно одна, «закрыта»
-    сказано по факту. Повторная сверка и любая заявка ничего не подают.
+    Контракт докуплен не роботом, и сделка пришла потоком: робот встал.
+    Сверка 2в больше ничего не закрывает: тейк робота у брокера жив и назван
+    в причине, позиция у брокера — лонг 2. Чужая покупка ушла в часть
+    не робота. Кнопка «Закрыть позицию» после неё тоже ничего не подаёт:
+    сделка не робота могла закрыть позицию робота, а могла открыть чужую.
     """
 
     async def scenario() -> None:
@@ -719,91 +718,38 @@ def test_position_mismatch_seen_by_the_stream_closes_everything_once(
             await rig.executor.submit(arm(110.0, LevelTouch.RISE))
             rig.broker.foreign_trade("1", 1, 100.0)
             await heard()
-            assert rig.executor.halted is not None
-            rig.exchange.plans.append(filled((2, 99.0)))
-            result = await reconcile(rig.executor, expected=1)
-            assert result.halted is not None and "закрыта заявкой FOK" in result.halted
-            assert rig.broker.live() == [], "тейк у брокера не снят"
-            assert rig.broker.position(TICKER) == 0
-            closing = [body for body in rig.sells() if body["timeInForce"] == FOK]
-            assert [body["orderQuantity"] for body in closing] == [2]
-            again = await reconcile(rig.executor, expected=1)
-            assert again.halted is not None
-            with pytest.raises(ExecutionHalted):
-                await submit_on_signal(rig, entry(at=BAR1))
-            assert [
-                body["orderQuantity"] for body in rig.sells() if body["timeInForce"] == FOK
-            ] == [
-                2
-            ], "закрыть всё подано второй раз"
-
-    run(scenario())
-
-
-def test_position_mismatch_unseen_by_the_stream_is_not_closed(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2: портфель и сделки программы расходятся — закрывающей заявки нет, обе цифры названы.
-
-    Лонг 2 у брокера, по сделкам программы лонг 1 (контракт докуплен мимо
-    потока, или портфель отстал): какое из двух верно, программа не знает,
-    и продажа на 2 по отставшему портфелю была бы шортом. Заявки сняты.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
-            rig.broker.outside = 1
+            halted = rig.executor.halted or ""
+            assert "решение 0073" in halted and "не подавала" in halted, halted
+            assert "У брокера живы заявки робота" in halted, halted
             result = await reconcile(rig.executor, expected=1)
             assert result.halted is not None
-            assert "лонг 2" in result.halted and "по сделкам программы — лонг 1" in result.halted
-            assert "не подана" in result.halted
-            assert rig.broker.live() == [], "тейк у брокера не снят"
-            assert [body for body in rig.sells() if body["timeInForce"] == FOK] == []
+            assert rig.broker.live() != [], "тейк робота у брокера снят"
+            assert _market_sells(rig) == [], "после чужой сделки ушла закрывающая"
             assert rig.broker.position(TICKER) == 2
+            assert rig.executor.foreign_held == 1
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and "не разобрать" in text, text
+            # Числа «у брокера / у робота» и сама сделка (0073, ответ 3). Без них
+            # человек получает «не разобрать» и не знает, что закрывать руками
+            # (правило 13). Мутации test-expert 08.12.2026, второй проход:
+            # выбросить из итога позиции или сделку — тест был зелёным.
+            assert "у брокера лонг 2" in text and "у робота по его сделкам лонг 1" in text, text
+            assert "покупка 1 по 100" in text, text
+            assert _market_sells(rig) == [], text
+            assert rig.broker.live() != [], "кнопка сняла тейк робота"
+            assert rig.broker.position(TICKER) == 2, text
 
     run(scenario())
 
 
-def test_a_failed_close_all_is_not_repeated_by_the_next_reconcile(
+def test_position_mismatch_unseen_by_the_stream_stops_without_any_order(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
-    """«Закрыть всё» — один раз за жизнь исполнителя, даже если первая попытка не закрыла.
+    """Решение 0073: портфель разошёлся с роботом мимо потока — остановка, заявок ноль.
 
-    Биржа отклонила закрывающую продажу, у брокера по-прежнему лонг 2.
-    Следующая сверка снова видит расхождение — и не подаёт вторую продажу:
-    программа, стреляющая рыночными заявками на каждой сверке, хуже
-    остановленной (С2). Текст говорит, что закрывать придётся человеку.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            rig.broker.foreign_trade("1", 1, 100.0)
-            await heard()
-            rig.exchange.plans.append(rejected("Инструмент на дискретном аукционе"))
-            first = await reconcile(rig.executor, expected=1)
-            assert first.halted is not None and "закрыть не удалось" in first.halted
-            assert rig.broker.position(TICKER) == 2
-            again = await reconcile(rig.executor, expected=1)
-            assert again.halted is not None and "уже пыталась" in again.halted
-            market_sells = [body for body in rig.sells() if body["timeInForce"] == FOK]
-            assert len(market_sells) == 1, "закрыть всё подано второй раз"
-
-    run(scenario())
-
-
-def test_a_mismatch_found_before_an_order_cancels_the_take_at_the_broker(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """Расхождение найдено проверкой перед заявкой — тейк у брокера снят.
-
-    Не сверка при старте (там живые заявки снимает разбор журнала),
-    а `_require_position` посреди торговли: у брокера лонг 2 (контракт
-    докуплен руками мимо потока), робот выходит из лонга 1. Тейк,
-    оставленный жить, исполнился бы без робота. Позиция не закрывается:
-    портфель (2) и сделки программы (1) расходятся (К2 `/risk` 01.11.2026).
+    Лонг 2 у брокера, у робота лонг 1: контракт докуплен мимо потока. Прежде
+    здесь снимались заявки (0020); теперь робот ничего не снимает и не
+    закрывает, а причина называет обе позиции и живой тейк робота.
     """
 
     async def scenario() -> None:
@@ -811,45 +757,40 @@ def test_a_mismatch_found_before_an_order_cancels_the_take_at_the_broker(
             await long_open(rig)
             await rig.executor.submit(arm(110.0, LevelTouch.RISE))
             rig.broker.outside = 1
-            rig.exchange.plans.append(filled((2, 99.0)))
+            result = await reconcile(rig.executor, expected=1)
+            halted = result.halted or ""
+            assert "лонг 2" in halted and "у робота лонг 1" in halted, halted
+            assert "решение 0073" in halted and "У брокера живы заявки робота" in halted, halted
+            assert rig.broker.live() != [], "тейк робота у брокера снят"
+            assert _market_sells(rig) == []
+            assert rig.broker.position(TICKER) == 2
+
+    run(scenario())
+
+
+def test_a_mismatch_found_before_an_order_leaves_the_take_and_names_it(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Расхождение найдено проверкой перед заявкой — остановка, тейк жив и назван (0073).
+
+    `_require_position` посреди торговли: у брокера лонг 2 (контракт докуплен
+    мимо потока), робот выходит из лонга 1. Робот ничего не подаёт и не
+    снимает: тейк у брокера остаётся, причина называет его ключом.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
+            rig.broker.outside = 1
             rig.clock.now = BAR1 + timedelta(seconds=5)
             with pytest.raises(ExecutionHalted) as halted:
                 await submit_on_signal(rig, leave())
             assert "лонг 2" in halted.value.human
-            assert rig.broker.live() == [], "тейк у брокера пережил «закрыть всё»"
+            assert "У брокера живы заявки робота" in halted.value.human, halted.value.human
+            assert rig.broker.live() != [], "тейк у брокера снят"
             assert rig.broker.position(TICKER) == 2
-            market_sells = [body for body in rig.sells() if body["timeInForce"] == FOK]
-            assert market_sells == [], "закрыто по портфелю, не согласному со сделками"
-
-    run(scenario())
-
-
-def test_a_close_all_names_the_take_it_could_not_cancel(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """«Закрыть всё» не смогло снять тейк — текст остановки это говорит.
-
-    Портфель (лонг 2) и сделки программы (лонг 1) расходятся, поэтому позиция
-    не закрывается (К2), а лимитный тейк у брокера, возможно, жив: исполнившись,
-    он продаст без робота. Промолчать об этом — оставить человека с уверенностью,
-    что заявок у брокера нет (правило 13). Случай «позиция и сделки согласны,
-    тейк жив» — `test_a_close_all_does_not_close_while_the_take_it_could_not_cancel_lives`.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
-            rig.broker.outside = 1
-            rig.broker.cancel_answers.append(Answer(False, ACCEPT.reply))
-            rig.exchange.plans.append(filled((2, 99.0)))
-            rig.clock.now = BAR1 + timedelta(seconds=5)
-            with pytest.raises(ExecutionHalted) as halted:
-                await submit_on_signal(rig, leave())
-            assert "Заявку (тейк лонга, по цене 110" in halted.value.human
-            assert "снять не удалось" in halted.value.human
-            assert "не подана" in halted.value.human
-            assert rig.broker.position(TICKER) == 2
+            assert _market_sells(rig) == [], "после расхождения ушла заявка"
 
     run(scenario())
 
@@ -973,13 +914,14 @@ def test_take_cancelled_by_someone_else_with_the_same_position_is_placed_again(
     run(scenario())
 
 
-def test_take_cancelled_by_someone_else_with_another_position_closes_everything(
+def test_take_cancelled_by_someone_else_with_another_position_stops_without_orders(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
-    """Тейк снят не нами, а позиция у брокера уже не та — «закрыть всё» и стоп (0020).
+    """Тейк снят не нами, а позиция у брокера уже не та — стоп без заявок (0073).
 
     Робот держит лонг 1, у брокера позиции нет (закрыли руками вместе
     с тейком). Тейк заново не ставится: он открыл бы шорт без сигнала.
+    Закрывать нечего и нечем: робот ничего не подаёт.
     """
 
     async def scenario() -> None:
@@ -994,10 +936,12 @@ def test_take_cancelled_by_someone_else_with_another_position_closes_everything(
                 await rig.executor.fills_at(bar(BAR0))
             text = halted.value.human
             assert "не сходится: у брокера позиции нет, у робота лонг 1" in text, text
-            assert "решение 0020" in text, text
+            assert "решение 0073" in text, text
             assert rig.broker.live() == []
             limits = [body for body in rig.creates() if body["timeInForce"] == DAY]
             assert len(limits) == 1, "снятый тейк поставлен заново при расходящейся позиции"
+            foks = [body for body in rig.creates() if body["timeInForce"] == FOK]
+            assert len(foks) == 1, "после расхождения ушла заявка FOK сверх входа"
 
     run(scenario())
 
@@ -1643,35 +1587,13 @@ def test_after_lost_answer_reconcile_cancels_the_live_order(
     run(scenario())
 
 
-def test_after_lost_answer_an_executed_order_is_flattened(
+def test_after_lost_answer_an_executed_order_is_left_and_named(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
-    """§8 №2, решение 0020: исполнилась без ответа — у брокера лонг, у робота ноль: закрыть."""
+    """§8 №2, решение 0073: исполнилась без ответа — у брокера лонг, у робота ноль: стоп.
 
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            rig.broker.create_answers.append(ANSWERS["принята, связь оборвана до ответа"])
-            rig.exchange.plans.extend([filled((1, 100.0)), filled((1, 98.0))])
-            with pytest.raises(ExecutionHalted):
-                await submit_on_signal(rig, entry())
-            result = await reconcile(rig.executor, expected=0)
-            assert result.halted is not None
-            assert rig.broker.position(TICKER) == 0
-            assert len(rig.sells()) == 1
-
-    run(scenario())
-
-
-def test_a_close_all_lands_in_the_day_under_its_real_name_and_is_not_a_take(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """«Закрыть всё» исполнителя входит в день счёта из базы — и тейком не считается.
-
-    Решение 0066: сделки «закрыть всё» идут мимо движка, и день после
-    перезапуска (Р7) знает о них только из таблицы исполнений. Проверяется
-    сквозной путь с настоящим именем команды, которое даёт исполнитель, а
-    не придуманное в тесте: вход 1 по 100 (ответ потерян), сверка закрывает
-    по 98 — день видит выход сегодня и минус 2 пункта × 10 ₽.
+    Прежде (0020) робот закрывал лонг сам; теперь ни одной заявки — позицию
+    у брокера закрывает владелец кнопкой или в приложении брокера.
     """
 
     async def scenario() -> None:
@@ -1682,15 +1604,8 @@ def test_a_close_all_lands_in_the_day_under_its_real_name_and_is_not_a_take(
                 await submit_on_signal(rig, entry())
             result = await reconcile(rig.executor, expected=0)
             assert result.halted is not None
-            day = await rig.book.worker.call(
-                lambda base: base.executions_day(
-                    ACCOUNT, BAR0.date(), ruble_per_point={TICKER: 10.0},
-                    is_take=is_take_order, closes_day=closes_entries_day,
-                )
-            )
-            assert (day.gross, day.last_exit_date) == (-20.0, BAR0.date())
-            assert day.take_profit_date is None, "«закрыть всё» засчитано тейком"
-            assert day.foreign == ()
+            assert rig.broker.position(TICKER) == 1
+            assert rig.sells() == [], "после расхождения ушла продажа"
 
     run(scenario())
 
@@ -2411,56 +2326,6 @@ def test_a_rest_that_could_not_be_cancelled_is_named_alive(
     run(scenario())
 
 
-def test_close_all_does_not_oversell_when_the_take_fills_during_its_cancel(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2 (S2): тейк исполнился при снятии, портфель отстал — «закрыть всё» не продаёт лишнего.
-
-    Два чтения портфеля разошлись (лонг 2, затем лонг 1), по сделкам
-    программы позиции нет: объём не назван надёжно, закрывающая заявка
-    не подана, человек получает все цифры. Исполненный тейк уходит движку
-    вместе с остановкой.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
-            [take] = rig.broker.live()
-            rig.broker.outside = 1
-            lag = {"once": False}
-
-            def racing_cancel(request: httpx.Request) -> httpx.Response:
-                if take.live:
-                    rig.broker.execute(take.key, 1, 110.0)
-                    lag["once"] = True
-                return honest_cancel(request)
-
-            def lagging(request: httpx.Request) -> httpx.Response:
-                if lag["once"]:
-                    lag["once"] = False
-                    rig.broker.outside += 1
-                    try:
-                        return honest_portfolio(request)
-                    finally:
-                        rig.broker.outside -= 1
-                return honest_portfolio(request)
-
-            honest_cancel = rig.broker.replace_route(CANCEL, racing_cancel)
-            honest_portfolio = rig.broker.replace_route(("GET", PORTFOLIO_PATH), lagging)
-            rig.clock.now = BAR1 + timedelta(seconds=5)
-            with pytest.raises(ExecutionHalted) as halted:
-                await submit_on_signal(rig, leave())
-            assert rig.broker.position(TICKER) == 1, "закрыть всё продало по отставшему портфелю"
-            assert [body for body in rig.sells() if body["timeInForce"] == FOK] == []
-            assert "не сходится" in halted.value.human and "не подана" in halted.value.human
-            assert "закрыта" not in halted.value.human
-            fill = only_fill(list(halted.value.fills))
-            assert (fill.order_id, fill.price) == (take_name(), 110.0)
-
-    run(scenario())
-
-
 def test_an_unresolved_command_fails_reconcile_and_its_later_fill_halts(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
@@ -2705,16 +2570,15 @@ def test_a_reversal_whose_portfolio_lags_past_the_pause_opens_the_short_without_
     run(scenario())
 
 
-def test_a_portfolio_that_never_catches_up_still_closes_all_and_halts(
+def test_a_portfolio_that_never_catches_up_halts_without_orders(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
-    """Решение 0020 живо: портфель всё время «лонг 1», по сделкам потока ноль — стоп.
+    """Решение 0073: портфель всё время «лонг 1», по сделкам потока ноль — стоп без заявок.
 
-    Пауза 30 с перед входом и столько же на чтения «закрыть всё»: портфель
+    Пауза 30 с перед входом и столько же на второе перечитывание: портфель
     так и не сошёлся со сделками. Стережёт: робот остановлен, вход в шорт
-    не подан, закрывающей заявки по несогласному чтению нет (К2) — человек
-    получает обе цифры. Третьей паузы нет: чтения «закрыть всё», сделанные
-    до остановки, не повторяются.
+    не подан, закрывающей заявки нет — человек получает обе цифры. Третьей
+    паузы нет.
     """
 
     async def scenario() -> None:
@@ -2730,7 +2594,7 @@ def test_a_portfolio_that_never_catches_up_still_closes_all_and_halts(
             await heard()
             text = halted.value.human
             assert rig.executor.halted is not None
-            assert "не сошёлся" in text and "не сходится" in text and "0020" in text, text
+            assert "не сошёлся" in text and "0073" in text and "лонг 1" in text, text
             assert rig.broker.position(TICKER) == 0, "вход по отставшему портфелю дал шорт"
             assert len(rig.sells()) == 1, "после выхода ушла продажа"
             assert sum(rig.slept) == 60.0, rig.slept
@@ -2999,9 +2863,8 @@ def test_a_reversal_whose_portfolio_lags_longer_than_settle_stops_as_before(
     """B-099: портфель отстаёт дольше паузы — остановка, как прежде; шорта и продажи нет.
 
     Стережёт: перечитывание перед заявкой ограничено `position_settle`
-    в сумме — не сошлось за паузу, значит «закрыть всё» и остановка (0020),
-    а не бесконечный опрос и не вход по отставшему портфелю. Оба чтения
-    в «закрыть всё» ещё отстают — объём не назван, продажи нет.
+    в сумме — не сошлось за паузу, значит второе перечитывание и остановка
+    без заявок (0073), а не бесконечный опрос и не вход по отставшему портфелю.
     """
     monkeypatch.setattr(live_executor, "_SETTLE_STEP", 0.01)
     limits = replace(FAST, position_settle=0.03)
@@ -3019,11 +2882,11 @@ def test_a_reversal_whose_portfolio_lags_longer_than_settle_stops_as_before(
             assert rig.broker.position(TICKER) == 0, "вход по отставшему портфелю дал шорт"
             assert len(rig.sells()) == 1
             # Перед входом: чтение и три перечитывания (0,03 с шагом 0,01);
-            # в «закрыть всё» — так же, до схода с позицией по сделкам
-            # (`/risk` 13.11.2026, п. 2): чтение и три перечитывания.
+            # второе перечитывание — так же, до схода с позицией по сделкам:
+            # чтение и три перечитывания.
             assert _reads(rig, ("GET", PORTFOLIO_PATH)) - before == 1 + 3 + 1 + 3
             text = halted.value.human
-            assert "не сошёлся" in text and "не сходится" in text, text
+            assert "не сошёлся" in text and "0073" in text, text
             assert not [note for note in rig.notices if "отстал" in note], rig.notices
 
     run(scenario())
@@ -3116,146 +2979,6 @@ def test_a_halt_arriving_while_an_exit_is_checked_sends_no_order(
             assert "Биржа отклонила заявку" in halted.value.human
             assert _market_sells(rig) == [], "после остановки ушла продажа"
             assert rig.broker.position(TICKER) == 1
-
-    run(scenario())
-
-
-def test_close_all_without_known_deals_does_not_sell_on_two_disagreeing_reads(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2: позиция по сделкам ещё неизвестна — закрывают только два согласных чтения.
-
-    Сверка при старте: совпавшего чтения не было, сверять портфель не с чем,
-    кроме него самого. Между двумя чтениями перед закрытием позиция выросла
-    (лонг 1, затем лонг 2): продажа по любому из них — догадка. Заявки нет,
-    текст называет обе цифры и «по сделкам программы — неизвестна».
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            rig.broker.outside = 1
-            reads: list[int] = []
-
-            def growing(request: httpx.Request) -> httpx.Response:
-                reads.append(1)
-                # Сверка: чтение и перечитывание (пауза 0, B-111); перед
-                # закрытием — два чтения, между ними докуплено руками.
-                if len(reads) == 4:
-                    rig.broker.outside = 2
-                return honest(request)
-
-            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), growing)
-            rig.exchange.plans.append(filled((1, 99.0)))
-            result = await reconcile(rig.executor, expected=0)
-            text = result.halted or ""
-            assert "лонг 2" in text and "чтением раньше — лонг 1" in text
-            assert "по сделкам программы — неизвестна" in text and "не подана" in text
-            assert rig.creates() == [], "закрыто по одному чтению портфеля"
-            assert rig.broker.position(TICKER) == 2
-
-    run(scenario())
-
-
-def test_a_close_all_that_leaves_a_position_does_not_say_closed(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2: закрывающая исполнилась, а позиция после неё не ноль — «закрыта» не пишется.
-
-    Объём согласен (лонг 2 в портфеле и по сделкам), продажа на 2 исполнена,
-    но пока она шла, контракт докупили руками. «Закрыта» — только по нулевой
-    позиции после закрывающей: текст называет исполнение и то, что осталось.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            rig.broker.foreign_trade("1", 1, 100.0)
-            await heard()
-
-            def close_while_bought_by_hand(fake: FakeBroker, order: BookOrder) -> None:
-                fake.execute(order.key, 2, 99.0)
-                fake.outside += 1
-
-            rig.exchange.plans.append(close_while_bought_by_hand)
-            result = await reconcile(rig.executor, expected=1)
-            text = result.halted or ""
-            assert _market_sells(rig) == [2]
-            assert "закрыта" not in text, "«закрыта» при оставшейся позиции"
-            assert "исполнена по 99" in text and "у брокера лонг 1" in text
-            assert rig.broker.position(TICKER) == 1
-
-    run(scenario())
-
-
-def test_a_close_all_whose_check_after_fails_does_not_say_closed(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2: закрывающая исполнилась, а позицию после неё прочитать нельзя — «проверьте сами».
-
-    Нулевой позиции никто не видел: «закрыта» было бы утверждением без
-    проверки. Отказ чтения — слова в тексте остановки, а не исключение
-    из сверки.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            rig.broker.foreign_trade("1", 1, 100.0)
-            await heard()
-            broken = [False]
-
-            def portfolio(request: httpx.Request) -> httpx.Response:
-                if broken[0]:
-                    return httpx.Response(503, text="Service Unavailable")
-                return honest(request)
-
-            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), portfolio)
-
-            def close_then_portfolio_breaks(fake: FakeBroker, order: BookOrder) -> None:
-                fake.execute(order.key, 2, 99.0)
-                broken[0] = True
-
-            rig.exchange.plans.append(close_then_portfolio_breaks)
-            result = await reconcile(rig.executor, expected=1)
-            text = result.halted or ""
-            assert "закрыта" not in text, "«закрыта» без чтения позиции после закрытия"
-            assert "исполнена по 99" in text and "прочитать не удалось" in text
-            assert "проверьте её сами" in text
-            assert _market_sells(rig) == [2]
-
-    run(scenario())
-
-
-def test_a_close_all_that_cannot_read_the_portfolio_tells_to_close_by_hand(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2: расхождение найдено, а портфель перед закрытием не читается — заявки нет, сказано.
-
-    Проверка перед выходом прочитала лонг 2 при лонге 1 у робота, «закрыть
-    всё» читает портфель ещё раз — отказ. Объёма нет: закрывающая не подаётся,
-    и человеку это сказано словами, а не пустой строкой.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            rig.broker.outside = 1
-            reads: list[int] = []
-
-            def failing_after_two(request: httpx.Request) -> httpx.Response:
-                reads.append(1)
-                if len(reads) > 2:
-                    return httpx.Response(503, text="Service Unavailable")
-                return honest(request)
-
-            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), failing_after_two)
-            rig.clock.now = BAR1 + timedelta(seconds=5)
-            with pytest.raises(ExecutionHalted) as halted:
-                await submit_on_signal(rig, leave())
-            text = halted.value.human
-            assert "прочитать не удалось" in text and "закройте позицию сами" in text
-            assert _market_sells(rig) == []
-            assert rig.broker.position(TICKER) == 2
 
     run(scenario())
 
@@ -3480,78 +3203,6 @@ def test_rearming_the_level_after_a_reconcile_keeps_the_one_take(
             assert (fill.order_id, fill.price) == (take_name(), 110.0)
 
     run(scenario())
-
-
-def test_a_close_all_does_not_say_closed_while_the_portfolio_lags_a_seen_trade(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """К2: после закрывающей портфель показывает ноль, а поток видел ещё покупку — не «закрыта».
-
-    Портфель отстаёт от потока сделок (посылка К2): пока шла продажа на 2,
-    по тикеру прошла покупка 1, поток её показал, портфель ещё нет. Ноль
-    в портфеле здесь — отставание, а не закрытая позиция: текст называет
-    обе цифры.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            rig.broker.foreign_trade("1", 1, 100.0)
-            await heard()
-
-            def close_while_a_lagging_buy(fake: FakeBroker, order: BookOrder) -> None:
-                fake.execute(order.key, 2, 99.0)
-                fake.foreign_trade("1", 1, 100.0)
-                fake.outside -= 1  # портфель этой покупки ещё не показывает
-
-            rig.exchange.plans.append(close_while_a_lagging_buy)
-            result = await reconcile(rig.executor, expected=1)
-            text = result.halted or ""
-            assert _market_sells(rig) == [2]
-            assert "закрыта" not in text, "«закрыта» по отставшему портфелю"
-            assert "у брокера позиции нет" in text and "по сделкам программы — лонг 1" in text
-
-    run(scenario())
-
-
-def test_a_close_all_does_not_close_while_the_take_it_could_not_cancel_lives(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """D-198 п. 2: свою заявку снять не удалось — «закрыть всё» закрывающую не подаёт.
-
-    Как кнопка «Закрыть позицию» (`_hand_close`). Прежде здесь уходила
-    продажа на 2, а лимитный тейк на 2 оставался жив: исполнившись, он
-    открыл бы шорт 2 без робота. Портфель и сделки потока согласны (лонг 2),
-    так что заявку останавливает именно живой тейк, а не расхождение (К2).
-    Текст называет тейк с ключом и говорит, что позиция не закрывается.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig, volume=2)
-            await rig.executor.submit(arm(110.0, LevelTouch.RISE, volume=2))
-            take_key = str(rig.creates()[-1]["clientOrderId"])
-            rig.broker.cancel_answers.append(Answer(False, ACCEPT.reply))
-            rig.exchange.plans.append(filled((2, 99.0)))
-            rig.clock.now = BAR1 + timedelta(seconds=5)
-            rig.minutes.append(minute(BAR1, low=99.0))
-            with pytest.raises(ExecutionHalted) as halted:
-                await submit_on_signal(rig, leave(volume=1))
-            text = halted.value.human
-            assert "Заявку (тейк лонга, по цене 110" in text and "снять не удалось" in text
-            assert take_key in text, text
-            assert "Позиция не закрывается" in text, text
-            assert [body for body in rig.sells() if body["timeInForce"] == FOK] == [], (
-                "закрывающая FOK ушла поверх живого тейка"
-            )
-            live = [(one.order_type, one.time_in_force) for one in rig.broker.live()]
-            assert live == [("2", DAY)]
-            assert rig.broker.position(TICKER) == 2
-
-    run(scenario())
-
-
-# --- B-079: сверка после связи не снимает свой живой тейк ---
 
 
 async def _reconnect(rig: Rig, gate: asyncio.Event, while_down: Callable[[], None]) -> None:
@@ -4353,3 +4004,757 @@ def test_a_take_filled_at_the_broker_writes_one_line_to_the_technical_log(
     assert len(lines) == 1, lines
     assert lines[0].startswith("боевой исполнитель: Заявка (тейк лонга"), lines
     assert "исполнение 10:00:04 МСК" in lines[0], lines
+
+
+# --- B-119, решение 0073: позиция не робота у брокера ------------------------
+
+
+def test_with_a_foreign_short_the_robot_trades_only_its_own_volume(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Шорт 9 не робота у брокера: вход и выход по сигналу — ровно на 1 (0073).
+
+    Сборка назвала часть не робота (`hold_foreign(-9)`): проверка перед входом
+    видит у робота ноль при шорте 9 у брокера, перед выходом — лонг 1 при
+    шорте 8. Продажа выхода — 1, а не 9 и не 8; шорт 9 у брокера остаётся.
+    Мутация: чтение позиции без вычета части не робота — расхождение и стоп.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            rig.broker.outside = -9
+            rig.executor.hold_foreign(-9)
+            await long_open(rig)
+            assert rig.broker.position(TICKER) == -8
+            rig.exchange.plans.append(filled((1, 101.0)))
+            rig.clock.now = BAR1 + timedelta(seconds=5)
+            await submit_on_signal(rig, leave())
+            assert rig.executor.halted is None, rig.executor.halted
+            assert _market_sells(rig) == [1]
+            assert rig.broker.position(TICKER) == -9
+
+    run(scenario())
+
+
+# --- test-expert 08.12.2026: сторожа, которых не хватило мутациям ------------
+
+
+def test_a_mismatch_halt_names_the_trailing_level_that_nobody_watches_any_more(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Решение 0073: причина остановки называет скользящий тейк, который больше никто не ведёт.
+
+    Уровень трейлинга 95 под лонгом 1 сторожит программа по минуткам —
+    заявки у брокера под ним нет (`D-196`). После остановки сторож ничего
+    не подаёт, и позиция робота остаётся без тейка. Промолчать — оставить
+    человека уверенным, что тейк есть (правило 13). Мутация (test-expert
+    08.12.2026): `_unwatched_words` всегда пустая — весь набор был зелёным.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            await rig.executor.submit(arm(95.0, LevelTouch.FALL))
+            sent = len(rig.creates())
+            rig.broker.outside = 1
+            result = await reconcile(rig.executor, expected=1)
+            halted = result.halted or ""
+            assert "лонг 2" in halted and "у робота лонг 1" in halted, halted
+            assert "уровень 95" in halted and "не ведёт никто" in halted, halted
+            assert len(rig.creates()) == sent, "после расхождения ушла заявка"
+            assert rig.broker.position(TICKER) == 2
+
+    run(scenario())
+
+
+# --- «Закрыть позицию»: защиты закрывающей заявки (перенесены с «закрыть всё») -
+#
+# Решение 0073 убрало автоматическое «закрыть всё» (0020) и вместе с ним
+# десять тестов, которые стерегли закрывающую заявку. Сама заявка осталась —
+# её подаёт кнопка «Закрыть позицию» (`close_by_hand` → `_close_position`),
+# и защиты стерегутся теперь на ней: не продать лишнего, объём — только по
+# согласным чтениям, «закрыта» — только по нулю после заявки (test-expert
+# 08.12.2026).
+
+
+@pytest.mark.parametrize("grows_after", [1, 2], ids=["before-cancel", "between-reads"])
+def test_the_close_button_without_known_deals_sells_only_on_agreeing_reads(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker, grows_after: int
+) -> None:
+    """К2 на кнопке: позиция по сделкам неизвестна — объём только по двум согласным чтениям.
+
+    Исполнитель на одну команду (бой выключен): сделок потока нет, позиция
+    по сделкам — чтение до снятия заявок. Контракт докуплен руками — после
+    этого чтения или между двумя чтениями закрытия. Продажа по любому
+    из чтений — догадка: заявки нет, итог называет оба чтения и позицию
+    по сделкам. Прежде — `test_close_all_without_known_deals_does_not_sell_on_
+    two_disagreeing_reads`.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            rig.broker.outside = 1
+            reads: list[int] = []
+
+            def growing(request: httpx.Request) -> httpx.Response:
+                answer = honest(request)
+                reads.append(1)
+                if len(reads) == grows_after:
+                    rig.broker.outside = 2
+                return answer
+
+            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), growing)
+            text, sent = await rig.executor.close_by_hand(stop=False)
+            assert not sent and rig.creates() == [], f"продано по несогласным чтениям: {text}"
+            assert "лонг 2" in text and "по сделкам программы — лонг 1" in text, text
+            assert "не подана" in text and "закрыта" not in text, text
+            assert rig.broker.position(TICKER) == 2
+
+    run(scenario())
+
+
+def test_the_close_button_in_live_sells_only_when_the_portfolio_agrees_with_the_deals(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """К2 на кнопке в бою: портфель (лонг 2) не сошёлся со сделками потока (лонг 1) — заявки нет.
+
+    Позиция по сделкам потока известна, и объём закрытия — только чтение,
+    равное ей. Портфель всё время показывает лишний контракт: продажа 2
+    по чтению или 1 по сделкам — догадка. Итог называет обе цифры.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            rig.broker.outside = 1
+            sent_before = len(rig.creates())
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and len(rig.creates()) == sent_before, text
+            assert "лонг 2" in text and "по сделкам программы — лонг 1" in text, text
+            assert "не подана" in text, text
+            assert rig.broker.position(TICKER) == 2
+
+    run(scenario())
+
+
+def test_the_close_button_does_not_say_closed_while_a_position_is_left(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """«Закрыта» — только по нулю после заявки: пока шла продажа, контракт докупили руками.
+
+    Закрывающая на 1 исполнена по 99, а у брокера после неё лонг 1. Итог
+    называет исполнение и то, что осталось, — не «закрыта». Прежде —
+    `test_a_close_all_that_leaves_a_position_does_not_say_closed`.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+
+            def close_while_bought_by_hand(fake: FakeBroker, order: BookOrder) -> None:
+                fake.execute(order.key, 1, 99.0)
+                fake.outside += 1
+
+            rig.exchange.plans.append(close_while_bought_by_hand)
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert sent and _market_sells(rig) == [1], text
+            assert "закрыта" not in text, f"«закрыта» при оставшейся позиции: {text}"
+            assert "исполнена по 99" in text and "у брокера лонг 1" in text, text
+            assert rig.broker.position(TICKER) == 1
+
+    run(scenario())
+
+
+def test_the_close_button_whose_check_after_fails_does_not_say_closed(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Закрывающая исполнена, а позицию после неё не прочитать — «проверьте сами», не «закрыта».
+
+    Нулевой позиции никто не видел: «закрыта» было бы утверждением без
+    проверки. Прежде — `test_a_close_all_whose_check_after_fails_does_not_say_closed`.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            broken = [False]
+
+            def portfolio(request: httpx.Request) -> httpx.Response:
+                if broken[0]:
+                    return httpx.Response(503, text="Service Unavailable")
+                return honest(request)
+
+            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), portfolio)
+
+            def close_then_portfolio_breaks(fake: FakeBroker, order: BookOrder) -> None:
+                fake.execute(order.key, 1, 99.0)
+                broken[0] = True
+
+            rig.exchange.plans.append(close_then_portfolio_breaks)
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert sent and _market_sells(rig) == [1], text
+            assert "закрыта" not in text, f"«закрыта» без чтения позиции после заявки: {text}"
+            assert "исполнена по 99" in text and "прочитать не удалось" in text, text
+            assert "проверьте её сами" in text, text
+
+    run(scenario())
+
+
+def test_the_close_button_that_cannot_read_the_portfolio_before_closing_sends_nothing(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Позиция прочитана до снятия, а перед закрытием портфель не читается — заявки нет, сказано.
+
+    Объёма нет: закрывающая не подаётся, и человеку это сказано словами,
+    а не пустой строкой. Прежде — `test_a_close_all_that_cannot_read_the_
+    portfolio_tells_to_close_by_hand`.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            reads: list[int] = []
+
+            def failing_after_one(request: httpx.Request) -> httpx.Response:
+                reads.append(1)
+                if len(reads) > 1:
+                    return httpx.Response(503, text="Service Unavailable")
+                return honest(request)
+
+            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), failing_after_one)
+            sent_before = len(rig.creates())
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and len(rig.creates()) == sent_before, text
+            assert "прочитать не удалось" in text and "закройте позицию сами" in text, text
+            assert rig.broker.position(TICKER) == 1
+
+    run(scenario())
+
+
+def test_the_close_button_does_not_close_while_the_take_it_could_not_cancel_lives(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """D-198 п. 2 на кнопке: тейк робота снять не удалось — закрывающей нет, тейк назван.
+
+    Портфель и сделки согласны (лонг 2), так что заявку останавливает
+    именно живой тейк: исполнившись после закрытия, он открыл бы шорт 2
+    без робота. Прежде — `test_a_close_all_does_not_close_while_the_take_
+    it_could_not_cancel_lives`.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig, volume=2)
+            await rig.executor.submit(arm(110.0, LevelTouch.RISE, volume=2))
+            rig.broker.cancel_answers.append(Answer(False, ACCEPT.reply))
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and _market_sells(rig) == [], text
+            assert "снять не удалось" in text and "Позиция не закрывается" in text, text
+            live = [(one.order_type, one.time_in_force) for one in rig.broker.live()]
+            assert live == [("2", DAY)], live
+            assert rig.broker.position(TICKER) == 2
+
+    run(scenario())
+
+
+def test_the_close_button_does_not_oversell_when_the_take_fills_during_its_cancel(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Тейк исполнился при снятии, портфель отстал — кнопка в бою не продаёт второй раз.
+
+    По сделкам потока после тейка позиции нет, а портфель ещё показывает
+    лонг 1: закрывающая по нему продала бы второй раз (шорт 1). Прежде —
+    `test_close_all_does_not_oversell_when_the_take_fills_during_its_cancel`;
+    без боя то же стережёт `test_a_take_filled_while_cancelling_is_not_sold_again`.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
+            [take] = rig.broker.live()
+            lagging = [False]
+
+            def racing_cancel(request: httpx.Request) -> httpx.Response:
+                if take.live:
+                    rig.broker.execute(take.key, 1, 110.0)
+                    lagging[0] = True
+                return honest_cancel(request)
+
+            def lagging_portfolio(request: httpx.Request) -> httpx.Response:
+                if not lagging[0]:
+                    return honest_portfolio(request)
+                rig.broker.outside += 1
+                try:
+                    return honest_portfolio(request)
+                finally:
+                    rig.broker.outside -= 1
+
+            honest_cancel = rig.broker.replace_route(CANCEL, racing_cancel)
+            honest_portfolio = rig.broker.replace_route(("GET", PORTFOLIO_PATH), lagging_portfolio)
+            await heard()
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and _market_sells(rig) == [], f"продано по отставшему портфелю: {text}"
+            assert rig.broker.position(TICKER) == 0, text
+            assert "закрывающая заявка не подана" in text, text
+
+    run(scenario())
+
+
+def test_the_close_button_in_live_that_cannot_read_the_position_touches_nothing(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Р3 на кнопке в бою: позиция не прочиталась — тейк не снимается, заявок нет, сказано.
+
+    Снять тейк до чтения позиции — при сбое чтения оставить лонг без тейка
+    и без закрытия (`/risk` 13.11.2026). Без боя то же стережёт
+    `test_an_unread_position_leaves_the_take_alone`, но там с 08.12.2026
+    первым читает позицию раздел «робота / не робота» (`_hand_split`), и до
+    этой проверки исполнителя дело не доходит. Мутация (test-expert
+    08.12.2026): при отказе чтения считать позицию нулём и идти дальше —
+    весь набор был зелёным.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
+            rig.broker.replace_route(
+                ("GET", PORTFOLIO_PATH),
+                lambda _request: httpx.Response(503, text="Service Unavailable"),
+            )
+            sent_before = len(rig.creates())
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and len(rig.creates()) == sent_before, text
+            assert [kind for kind, _ in rig.broker.commands if kind == "cancel"] == [], text
+            assert len(rig.broker.live()) == 1, f"тейк снят при непрочитанной позиции: {text}"
+            assert "прочитать не удалось" in text and "не тронуты" in text, text
+
+    run(scenario())
+
+
+def test_the_close_button_does_not_say_nothing_to_close_while_the_deals_hold_a_position(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Портфель показывает ноль, а по сделкам потока у робота лонг 1 — не «закрывать нечего».
+
+    Исключение «ноль в портфеле — закрывать нечего» верно, только когда
+    и сделки говорят ноль (B-099: портфель догнал выход). Здесь сделки
+    говорят лонг 1: «нечего» было бы ложным советом. Итог называет обе
+    цифры, заявки нет.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            rig.broker.outside = -1
+            sent_before = len(rig.creates())
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and len(rig.creates()) == sent_before, text
+            assert "закрывать нечего" not in text, text
+            assert "по сделкам программы — лонг 1" in text and "не подана" in text, text
+
+    run(scenario())
+
+
+def test_the_close_button_in_live_closes_once_the_portfolio_catches_up(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Портфель отстал на одно чтение — кнопка перечитывает и закрывает, а не отказывает.
+
+    `/risk` 13.11.2026, п. 2: при известной позиции по сделкам портфель
+    перечитывается до схода с ней. Первое чтение закрытия ещё показывает
+    лонг 2, следующее — лонг 1, как сделки: закрывающая на 1 подана,
+    позиция закрыта.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            reads: list[int] = []
+
+            def lagging_once(request: httpx.Request) -> httpx.Response:
+                reads.append(1)
+                if len(reads) != 2:
+                    return honest(request)
+                rig.broker.outside += 1
+                try:
+                    return honest(request)
+                finally:
+                    rig.broker.outside -= 1
+
+            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), lagging_once)
+            rig.exchange.plans.append(filled((1, 99.0)))
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert sent and _market_sells(rig) == [1], text
+            assert "закрыта" in text and rig.broker.position(TICKER) == 0, text
+
+    run(scenario())
+
+
+def test_a_foreign_trade_while_the_robot_is_flat_keeps_the_split_known(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """0073, ответ 2: чужая сделка при нулевой позиции робота — стоп, но раздел известен.
+
+    Позицию робота такая сделка задеть не могла: вся она — не робота
+    (`foreign_held` −1), раздел не теряется (`split_lost` пуст). Кнопка
+    «Закрыть позицию» работает по нему: у робота позиции нет — заявок ноль.
+    Мутация: терять раздел при любой чужой сделке — кнопка ответит «не разобрать».
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            assert await rig.executor.check_position(0) == 0
+            rig.broker.foreign_trade("2", 1, 100.0)
+            await heard()
+            assert rig.executor.halted is not None
+            assert rig.executor.split_lost == "", rig.executor.split_lost
+            assert rig.executor.foreign_held == -1
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and "Позиции робота у брокера нет" in text, text
+            assert "торгует дальше" not in text, "робот стоит, а кнопка пишет «торгует дальше»"
+            assert rig.creates() == [], text
+            assert rig.broker.position(TICKER) == -1
+
+    run(scenario())
+
+
+def test_a_foreign_trade_before_the_robot_position_is_reconciled_loses_the_split(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """0073: чужая сделка, пока позиция робота ещё не сверена, — раздел неизвестен.
+
+    Сверки не было (`robot_held` — `None`): у робота могла быть позиция,
+    и сделка могла её закрыть. Раздел помечается неизвестным, как при
+    позиции робота; кнопка ничего не трогает и говорит, что позиция робота
+    не сверялась. Мутация (test-expert 08.12.2026, второй проход): считать
+    несверенную позицию нулём (`if self._ledger and …`) — весь набор был
+    зелёным.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            assert rig.executor.robot_held is None, "сверка уже была — проверять нечего"
+            rig.broker.foreign_trade("2", 1, 100.0)
+            await heard()
+            assert rig.executor.halted is not None
+            assert "продажа 1" in rig.executor.split_lost, rig.executor.split_lost
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            assert not sent and rig.creates() == [], text
+            assert "не сверялась" in text and "шорт 1" in text, text
+            assert rig.broker.position(TICKER) == -1
+
+    run(scenario())
+
+
+# --- B-119, `/review` и `/risk` 08.12.2026 ------------------------------------
+
+
+def test_a_trade_not_by_the_robot_during_the_close_button_sends_no_closing_order(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """`/risk` B-119, 1: чужая сделка пришла, пока «Закрыть позицию» читала портфель.
+
+    У робота лонг 1; кнопка сняла тейк и читает портфель — в это время
+    владелец продал 1 руками. Чужая продажа ушла в часть не робота, и
+    «брокер минус не робота» снова 1: прежде уходила FOK на продажу 1, и у
+    брокера оставался шорт 1. Теперь перед подачей проверяется, что часть
+    не робота не сдвинулась: продаж ноль, у брокера ноль, итог «не подана».
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            reads: list[int] = []
+
+            def owner_sells_by_hand(request: httpx.Request) -> httpx.Response:
+                reads.append(1)
+                if len(reads) == 2:
+                    rig.broker.foreign_trade("2", 1, 100.0)
+                return honest(request)
+
+            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), owner_sells_by_hand)
+            rig.exchange.plans.append(filled((1, 99.0)))
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            await heard()
+            assert not sent and _market_sells(rig) == [], text
+            assert rig.broker.position(TICKER) == 0, text
+            assert "не подана" in text and "закрыта" not in text, text
+            # Заявок робота кнопка не снимала — так и сказано (находка А, вторая ветка).
+            assert "не тронуты" in text and "без тейка" not in text, text
+
+    run(scenario())
+
+
+def test_a_trade_not_by_the_robot_after_the_button_took_the_take_says_it_is_gone(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """`/risk` B-119, находка А: кнопка уже сняла тейк — «заявки не тронуты» было бы ложью.
+
+    Лонг 1 робота с тейком. «Закрыть позицию» сняла тейк и читает портфель —
+    в это время программа заказчика купила 9. Закрывающая не уходит, а итог
+    говорит, что тейк снят этой кнопкой, позиция робота без тейка и выхода,
+    и её надо закрыть самому.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            await submit_on_signal(rig, arm(101.0, LevelTouch.RISE))
+            reads: list[int] = []
+
+            def customer_buys(request: httpx.Request) -> httpx.Response:
+                reads.append(1)
+                if len(reads) == 2:
+                    rig.broker.foreign_trade("1", 9, 100.0)
+                return honest(request)
+
+            honest = rig.broker.replace_route(("GET", PORTFOLIO_PATH), customer_buys)
+            rig.exchange.plans.append(filled((1, 99.0)))
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            await heard()
+            assert not sent and _market_sells(rig) == [], text
+            assert rig.broker.live() == [], "сценарий не тот: тейк робота не снят"
+            assert "без тейка" in text and "закройте" in text, text
+            # Какую позицию закрывать руками — названо (правило 13). Мутация
+            # test-expert 09.12.2026: убрать позицию из слов — тест был зелёным.
+            assert "позиция робота (лонг 1) теперь без тейка" in text, text
+            assert "не тронуты" not in text, text
+
+    run(scenario())
+
+
+def test_a_trade_not_by_the_robot_while_the_close_is_priced_sends_no_closing_order(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/risk` B-119, 1: чужая сделка пришла уже после чтений — пока кнопка считала цену FOK.
+
+    Чтения портфеля сошлись с позицией робота (лонг 1), и кнопка читает
+    последнюю минутку для цены заявки. В это время владелец продал 1 руками,
+    поток принёс сделку. Проверка «раздел не сдвинулся» обязана стоять после
+    расчёта цены, прямо перед подачей: проверка до него этой сделки ещё
+    не видела бы, и продажа 1 оставила бы у брокера шорт 1. Мутация
+    (test-expert 08.12.2026, третий проход): перенести проверку перед
+    `_fok_now` — `test_a_trade_not_by_the_robot_during_the_close_button_...`
+    оставался зелёным: там сделка приходит во время чтений.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            armed = [True]
+
+            async def owner_sells_while_priced(since: datetime) -> list[Candle]:
+                if armed[0]:
+                    armed[0] = False
+                    rig.broker.foreign_trade("2", 1, 100.0)
+                    await heard()
+                return [one for one in rig.minutes if one.time >= since]
+
+            # Входной порт исполнителя — минутки потока (`Wiring.minutes`): тот же
+            # ответ, что у стенда, но с паузой, в которую поток приносит сделку.
+            monkeypatch.setattr(rig.executor, "_minutes", owner_sells_while_priced)
+            rig.exchange.plans.append(filled((1, 99.0)))
+            text, sent = await rig.executor.close_by_hand(stop=True)
+            await heard()
+            assert not armed[0], "кнопка не считала цену по минутке — сценарий не тот"
+            assert not sent and _market_sells(rig) == [], text
+            assert rig.broker.position(TICKER) == 0, text
+            assert "не подана" in text and "закрыта" not in text, text
+
+    run(scenario())
+
+
+def test_buttons_after_a_halt_do_not_say_the_robot_trades_on(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """`/risk` B-119, 2: робот уже стоит — «Снять заявку» не пишет «торгует дальше».
+
+    Лонг 1 робота и тейк; программа заказчика купила 9 — робот встал, причина
+    называет позицию робота и что выхода по окну не будет (`/risk` 5). Тейк
+    снят кнопкой: итог — «робот остановлен, позицию никто не ведёт».
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            await submit_on_signal(rig, arm(101.0, LevelTouch.RISE))
+            rig.broker.foreign_trade("1", 9, 100.0)
+            await heard()
+            halted = rig.executor.halted or ""
+            assert "Позиция робота — лонг 1" in halted and "по концу окна" in halted, halted
+            [key] = [str(body["clientOrderId"]) for body in rig.creates()[-1:]]
+            text = await rig.executor.cancel_by_hand(key, stop=True)
+            assert "торгует дальше" not in text, text
+            assert "позицию никто не ведёт" in text, text
+
+    run(scenario())
+
+
+def test_a_portfolio_of_another_agreement_halts_without_orders(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """`/risk` B-119, 3: токен другого счёта вписан на ходу — робот стоит, заявок нет.
+
+    Портфель вдруг называет другой договор: позиция и заявки были бы чужого
+    счёта. Проверка перед входом читает портфель, видит договор и встаёт
+    без заявки; причина называет оба договора.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            rig.broker.account = "ANOTHER-AGREEMENT"
+            with pytest.raises(ExecutionHalted) as halted:
+                await submit_on_signal(rig, entry())
+            assert rig.creates() == []
+            text = halted.value.human
+            assert "ANOTHER-AGREEMENT" in text and ACCOUNT in text, text
+
+    run(scenario())
+
+
+def _foreign_frame(
+    execution_id: str, executed: int, *, at: str | None = None, last: int | None = None,
+    key: str = "ffffffff-0000-4000-8000-000000000001",
+) -> str:
+    """Кадр потока: исполнение чужой заявки покупки 9 (страница 24); `last` — `lastQuantity`."""
+    data: dict[str, object] = {
+        "messageType": "8", "orderStatus": "1", "executionType": "1",
+        "executionId": execution_id, "orderId": "FOREIGN-1", "ticker": TICKER,
+        "classCode": "SPBFUT", "side": "1", "orderType": "2", "orderQuantity": 9,
+        "executedQuantity": executed, "remainedQuantity": 9 - executed,
+        "price": 100.0, "averagePrice": 100.0,
+    }
+    if at is not None:
+        data["transactionTime"] = at
+    if last is not None:
+        data["lastQuantity"] = last
+    data["orderId"] = f"FOREIGN-{key[-1]}"
+    return json.dumps({"originalClientOrderId": key, "clientOrderId": "", "data": data})
+
+
+#: Ключ чужой заявки в кадрах `_foreign_frame`.
+FOREIGN_KEY = "ffffffff-0000-4000-8000-000000000001"
+
+
+def test_a_foreign_fill_counts_once_and_by_its_increment(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """`/review` B-119, 6 и 5: повтор исполнения не считается, без `lastQuantity` — прирост.
+
+    Чужая заявка A: исполнение 4 и его повтор — 4, а не 8. Чужая заявка B
+    без `lastQuantity`: нарастающий `executedQuantity` 3, потом 5 — это 5,
+    а не 8. Итого не робота 9. Исполнение без времени биржи встаёт на время
+    предыдущего, а не на часы программы.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            assert await rig.executor.check_position(0) == 0
+            first = _foreign_frame("F-1", 4, at="2026-06-19T06:45:30.000Z", last=4)
+            rig.broker.send_frame(first)
+            rig.broker.send_frame(first)
+            other = "ffffffff-0000-4000-8000-000000000002"
+            rig.broker.send_frame(_foreign_frame("F-2", 3, key=other))
+            rig.broker.send_frame(_foreign_frame("F-3", 5, key=other))
+            await heard()
+            assert rig.executor.foreign_held == 9
+            await rig.executor.close()
+            rows = await rig.book.worker.call(lambda base: base.broker_executions(other))
+            assert [(row.execution_id, row.volume) for row in rows] == [("F-2", 3), ("F-3", 2)]
+            first_at = (await rig.book.worker.call(
+                lambda base: base.broker_executions(FOREIGN_KEY)
+            ))[0].at
+            assert rows[0].at == first_at, "исполнение без времени биржи — по часам программы"
+
+    run(scenario())
+
+
+# --- test-expert 08.12.2026, третий проход: правило 13 в причинах остановки ---
+
+
+#: Тейк прошлого запуска в журнале команд: у брокера его сняли не программой.
+_PREVIOUS_TAKE = "00000000-0000-4000-8000-0000000000e7"
+
+
+@pytest.mark.parametrize("guard", ["take", "trailing"])
+@pytest.mark.parametrize("unread", [False, True], ids=["disagrees", "unread"])
+def test_an_order_from_the_journal_cancelled_outside_names_what_the_robot_left(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker, guard: str, unread: bool
+) -> None:
+    """Заявку прошлого запуска сняли не программой — причина называет, что осталось без робота.
+
+    Робот стоит в лонге 1 со своим тейком у брокера (`take`) или со скользящим
+    тейком, который сторожит программа (`trailing`). Тейк прошлого запуска
+    из журнала сняли не программой, а позиция у брокера не сходится
+    (`_outside_disagrees`, ветка «не тейк этого запуска») или не читается
+    (`_resolve_outside`). Робот встаёт без единой заявки, и причина обязана
+    назвать живой тейк робота с ключом или уровень скользящего тейка,
+    который больше никто не ведёт (правило 13). Мутации (test-expert
+    08.12.2026, третий проход): убрать эти хвосты из обеих веток.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            if guard == "take":
+                await rig.executor.submit(arm(110.0, LevelTouch.RISE))
+                take_key = str(rig.creates()[-1]["clientOrderId"])
+            else:
+                await rig.executor.submit(arm(95.0, LevelTouch.FALL))
+            await rig.book.record(BrokerCommand(
+                client_order_id=_PREVIOUS_TAKE, action=CommandAction.CREATE,
+                order_id="take:long:прошлый", symbol=TICKER, side=CommandSide.SELL,
+                volume=1, price=111.0, account=ACCOUNT,
+            ))
+            async with rig.broker.client() as client:
+                await client.post(CREATE[1], json={
+                    "clientOrderId": _PREVIOUS_TAKE, "side": "2", "orderType": "2",
+                    "orderQuantity": 1, "ticker": TICKER, "classCode": "SPBFUT", "price": 111.0,
+                })
+            rig.broker.cancel_outside(_PREVIOUS_TAKE)
+            rig.broker.outside = 1
+            if unread:
+                rig.broker.replace_route(
+                    ("GET", PORTFOLIO_PATH),
+                    lambda _request: httpx.Response(503, text="Service Unavailable"),
+                )
+            sent = len(rig.creates())
+            await rig.executor.settle_open_commands(1)
+            halted = rig.executor.halted or ""
+            assert "из журнала: take:long:прошлый" in halted, halted
+            why = "прочитать не удалось" if unread else "у брокера лонг 2, у робота лонг 1"
+            assert why in halted, halted
+            if guard == "take":
+                assert "У брокера живы заявки робота" in halted and take_key in halted, halted
+            else:
+                assert "уровень 95" in halted and "не ведёт никто" in halted, halted
+            assert len(rig.creates()) == sent, "после снятия не программой ушла заявка"
+
+    run(scenario())
+
+
+def test_a_foreign_trade_at_the_robot_position_says_no_exit_will_follow(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """Причина остановки на чужой сделке называет позицию робота: выхода у неё не будет.
+
+    Робот в лонге 1 встал на сделке не робота. Позиция робота осталась
+    у брокера, и ни сигнал, ни конец окна её больше не закроют — промолчать
+    об этом значит оставить человека уверенным, что робот выйдет сам
+    (правило 13). Мутация (test-expert 08.12.2026, третий проход): убрать
+    эти слова из причины.
+    """
+
+    async def scenario() -> None:
+        async with make_rig(tmp_path, store, broker) as rig:
+            await long_open(rig)
+            rig.broker.foreign_trade("2", 1, 100.0)
+            await heard()
+            halted = rig.executor.halted or ""
+            assert "Позиция робота — лонг 1" in halted, halted
+            assert "выхода по сигналу и по концу окна у неё не будет" in halted, halted
+
+    run(scenario())

@@ -216,10 +216,20 @@ async def _trailing_touch(rig: Rig) -> None:
     await rig.executor.watch()
 
 
+async def _press_close(rig: Rig) -> str:
+    """Кнопка «Закрыть позицию» в бою — единственный путь «закрыть всё» (0073).
+
+    Автоматического «закрыть всё» (0020) больше нет; цена и объём закрывающей
+    FOK у кнопки — те же (`_close_position`, `_fok_now`).
+    """
+    text, _ = await rig.executor.close_by_hand(stop=True)
+    return text
+
+
 async def _close_all(rig: Rig) -> None:
     await long_open(rig)
     rig.exchange.plans.append(filled((1, 99.0)))
-    await rig.executor.close_everything("Проверка: закрыть всё.")
+    await _press_close(rig)
 
 
 #: Шесть мест Р-2 → что ушло к брокеру немедленными заявками: (сторона, цена).
@@ -621,7 +631,7 @@ def test_close_all_prices_from_the_last_recorded_minute(
             rig.minutes.append(replace(last, close=101.3, high=101.5))
             rig.clock.now = BAR0 + timedelta(minutes=4)
             rig.exchange.plans.append(filled((1, 101.0)))
-            text = await rig.executor.close_everything("Проверка.")
+            text = await _press_close(rig)
             assert immediate(rig)[-1] == ("2", 99.0)
             assert "закрыта заявкой FOK" in text, text
 
@@ -637,7 +647,7 @@ async def _stale_close_all(rig: Rig) -> str:
     await long_open(rig)
     rig.clock.now = BAR0 + timedelta(minutes=7)
     rig.exchange.plans.append(filled((1, 99.0)))
-    return await rig.executor.close_everything("Проверка.")
+    return await _press_close(rig)
 
 
 async def _stale_take_rest(rig: Rig) -> str:
@@ -697,42 +707,6 @@ def test_a_stale_minute_still_sends_the_fok_by_the_band_or_by_the_stale_price(
     run(scenario())
 
 
-def test_close_all_without_any_price_sends_nothing_and_the_button_works_again(
-    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
-) -> None:
-    """Цены нет вовсе — ни минуток за сутки, ни планки: заявки нет, «закрыть всё» не сгорает.
-
-    Слова говорят, почему заявки нет и что закрывать придётся самому.
-    Флаг «закрыть всё уже пыталась» ставится только поданной заявкой
-    (`/risk` 22:35, находка 1): минутки появились — следующий вызов кнопки
-    «Закрыть всё» подаёт FOK, а не отвечает «уже пыталась». Мутация: поднять
-    флаг до попытки; молча не подать.
-    """
-
-    async def scenario() -> None:
-        async with make_rig(tmp_path, store, broker) as rig:
-            await long_open(rig)
-            sent = len(rig.creates())
-            rig.minutes.clear()
-            first = await rig.executor.close_everything("Проверка.")
-            assert len(rig.creates()) == sent, "заявка ушла без цены"
-            assert "не записано ни одной минутки" in first and "Заявка не подана" in first
-            assert "Закройте её сами" in first, first
-            # Слова называют и то, почему нет планки (мутация: причина выпала).
-            assert "источник планки не подключён" in first, first
-            rig.minutes.append(minute(BAR0 + timedelta(minutes=1), low=99.0))
-            rig.exchange.plans.append(filled((1, 99.0)))
-            again = await rig.executor.close_everything("Проверка ещё раз.")
-            assert "уже пыталась" not in again, again
-            assert immediate(rig)[-1] == ("2", 98.0)
-            assert rig.broker.position(TICKER) == 0
-            third = await rig.executor.close_everything("И ещё раз.")
-            assert "уже пыталась" in third, "после поданной заявки закрыть всё подано снова"
-            assert len(immediate(rig)) == 2
-
-    run(scenario())
-
-
 def test_a_close_all_refused_by_the_broker_does_not_burn_the_button(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
 ) -> None:
@@ -746,11 +720,11 @@ def test_a_close_all_refused_by_the_broker_does_not_burn_the_button(
         async with make_rig(tmp_path, store, broker) as rig:
             await long_open(rig)
             rig.broker.create_answers.append(ANSWERS["не принята, 400"])
-            first = await rig.executor.close_everything("Проверка.")
+            first = await _press_close(rig)
             assert "закрыть не удалось" in first, first
             assert rig.broker.position(TICKER) == 1
             rig.exchange.plans.append(filled((1, 99.0)))
-            again = await rig.executor.close_everything("Проверка ещё раз.")
+            again = await _press_close(rig)
             assert "уже пыталась" not in again, again
             assert rig.broker.position(TICKER) == 0, again
 
@@ -1003,13 +977,15 @@ async def _race_close_all(rig: Rig, shift: _ShiftingBand) -> None:
     await long_open(rig)
     rig.exchange.plans.append(filled((1, 99.0)))
     shift.armed = True
-    await rig.executor.close_everything("Проверка: закрыть всё.")
+    await _press_close(rig)
 
 
 #: Пять мест, где FOK ждёт планку: сценарий, сдвиг позиции мимо программы
 #: и позиция у брокера после него — та, которую робот обязан оставить.
 RACES: dict[str, tuple[Callable[[Rig, _ShiftingBand], Awaitable[None]], int, int]] = {
-    "вход": (_race_entry, +1, 0),
+    # Вход: позиция у брокера сдвинулась мимо программы — робот стоит и ничего
+    # не закрывает (0073), сдвиг остаётся у брокера.
+    "вход": (_race_entry, +1, 1),
     "выход по сигналу": (_race_signal_exit, -1, 0),
     "касание трейлинга": (_race_trailing_touch, -1, 0),
     "остаток тейка": (_race_take_rest, -1, 0),
@@ -1051,14 +1027,7 @@ async def _flat_by_the_fok(rig: Rig) -> str:
     return "закрыта заявкой FOK"
 
 
-async def _flat_by_hand(rig: Rig) -> str:
-    """Позицию уже закрыли руками в приложении брокера: поток принёс чужую сделку."""
-    rig.broker.foreign_trade("2", 1, 99.0)
-    await heard()
-    return "Позиции у брокера нет — закрывать нечего"
-
-
-@pytest.mark.parametrize("flat", [_flat_by_the_fok, _flat_by_hand], ids=["заявкой", "руками"])
+@pytest.mark.parametrize("flat", [_flat_by_the_fok], ids=["заявкой"])
 def test_close_everything_after_an_unfilled_level_hands_no_open_position_event(
     tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker,
     flat: Callable[[Rig], Awaitable[str]],
@@ -1076,12 +1045,16 @@ def test_close_everything_after_an_unfilled_level_hands_no_open_position_event(
         async with make_rig(tmp_path, store, broker) as rig:
             await _killed_after_outage(rig)
             words = await flat(rig)
-            text = await rig.executor.close_everything("Проверка: закрыть всё.")
+            text = await _press_close(rig)
             assert rig.broker.position(TICKER) == 0, text
             assert words in text, text
-            with pytest.raises(ExecutionHalted) as halted:
-                await rig.executor.fills_at(bar(BAR0 + timedelta(minutes=10)))
-            assert halted.value.unfilled == (), halted.value.unfilled
+            try:
+                events = await rig.executor.fills_at(bar(BAR0 + timedelta(minutes=10)))
+            except ExecutionHalted as halted:
+                unfilled = list(halted.unfilled)
+            else:
+                unfilled = [one for one in events if isinstance(one, LevelUnfilled)]
+            assert unfilled == [], unfilled
 
     run(scenario())
 
@@ -1099,7 +1072,7 @@ def test_close_everything_that_did_not_close_keeps_the_open_position_event(
         async with make_rig(tmp_path, store, broker) as rig:
             await _killed_after_outage(rig)
             rig.exchange.plans.append(killed("4"))
-            text = await rig.executor.close_everything("Проверка: закрыть всё.")
+            text = await _press_close(rig)
             assert rig.broker.position(TICKER) == 1, text
             with pytest.raises(ExecutionHalted) as halted:
                 await rig.executor.fills_at(bar(BAR0 + timedelta(minutes=10)))

@@ -585,7 +585,7 @@ def test_theme_change_repaints_what_is_already_on_screen(window, qapp) -> None:
 
     from ui.theme import DARK, LIGHT
 
-    window.apply_state(synthetic.state(token_days_left=6))
+    window.port.token_changed.emit("Токен брокера действует ещё 6 дней.", False)
     assert window.token_banner.isVisibleTo(window)
     assert LIGHT.warning in window.token_banner.styleSheet()
 
@@ -614,11 +614,31 @@ def test_read_only_token_blocks_start_with_explanation(window) -> None:
 
 
 def test_expiring_token_is_shouted_not_whispered(window) -> None:
-    window.apply_state(synthetic.state(token_days_left=6))
-    assert window.token_banner.isVisibleTo(window)
-    assert "6" in window.token_banner.text()
-    window.apply_state(synthetic.state(token_days_left=40))
-    assert not window.token_banner.isVisibleTo(window)
+    """Сигнал порта о сроке токена — плашкой над графиком, текстом порта как есть.
+
+    Стережёт проводку `token_changed` → `show_token_notice` и цвет по «истёк ли»:
+    до 08.12.2026 плашка ждала поля `RobotState`, которого не заполнял никто,
+    и токен заказчика истёк молча.
+    """
+    from ui.theme import LIGHT
+
+    warning = "Токен брокера действует ещё 6 дней — до 03.12.2026 08:30 МСК."
+    window.port.token_changed.emit(warning, False)
+    assert window.token_banner.isVisibleTo(window), "предупреждение о сроке не показано"
+    assert window.token_banner.text() == warning, "окно переписало текст порта"
+    assert LIGHT.warning in window.token_banner.styleSheet()
+
+    expired = "Срок токена брокера истёк 03.12.2026 08:30 МСК — робот не может торговать."
+    window.port.token_changed.emit(expired, True)
+    assert window.token_banner.text() == expired
+    assert LIGHT.danger in window.token_banner.styleSheet(), "истёкший токен не красный"
+
+    # Плашку не смывает снимок состояния: срок едет своим сигналом.
+    window.apply_state(synthetic.state())
+    assert window.token_banner.isVisibleTo(window), "снимок состояния снял плашку срока"
+
+    window.port.token_changed.emit("", False)
+    assert not window.token_banner.isVisibleTo(window), "пустой текст плашку не снял"
 
 
 def test_live_mode_is_marked_red(window) -> None:

@@ -11,15 +11,17 @@
    бой недоступен, причина словами (`ReadOnlyToken.human`).
 2. **Счёт** — номер договора из портфеля: под ним пишется каждая команда
    журнала и считается день (в `userdata/` бывает два токена на два счёта).
-3. **Позиция у брокера** — свежим запросом, **до** разбора журнала. Не ноль —
-   позиция **подхватывается** (решение 0070, `_adopt`): сторона и объём из
-   портфеля, цена входа — средняя брокера, тейк движок поставит по настройкам
-   от неё. Живая заявка робота прошлого включения при позиции — это её тейк:
-   снимать его нельзя (`/risk` 2в, БЛОК 1), ставить второй — тоже, поэтому
-   тогда бой не включается, и ни одной команды брокеру. Живая заявка
-   не робота на закрытие позиции — тоже отказ (второй тейк); прочие —
-   словами, не трогая. Совпавшая позиция становится основой
-   позиции по сделкам (К2 `/risk`).
+3. **Позиция у брокера** — свежим запросом, **до** разбора журнала, и делится
+   на робота и не робота (решение 0073, `app/ownership.py`): позиция робота —
+   по журналу команд. Часть не робота исполнитель дальше вычитает из каждого
+   чтения; робот её не ведёт и не закрывает. Позиция робота не ноль —
+   **подхватывается** (решение 0070, `_adopt`): цена входа — средняя брокера
+   (или робота по журналу, если у брокера есть и не робота), тейк движок
+   поставит по настройкам от неё. Живая заявка робота прошлого включения при
+   позиции — это, возможно, её тейк: снимать его нельзя (`/risk` 2в, БЛОК 1),
+   ставить второй — тоже, поэтому тогда бой не включается, и ни одной команды
+   брокеру. Живые заявки не робота — словами, не трогая. Не разобрать, какая
+   часть робота, — отказ с `FactRefused.unsplit`.
 4. **Журнал** — поток статусов открыт; незакрытые команды прошлых
    запусков разобраны по ключу у брокера (0017: живые сняты, исполненные
    и снятые закрыты в журнале), каждое снятие — фразой. Судьба хоть одной
@@ -29,9 +31,9 @@
    не снимает «стоп после тейка». Не прочитался — бой не включается.
 
 Сверка после обрыва потока статусов — `LiveDesk.relinked`: тем же
-`app/reconcile.py`, позиция робота против брокера; расхождение — «закрыть
-всё и остановиться» (0020). Зовёт её порт внутри прохода, до свечей, —
-то есть до первой заявки после связи.
+`app/reconcile.py`, позиция робота против брокера; расхождение — остановка
+без единой команды брокеру (0073, было «закрыть всё» 0020). Зовёт её порт
+внутри прохода, до свечей, — то есть до первой заявки после связи.
 """
 
 from __future__ import annotations
@@ -52,14 +54,22 @@ from app.live_executor import (
     Wiring,
     hand_words,
 )
+from app.ownership import AdoptAsk, Split, Unsplit, split_position
 from app.reconcile import reconcile
 from broker.account import portfolio_account, read_holdings
 from broker.errors import BrokerError
 from broker.session import PORTFOLIO_PATH, BrokerSession
 from broker.tokens import now_utc
-from engine import DayRecord, Side, closes_entries_day, in_moscow, is_take_order
+from engine import (
+    DayRecord,
+    Side,
+    closes_entries_day,
+    in_moscow,
+    is_entry_order,
+    is_take_order,
+)
 from market import Candle as MarketCandle
-from market import MarketWorker, PriceBand
+from market import MarketWorker, OrderNames, PriceBand, RobotHolding
 from market.commands import CommandAction, StoredCommand
 
 __all__ = ["LiveDesk", "LiveDesks", "Seat"]
@@ -109,6 +119,9 @@ class LiveDesk:
         notes: tuple[str, ...],
     ) -> None:
         self._executor = executor
+        #: Куда сказать при закрытии, как делилась позиция (`LiveDesks.remember`,
+        #: 0073); `None` — некуда. Ставит сборка, как `adopted`.
+        self.remember: Callable[[str, str, int | None, int, str], None] | None = None
         #: Позиция у брокера, подхваченная включением (0070); `None` — включён
         #: при нуле. Ставит сборка (`LiveDesks.open`).
         self.adopted: FactPosition | None = None
@@ -124,6 +137,20 @@ class LiveDesk:
     def executor(self) -> LiveExecutor:
         """Исполнитель «факта»: порту он виден как `engine.OrderExecutor`."""
         return self._executor
+
+    def split_now(self) -> Split | None:
+        """Как исполнитель делит позицию у брокера сейчас (0073); `None` — ещё не сверял.
+
+        Робота — по сделкам потока (`robot_held`), не робота — названное
+        при включении и сдвинутое чужими сделками (`foreign_held`). Это и есть
+        раздел, по которому робот сверяет позицию, — его и показывает строка
+        «Счёт у брокера».
+        """
+        executor = self._executor
+        robot, lost = executor.robot_held, executor.split_lost
+        if lost:
+            return Split(robot or 0, executor.foreign_held, lost_by=lost)
+        return None if robot is None else Split(robot, executor.foreign_held)
 
     @property
     def day(self) -> DayRecord | None:
@@ -186,21 +213,38 @@ class LiveDesk:
         return open_ + given
 
     async def aclose(self) -> None:
-        """Закрыть поток статусов и дописать журнал. Позиция у брокера остаётся."""
-        await self._executor.close()
+        """Закрыть поток статусов и дописать журнал. Позиция у брокера остаётся.
 
-    async def holding(self) -> tuple[int, float | None]:
-        """Позиция у брокера свежим чтением портфеля: со знаком и средняя цена.
+        Как позиция у брокера делилась на робота и не робота — в память сборки
+        (`LiveDesks.remember`, 0073): «Возобновить» после чужой сделки знает её.
+        """
+        await self._executor.close()
+        if self.remember is not None:
+            executor = self._executor
+            self.remember(
+                self._account, self._seat.ticker, executor.robot_held,
+                executor.foreign_held, executor.split_lost,
+            )
+
+    async def holding(self) -> tuple[int | None, float | None]:
+        """Позиция **робота** у брокера свежим чтением портфеля: со знаком и средняя цена.
 
         Через сессию, а не исполнитель: зовётся и после `aclose`, когда
         боевая сторона уже закрыта, — окну нужна позиция, которая осталась
-        (`/risk` 2в N2). Отказ — `BrokerError`.
+        (`/risk` 2в N2). Часть не робота вычитается (0073); если она есть,
+        средняя брокера — не цена робота, и цены нет. Раздел потерян чужой
+        сделкой (`split_lost`) — `(None, None)`: «не разобрать», а не число
+        «брокер минус не робота» (`/review` B-119, 5). Отказ — `BrokerError`.
         """
+        if self._executor.split_lost:
+            return None, None
         holdings = read_holdings(await self._seat.session.read(PORTFOLIO_PATH))
         mine = holdings.position(self._seat.ticker)  # чужой непрочитанный актив не мешает
+        foreign = self._executor.foreign_held
         if mine is None:
-            return 0, None
-        return int(mine.quantity), mine.average_price
+            return -foreign, None
+        price = mine.average_price if not foreign else None
+        return int(mine.quantity) - foreign, price
 
     async def resting_levels(self) -> tuple[float, ...]:
         """Цены лимитных заявок этого счёта, незакрытых в журнале: что живо у брокера.
@@ -255,6 +299,16 @@ class LiveDesks:
     #: Поданные «Закрыть позицию»: тикер → до какого момента ждать портфель
     #: и какую позицию он обязан показать (`close_by_hand`, Р1).
     closing: dict[str, tuple[datetime, int]] = field(default_factory=dict, init=False)
+    #: Как делилась позиция у брокера в этом запуске программы: (счёт, тикер) →
+    #: робота и не робота (0073). Ставят включение, закрытие боевой стороны
+    #: и ответ «начать с нуля»; верится, только если у брокера ровно их сумма.
+    _known: dict[tuple[str, str], Split] = field(default_factory=dict, init=False)
+    #: Часть не робота, при которой подано «Закрыть позицию»: тикер → со знаком.
+    #: Пока ждём портфель, второе нажатие сверяется с ней (`close_by_hand`).
+    _closing_foreign: dict[str, int] = field(default_factory=dict, init=False)
+    #: Собранные и ещё не закрытые боевые стороны: (счёт, тикер) → сторона.
+    #: Пока она жива, раздел позиции знает её исполнитель (`known`).
+    _open: dict[tuple[str, str], LiveDesk] = field(default_factory=dict, init=False)
 
     def refusal(self) -> str | None:
         """Бой недоступен без вопроса брокеру: нет связи или токен для чтения."""
@@ -289,7 +343,9 @@ class LiveDesks:
             raise
         seat = Seat(session, request.ticker, account)
         desk = LiveDesk(executor, book=book, seat=seat, day=day, notes=notes)
+        desk.remember = self.remember
         desk.adopted = adopted
+        self._open[(account, request.ticker)] = desk
         return desk
 
     def _executor(
@@ -354,20 +410,56 @@ class LiveDesks:
         дольше `fill_wait` из настроек «Бой», второе нажатие отказывает словами
         «закрытие уже подано, ждём портфель» (`/risk` 13.11.2026, Р1). Каждое
         нажатие без боя — новый исполнитель, и помнить это ему нечем.
+
+        Без боя часть не робота (0073) считается заново по журналу команд —
+        кроме нажатия, пока ждём портфель: журнал уже знает закрытие, а портфель
+        ещё нет, и свежий разбор назвал бы отставший лонг робота позицией
+        не робота. Тогда берётся часть не робота первого нажатия.
         """
         ticker, now = request.ticker, self.clock()
         sent = self.closing.get(ticker)
         awaiting = sent[1] if sent is not None and now < sent[0] else None
         if isinstance(desk, LiveDesk):
             text, closed = await desk.executor.close_by_hand(stop=True, awaiting=awaiting)
+            foreign = desk.executor.foreign_held
         else:
             async with self._by_hand(request) as executor:
-                text, closed = await executor.close_by_hand(stop=False, awaiting=awaiting)
+                refused = None
+                if awaiting is None:
+                    refused = await self._hand_split(executor, ticker)
+                else:
+                    executor.hold_foreign(self._closing_foreign.get(ticker, 0))
+                if refused is not None:
+                    text, closed = refused, False
+                else:
+                    text, closed = await executor.close_by_hand(stop=False, awaiting=awaiting)
+                foreign = executor.foreign_held
         if closed:
             self.closing[ticker] = (now + timedelta(seconds=request.limits.fill_wait), 0)
+            self._closing_foreign[ticker] = foreign
         elif awaiting is None:
             self.closing.pop(ticker, None)
         return text
+
+    async def _hand_split(self, executor: LiveExecutor, ticker: str) -> str | None:
+        """«Закрыть позицию» без боя: отделить позицию не робота (0073). Отказ — словами.
+
+        Исполнитель на одну команду части не робота не знает: она считается
+        здесь, тем же разбором, что при включении боя. Не разобрать — закрывать
+        нечего доказуемо робота: ни одной команды брокеру.
+        """
+        untouched = "Заявки робота не тронуты, закрывающая заявка не подана."
+        try:
+            broker = await executor.broker_position()
+            split = await self._split(executor.account, ticker, broker, tail=untouched)
+        except BrokerError as error:
+            return f"Позицию у брокера прочитать не удалось ({error.human}). {untouched}"
+        except FactRefused as refusal:
+            return refusal.human
+        if isinstance(split, Unsplit):
+            return f"{split.human} {untouched} Закройте позицию в приложении брокера."
+        executor.hold_foreign(split.foreign)
+        return None
 
     @contextlib.asynccontextmanager
     async def _by_hand(self, request: FactRequest) -> AsyncIterator[LiveExecutor]:
@@ -416,25 +508,57 @@ class LiveDesks:
     async def _prepare(
         self, executor: LiveExecutor, book: StoreBook, account: str, request: FactRequest
     ) -> tuple[tuple[str, ...], FactPosition | None]:
-        """Поток открыт, позиция у брокера — ноль или подхвачена, журнал разобран.
+        """Поток открыт, позиция робота — ноль или подхвачена, журнал разобран.
 
-        Возврат — строки сверки и подхваченная позиция (`None` — ноль).
+        Возврат — строки сверки и подхваченная позиция робота (`None` — ноль).
 
         ⚠️ Позиция читается **первой**, до разбора журнала (`/risk` 2в, БЛОК 1).
         Разбор снимает живые заявки прошлых запусков (0017) — а при позиции
-        у брокера живая заявка прошлого запуска это её тейк. Снять его и тут же
-        отказать «позиция не ноль» значило бы оставить позицию без тейка
-        и без робота. Поэтому позиция не ноль — отказ до любой команды
+        у брокера живая заявка прошлого запуска это, возможно, её тейк. Поэтому
+        позиция не ноль и незакрытая команда робота — отказ до любой команды
         брокеру, и живые заявки не трогаются.
+
+        Позиция у брокера делится на робота и не робота (решение 0073,
+        `app.ownership.split_position`): часть не робота исполнитель дальше
+        вычитает из каждого чтения, подхватывается только часть робота. Не
+        разобрать — отказ с `FactRefused.unsplit`.
         """
         if not await executor.wait_connected(request.limits.event_wait):
             raise FactRefused(
                 f"Поток статусов заявок не открылся за {request.limits.event_wait:g} с: "
                 f"без него программа не узнает о сделке. {_NOT_ON}"
             )
+        ticker = request.ticker
         before = await self._position(executor, (), None)
-        if before != 0:
-            return await self._adopt(executor, book, account, request, before)
+        split = await self._split(account, ticker, before)
+        mine = [row for row in await book.open_commands() if row.command.account == account]
+        # «Не разобрать» — первым: отказ «жива заявка робота» при нём оставил
+        # бы окну прежнюю позицию робота, которой, может быть, уже нет (З5).
+        if isinstance(split, Unsplit):
+            # Позиции робота в отказе нет: «не разобрать», а не позиция брокера
+            # целиком — иначе окно назвало бы чужую позицию позицией робота
+            # (`/review` B-119, 5; та же картина, что 07.12).
+            raise FactRefused(f"{split.human} {_NOT_ON}", unsplit=split)
+        # Позиция робота — не только «у брокера не ноль»: при нуле у брокера
+        # робот может держать лонг 1 против чужого шорта 1 (`/review` B-119, 1),
+        # и живая заявка прошлого включения тогда — его тейк.
+        holds = before != 0 or (isinstance(split, Split) and split.robot != 0)
+        if mine and holds:
+            raise FactRefused(
+                f"У брокера {position_words(before)} по {ticker}, и жива заявка робота "
+                f"прошлого включения ({hand_words(mine[0])}) — возможно, тейк: снимите её "
+                f"кнопкой «Снять заявку» и включите бой снова. {_NOT_ON}",
+                position=split.robot,
+            )
+        if split.robot != 0 and split.from_journal:
+            ask = AdoptAsk(account, ticker, before, RobotHolding(split.robot, split.price))
+            raise FactRefused(f"{ask.human} {_NOT_ON}", adopt=ask)
+        executor.hold_foreign(split.foreign)
+        head = (split.note,) if split.note else ()
+        if split.robot != 0:
+            notes, adopted = await self._adopt(executor, request, before, split)
+            self._known[(account, ticker)] = split
+            return head + notes, adopted
         # Робот включается без позиции: заявку прошлого запуска, снятую не нами,
         # сверка сравнивает с нулём и при совпадении не останавливает (13.11.2026).
         notes = await executor.settle_open_commands(0)
@@ -443,7 +567,7 @@ class LiveDesks:
             raise FactRefused(
                 "Судьбу команды из журнала прошлого запуска выяснить у брокера не удалось — "
                 f"состояние счёта неизвестно. {tail}",
-                notes=notes, position=await self._fresh(executor, notes, before),
+                notes=head + notes, position=await self._fresh(executor, notes, 0),
             )
         left = [row for row in await book.open_commands() if row.command.account == account]
         if left:
@@ -451,101 +575,174 @@ class LiveDesks:
                 f"В журнале команд незакрытых: {len(left)} — "
                 f"{'; '.join(_command_words(row) for row in left)}. Бой включается только "
                 f"без незакрытых команд. {tail}",
-                notes=notes, position=await self._fresh(executor, notes, before),
+                notes=head + notes, position=await self._fresh(executor, notes, 0),
             )
         if executor.halted is not None:
             raise FactRefused(
                 f"{executor.halted} {tail}",
-                notes=notes, position=await self._fresh(executor, notes, before),
+                notes=head + notes, position=await self._fresh(executor, notes, 0),
             )
-        actual = await self._position(executor, notes, None if notes else before)
+        actual = await self._position(executor, notes, None if notes else 0)
         if actual != 0:
-            raise FactRefused(self._not_flat(actual, request, notes), notes=notes, position=actual)
-        return notes, None
+            raise FactRefused(
+                self._not_flat(actual, request, notes), notes=head + notes, position=actual
+            )
+        self._known[(account, ticker)] = split
+        listed = await self._listed(executor, ticker) if split.foreign else ()
+        return head + notes + listed, None
+
+    async def _split(
+        self, account: str, ticker: str, broker: int, *, tail: str = _NOT_ON
+    ) -> Split | Unsplit:
+        """Позиция у брокера → робота и не робота (`app.ownership`). Журнал не прочитан — отказ."""
+        try:
+            robot = await self.worker.robot_holding(account, ticker, is_entry=is_entry_order)
+        except (sqlite3.Error, ValueError, LookupError, RuntimeError, OSError) as error:
+            raise FactRefused(
+                f"Журнал команд робота не прочитан ({type(error).__name__}): не разобрать, "
+                f"какая часть позиции у брокера ({position_words(broker)}) робота. {tail}",
+            ) from None
+        return split_position(
+            broker, robot, self._known.get((account, ticker)), account=account, ticker=ticker
+        )
 
     async def _adopt(
-        self, executor: LiveExecutor, book: StoreBook, account: str, request: FactRequest,
-        before: int,
+        self, executor: LiveExecutor, request: FactRequest, before: int, split: Split
     ) -> tuple[tuple[str, ...], FactPosition]:
-        """Позиция у брокера не ноль — взять её под робота (решение 0070).
+        """Позиция робота у брокера не ноль — взять её под робота (решения 0070, 0073).
 
-        Отказ — одной строкой, до любой команды брокеру (B-101):
+        Подхватывается **только часть робота** (`split.robot`): часть не робота
+        исполнитель уже вычитает (`hold_foreign`). Отказ — одной строкой,
+        до любой команды брокеру (B-101):
 
-        * в журнале команд этого счёта есть незакрытая заявка робота — при
-          позиции это её тейк; снять его — оставить позицию голой (БЛОК 1),
-          поставить второй — при касании исполнятся оба;
-        * брокер не назвал среднюю цену — тейк считать не от чего;
+        * цены входа нет — тейк считать не от чего. Без части не робота это
+          средняя брокера, с ней — средняя робота по журналу команд;
         * позиция поменялась между чтениями.
 
-        * живая заявка не робота на закрывающей стороне (`_foreign`).
-
-        Прочие живые заявки не робота — строкой сверки, не трогая (0070).
+        Живые заявки не робота — строкой сверки, не трогая (0073): бой из-за
+        них не отказывает. Позицию не робота робот не подхватывает, второго
+        тейка на неё у него нет.
         """
-        ticker = request.ticker
-        mine = [row for row in await book.open_commands() if row.command.account == account]
-        if mine:
-            raise FactRefused(
-                f"У брокера {position_words(before)} по {ticker}, и жива заявка робота "
-                f"прошлого включения ({hand_words(mine[0])}) — возможно, тейк: снимите её "
-                f"кнопкой «Снять заявку» и включите бой снова. {_NOT_ON}",
-                position=before,
-            )
+        ticker, own = request.ticker, split.robot
         try:
             held = read_holdings(
                 await self._seat_session().read(PORTFOLIO_PATH)
             ).position(ticker)
-            actual = await executor.check_position(before)
+            actual = await executor.check_position(own)
         except BrokerError as error:
             raise FactRefused(
                 f"Позицию у брокера прочитать не удалось: {error.human} {_NOT_ON}",
-                position=before,
+                position=own,
             ) from None
-        price = None if held is None else held.average_price
-        if actual != before or held is None or int(held.quantity) != before:
+        # Портфель без строки тикера — ноль: при нуле у брокера (робот лонг 1,
+        # не робота шорт 1) это не «позиция менялась» (`/review` B-119, 1).
+        quantity = 0 if held is None else int(held.quantity)
+        if actual != own or quantity != before:
             raise FactRefused(
                 f"Позиция у брокера менялась во время включения ({position_words(before)} → "
-                f"{position_words(actual)}): включите бой снова. {_NOT_ON}",
+                f"{position_words(actual + split.foreign)}): включите бой снова. {_NOT_ON}",
                 position=actual,
             )
+        price = held.average_price if held is not None and not split.foreign else split.price
         if price is None or not price > 0:
             raise FactRefused(
-                f"У брокера {position_words(before)} по {ticker}, а средней цены брокер "
-                f"не назвал — тейк считать не от чего. {_NOT_ON}",
-                position=before,
+                f"У робота {position_words(own)} по {ticker}, а цены входа нет "
+                f"({'брокер не назвал среднюю' if not split.foreign else 'в журнале команд'})"
+                f" — тейк считать не от чего. {_NOT_ON}",
+                position=own,
             )
         if executor.halted is not None:
-            raise FactRefused(f"{executor.halted} {_NOT_ON}", position=before)
-        foreign = await self._foreign(executor, before, ticker)
+            raise FactRefused(f"{executor.halted} {_NOT_ON}", position=own)
         adopted = FactPosition(
-            side=Side.LONG if before > 0 else Side.SHORT,
-            volume=float(abs(before)), entry_price=float(price),
+            side=Side.LONG if own > 0 else Side.SHORT,
+            volume=float(abs(own)), entry_price=float(price),
         )
-        return ((foreign,) if foreign else ()), adopted
+        return await self._listed(executor, ticker), adopted
 
     @staticmethod
-    async def _foreign(executor: LiveExecutor, before: int, ticker: str) -> str:
-        """Живые заявки не робота при подхвате: на закрытие позиции — отказ (`/risk` п. 1).
-
-        Такая заявка — чужой тейк: робот поставил бы свой второй, при касании
-        исполнились бы оба, и позиция перевернулась бы без сигнала. Список
-        не прочитан — тоже отказ: второго тейка не исключить.
-        """
+    async def _listed(executor: LiveExecutor, ticker: str) -> tuple[str, ...]:
+        """Живые заявки не робота — строкой сверки, только список (0073). Не прочитан — словами."""
         try:
-            against, words = await executor.foreign_closing(before)
+            words = await executor.foreign_listed()
         except BrokerError as error:
-            raise FactRefused(
-                f"Список заявок у брокера не прочитан ({error.human}): не видно, нет ли "
-                f"у {position_words(before)} по {ticker} чужого тейка. {_NOT_ON}",
-                position=before,
-            ) from None
-        if against:
-            raise FactRefused(
-                f"У брокера {position_words(before)} по {ticker} и живая заявка не робота "
-                f"на её закрытие ({against}) — снимите её в приложении брокера и включите "
-                f"бой снова. {_NOT_ON}",
-                position=before,
+            return (
+                f"Список заявок у брокера не прочитан ({error.human}): живые заявки не робота "
+                f"по {ticker} не проверены. Программа их не снимает в любом случае.",
             )
-        return words
+        return (words,) if words else ()
+
+    def confirm_adoption(self, ask: AdoptAsk) -> str:
+        """Ответ «да» на «вести как позицию робота?» (решение 0073, ответ 4).
+
+        Ни одной команды брокеру: запоминается раздел «вся позиция у брокера —
+        робота». Следующее включение подхватывает её, если у брокера всё ещё
+        ровно она и журнал называет её же (`split_position`, правило 1).
+        Помнится до закрытия программы.
+
+        :returns: строка для журнала решений.
+        """
+        robot = ask.robot.signed
+        self._known[(ask.account, ask.ticker)] = Split(robot, ask.broker - robot)
+        return (
+            f"Владелец: позиция у брокера ({position_words(ask.broker)} по {ask.ticker}) — "
+            "робота. Робот подхватит её при следующем включении боя; заявок брокеру не было."
+        )
+
+    def start_from_zero(self, unsplit: Unsplit | AdoptAsk) -> str:
+        """Ответ владельца «да» на «Позиция у брокера не робота — начать с нуля?» (0073).
+
+        Ни одной команды брокеру: запоминается, что вся позиция у брокера
+        (`unsplit.broker`) — не робота. Следующее включение боя начинает робота
+        с нуля, если у брокера всё ещё ровно эта позиция; иначе — снова
+        разбор (`split_position`). Помнится до закрытия программы.
+
+        :returns: строка для журнала решений.
+        """
+        self._known[(unsplit.account, unsplit.ticker)] = Split(0, unsplit.broker)
+        return (
+            f"Владелец: позиция у брокера ({position_words(unsplit.broker)} по "
+            f"{unsplit.ticker}) — не робота. Робот начнёт с нуля при следующем включении "
+            "боя; заявок брокеру не было."
+        )
+
+    def known(self, account: str, ticker: str) -> Split | None:
+        """Раздел позиции у брокера, известный в этом запуске (0073); `None` — никакого.
+
+        Для строки «Счёт у брокера»: журнал команд один не знает ни ответа
+        «начать с нуля», ни части не робота, сдвинутой потоком, — и после «да»
+        строка писала «не разобрать», пока робот не вошёл бы в позицию. Пока
+        боевая сторона жива — раздел её исполнителя (`LiveDesk.split_now`),
+        иначе — запомненный включением, закрытием или ответом «да». Верить ему
+        или нет, решает `split_position`: только если у брокера ровно их сумма.
+        """
+        desk = self._open.get((account, ticker))
+        live = None if desk is None else desk.split_now()
+        return live if live is not None else self._known.get((account, ticker))
+
+    def remember(
+        self, account: str, ticker: str, robot: int | None, foreign: int, lost_by: str = ""
+    ) -> None:
+        """Как позиция у брокера делилась, когда боевая сторона закрылась (0073).
+
+        Для «Возобновить» после остановки на чужой сделке при нулевой позиции
+        робота: часть не робота исполнитель сдвинул по потоку, журнал команд
+        её не знает. `robot` `None` — позиция робота не сверялась, помнить нечего.
+
+        `lost_by` — чужая сделка прошла при позиции робота, и раздел
+        неизвестен (`LiveExecutor.split_lost`): он запоминается **неизвестным**,
+        а не последним, — иначе «Закрыть позицию» и «Возобновить» делили бы
+        позицию по разделу, которого, может быть, уже нет (находки test-expert
+        08.12.2026: продажа лонга 1, закрытого руками, — шорт 1 без робота).
+        Снимает его только ответ «начать с нуля» (`start_from_zero`).
+        """
+        self._open.pop((account, ticker), None)
+        if lost_by:
+            self._known[(account, ticker)] = Split(robot or 0, foreign, lost_by=lost_by)
+            return
+        if robot is None:
+            self._known.pop((account, ticker), None)
+            return
+        self._known[(account, ticker)] = Split(robot, foreign)
 
     def _seat_session(self) -> BrokerSession:
         session = self.session()
@@ -589,7 +786,8 @@ class LiveDesks:
     def _not_flat(actual: int, request: FactRequest, notes: tuple[str, ...]) -> str:
         return (
             f"У брокера {position_words(actual)} по {request.ticker} — появилась во время "
-            f"сверки журнала: включите бой снова, робот подхватит её. {_tail(notes)}"
+            "сверки журнала. Включите бой снова — программа разберёт, чья она, и при "
+            f"позиции робота спросит, вести ли её (решение 0073). {_tail(notes)}"
         )
 
     async def _day(
@@ -601,7 +799,10 @@ class LiveDesks:
             trading = await self.worker.executions_day(
                 account, today,
                 ruble_per_point={request.ticker: request.ruble_per_point},
-                is_take=is_take_order, closes_day=closes_entries_day,
+                names=OrderNames(
+                    is_take=is_take_order, closes_day=closes_entries_day,
+                    is_entry=is_entry_order,
+                ),
             )
         except (sqlite3.Error, ValueError, LookupError, RuntimeError, OSError) as error:
             raise FactRefused(

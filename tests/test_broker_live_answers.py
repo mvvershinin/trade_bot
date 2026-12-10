@@ -487,7 +487,9 @@ def test_the_window_reads_one_contract_from_the_live_portfolio() -> None:
 
     seat = Seat(session=cast(BrokerSession, Portfolio()), ticker="MXZ6", account="AGREEMENT-1")
     desk = LiveDesk(
-        cast(Any, SimpleNamespace(links=0)), book=cast(Any, None), seat=seat, day=None, notes=()
+        cast(Any, SimpleNamespace(links=0, foreign_held=0, split_lost="")),
+        book=cast(Any, None), seat=seat,
+        day=None, notes=(),
     )
     signed, average = run(desk.holding())
     assert signed == 1
@@ -536,7 +538,9 @@ def desk_on(portfolio: object) -> LiveDesk:
         account="AGREEMENT-1",
     )
     return LiveDesk(
-        cast(Any, SimpleNamespace(links=0)), book=cast(Any, None), seat=seat, day=None, notes=()
+        cast(Any, SimpleNamespace(links=0, foreign_held=0, split_lost="")),
+        book=cast(Any, None), seat=seat,
+        day=None, notes=(),
     )
 
 
@@ -625,11 +629,14 @@ def test_a_paper_without_current_row_does_not_stop_the_executor_reading_ours() -
     from app.live_executor import LiveExecutor
 
     # Сама функция чтения, без сборки исполнителя: ей нужны сессия и тикер.
-    position_now = vars(LiveExecutor)["_position_now"]
+    # Позицию у брокера целиком читает `_broker_whole`; `_position_now` лишь
+    # вычитает из неё часть не робота (решение 0073).
+    position_now = vars(LiveExecutor)["_broker_whole"]
 
     def reader(portfolio: object) -> LiveExecutor:
         return cast(LiveExecutor, SimpleNamespace(
-            _session=PortfolioSession(portfolio), _instrument=SimpleNamespace(ticker="MXZ6")
+            _session=PortfolioSession(portfolio),
+            _instrument=SimpleNamespace(ticker="MXZ6", account="AGREEMENT-1"),
         ))
 
     portfolio = FOREIGN_BREAKERS["бумага-без-T0"]

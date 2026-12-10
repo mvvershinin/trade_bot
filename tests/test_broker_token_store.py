@@ -978,3 +978,80 @@ def test_the_current_name_wins_even_when_it_is_the_broken_one(
     )
     for leftover in (FAKE, OTHER):
         assert leftover not in printed, f"значение осталось в кадре:\n{printed}"
+
+
+# --- тихое чтение срока для плашки окна (`TokenStore.expires_at`) ---
+
+
+@pytest.mark.parametrize("shape", FORMATS)
+@pytest.mark.parametrize("issued", [ISSUED.isoformat(), "2026-06-01T12:00:00"])
+def test_quiet_expiry_is_the_expiry_the_exchange_checks(
+    userdata: pathlib.Path, shape: str, issued: str
+) -> None:
+    """Срок для плашки — тот же, по которому обмен отказывает `TokenExpired`.
+
+    Стережёт расхождение двух чтений одного файла: плашка «всё в порядке»
+    при отказе обмена — та же тишина, ради которой плашка заведена.
+    Обе формы даты (с поясом и без) и оба формата полей.
+    """
+    keeper = TokenStore(userdata)
+    keeper.path.write_text(body({**WHOLE_FILE, "issued": issued}, shape), encoding="utf-8")
+
+    quiet = keeper.expires_at()
+
+    assert quiet is not None, "годный файл: срок не прочитан"
+    assert quiet == keeper.load().token.expires_at
+    assert quiet == ISSUED + timedelta(days=90)
+
+
+@on_posix
+def test_quiet_expiry_neither_tightens_permissions_nor_logs(
+    userdata: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Раз в минуту файл читается без следа: права не трогаются, журнал молчит.
+
+    Права сужает `load` — и тогда сессия при подключении уже не сказала бы
+    в журнал, что файл мог читать кто-то ещё. Строка в лог на каждом чтении
+    на Windows давала бы полторы тысячи строк в сутки.
+    """
+    keeper = TokenStore(userdata)
+    keeper.save(Secret(FAKE), TokenScope.TRADE, issued_at=ISSUED)
+    keeper.path.chmod(0o644)
+
+    with caplog.at_level(logging.DEBUG):
+        assert keeper.expires_at() == ISSUED + timedelta(days=90)
+
+    assert mode(keeper.path) == 0o644, "тихое чтение сузило права файла"
+    assert caplog.records == [], [record.getMessage() for record in caplog.records]
+    assert keeper.load().permissions_were_loose, "после тихого чтения load не увидел широких прав"
+
+
+#: Файлы, по которым срока нет: плашка молчит, а почему — скажет `load`
+#: при подключении. Константы модуля — по той же причине, что `MIXED_FILE`.
+NO_EXPIRY: dict[str, bytes] = {
+    "не JSON": b'{"version": 1, "token": "' + FAKE.encode() + b'"',
+    "не объект": b"[1, 2, 3]",
+    "другая версия": json.dumps({**WHOLE_FILE, "version": 2}).encode(),
+    "испорченная дата": json.dumps({**WHOLE_FILE, "issued": "вчера"}).encode(),
+    "даты нет": json.dumps({k: v for k, v in WHOLE_FILE.items() if k != "issued"}).encode(),
+    "не UTF-8": CP1251_FILE,
+}
+
+
+@pytest.mark.parametrize("name", NO_EXPIRY)
+def test_quiet_expiry_is_none_and_silent_on_a_broken_file(
+    userdata: pathlib.Path, name: str
+) -> None:
+    """Испорченный файл — `None`, а не исключение: таймер окна не падает."""
+    keeper = TokenStore(userdata)
+    keeper.path.write_bytes(NO_EXPIRY[name])
+    assert keeper.expires_at() is None
+
+
+def test_quiet_expiry_without_a_file_or_with_a_folder_in_its_place(
+    userdata: pathlib.Path,
+) -> None:
+    keeper = TokenStore(userdata)
+    assert keeper.expires_at() is None, "файла нет — срока нет"
+    keeper.path.mkdir()
+    assert keeper.expires_at() is None, "папка на месте файла — срока нет"

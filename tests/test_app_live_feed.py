@@ -68,6 +68,7 @@ from market import (
     CandleStore,
     LoadReport,
     MarketWorker,
+    RobotHolding,
     Source,
     WriteStats,
 )
@@ -427,6 +428,14 @@ class FakeWorker:
         if self._closed:
             raise RuntimeError("поток данных остановлен, база закрыта")
         return work(SimpleNamespace(open_broker_commands=tuple))
+
+    async def robot_holding(
+        self, account: str, symbol: str, *, is_entry: Callable[[str], bool]
+    ) -> RobotHolding:
+        """Позиция робота по журналу команд (0073): у дублёра журнал пуст — позиции нет."""
+        if self._closed:
+            raise RuntimeError("поток данных остановлен, база закрыта")
+        return RobotHolding()
 
     async def put_minutes(
         self, symbol: str, candles: Iterable[Candle], source: Source
@@ -1374,10 +1383,15 @@ class FakePort:
         #: Снимки счёта, пришедшие от опроса (`HistoryPort.account_read`, Э4 2г).
         self.accounts: list[tuple[str, object]] = []
         #: Позиции по инструменту из тех же снимков (`HistoryPort.position_read`, B-097).
-        self.positions: list[tuple[str, int]] = []
+        self.positions: list[tuple[str, int | None]] = []
         #: Настройки порта (`HistoryPort.values`): звено читает отсюда порог
         #: сторожа отставания потока (`LiveLink._lag_after`).
         self.values = Settings()
+        #: Проверка срока токена и её период (`HistoryPort.watch_token`).
+        self.token_checks: list[tuple[Callable[[], None], int]] = []
+        #: Сказанное окну о сроке токена (`HistoryPort.show_token`).
+        self.tokens: list[tuple[str, bool]] = []
+        self.check_at_once = True
 
     def note(self, event: str, reason: str, level: DecisionLevel = DecisionLevel.INFO) -> None:
         self.notes.append((event, reason, level))
@@ -1422,10 +1436,23 @@ class FakePort:
     def attach_live(self, desks: object) -> None:
         self.desks = desks
 
+    def watch_token(self, check: Callable[[], None], every_ms: int) -> None:
+        """Как настоящий порт: первая проверка сразу; таймер — только записан.
+
+        `check_at_once = False` — без первой проверки: так проверка видит,
+        что окно услышало отказ обмена от самой сессии, а не от запуска.
+        """
+        self.token_checks.append((check, every_ms))
+        if self.check_at_once:
+            check()
+
+    def show_token(self, text: str, expired: bool) -> None:
+        self.tokens.append((text, expired))
+
     def account_read(self, account: str, funds: object) -> None:
         self.accounts.append((account, funds))
 
-    def position_read(self, ticker: str, signed: int) -> None:
+    def position_read(self, ticker: str, signed: int | None) -> None:
         self.positions.append((ticker, signed))
 
     def stream(self, on: bool) -> None:
@@ -2229,6 +2256,38 @@ def test_the_stream_flag_presses_the_same_button_as_the_window(
     )
 
 
+def test_the_assembly_checks_the_token_at_start_and_sets_the_minute_timer(
+    tmp_path: pathlib.Path, foreign_loggers_clean: None
+) -> None:
+    """`_live_feed` (сборка программы) проверяет срок сразу и ставит таймер на минуту.
+
+    Стережёт «написано, но не вызывается»: проверка срока жила в `broker/`
+    с первых дней и нигде не звалась — токен заказчика истёк молча.
+    """
+    from app.token_watch import CHECK_EVERY_MS
+    from broker.secret import Secret
+    from broker.token_store import TokenStore
+    from broker.tokens import TokenScope
+
+    userdata = tmp_path / "userdata"
+    TokenStore(userdata).save(
+        Secret("FAKE-assembly-5e2d-NOT-A-REAL-TOKEN"), TokenScope.TRADE,
+        issued_at=datetime.now(timezone.utc) - timedelta(days=91),
+    )
+    port: Any = FakePort()
+    worker: Any = FakeWorker()
+
+    _live_feed(port, worker, userdata, Settings(), _arguments([]))
+
+    assert [every for _, every in port.token_checks] == [CHECK_EVERY_MS], (
+        "проверка срока не поставлена на таймер"
+    )
+    assert len(port.tokens) == 1, "при запуске окну ничего не сказано"
+    text, expired = port.tokens[0]
+    assert expired and "истёк" in text, text
+    assert port.commands == [], "проверка срока нажала «Подключиться» за человека"
+
+
 def test_a_verbose_log_does_not_carry_the_handshake_token(
     tmp_path: pathlib.Path, monkeypatch, foreign_loggers_clean: None
 ) -> None:
@@ -2377,6 +2436,9 @@ def quiet_session(monkeypatch) -> None:
 
         def after_commands(self, listener: object) -> None:
             """Опрос счёта после команд (0070); дублёр команд не подаёт."""
+
+        def on_token_expired(self, listener: object) -> None:
+            """Плашка срока на отказе обмена; дублёр токен не обменивает."""
 
     monkeypatch.setattr(live_feed, "BrokerSession", Session)
 
@@ -3762,7 +3824,7 @@ def watch_of(
     every: float = 0.001,
     exchange_margin: Callable[[], Any] | None = None,
     halts: list[tuple[str, str]] | None = None,
-    positions: list[tuple[str, int]] | None = None,
+    positions: list[tuple[str, int | None]] | None = None,
 ):
     """Опрос счёта с мгновенным темпом и двумя списками: деньги и строки журнала.
 
@@ -3869,7 +3931,7 @@ def test_each_snapshot_tells_the_port_the_position_of_the_instrument() -> None:
     Запомненную позицию боя порт сверяет по ней (`HistoryPort.position_read`);
     снимок без рублей деньгам не годится, а позиция в нём та же правда.
     """
-    positions: list[tuple[str, int]] = []
+    positions: list[tuple[str, int | None]] = []
     account = FakeAccount(
         account_snapshot(quantity=0.0, free=None), account_snapshot(quantity=-2.0)
     )

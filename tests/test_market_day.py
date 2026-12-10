@@ -21,7 +21,7 @@ from datetime import UTC, date, datetime
 import pytest
 
 from market.commands import BrokerCommand, BrokerExecution, CommandAction, CommandSide
-from market.day import OpeningFunds, TradingDay
+from market.day import OpeningFunds, OrderNames, TradingDay
 from market.journal import RunOrigin, SessionRecord, TradeRecord, TradeSide
 from market.storage import _GUARDS, SCHEMA_VERSION, CandleStore, _same_sql
 from tests.market_helpers import msk
@@ -43,6 +43,15 @@ def is_take(order_id: str) -> bool:
 def closes_day(order_id: str) -> bool:
     """Соглашение движка об имени выхода, закрывшего день (`engine.closes_entries_day`)."""
     return order_id.startswith("unfilled-day:")
+
+
+def is_entry(order_id: str) -> bool:
+    """Соглашение движка об имени входа (`engine.is_entry_order`)."""
+    return order_id.startswith("open:")
+
+
+#: Три предиката имён заявок движка — как их передаёт сборка (`app/live_trading.py`).
+NAMES = OrderNames(is_take=is_take, closes_day=closes_day, is_entry=is_entry)
 
 
 def key(number: int) -> str:
@@ -91,7 +100,7 @@ def funds(at: datetime, equity: float, account: str = ACCOUNT) -> OpeningFunds:
 
 def live_day(store: CandleStore, day: date = DAY, account: str = ACCOUNT) -> TradingDay:
     return store.executions_day(
-        account, day, ruble_per_point=WEIGHT, is_take=is_take, closes_day=closes_day
+        account, day, ruble_per_point=WEIGHT, names=NAMES
     )
 
 
@@ -255,7 +264,7 @@ def test_an_exit_without_its_point_weight_is_refused(tmp_path: pathlib.Path) -> 
         a_morning(store)
         with pytest.raises(ValueError, match=SYMBOL):
             store.executions_day(
-                ACCOUNT, DAY, ruble_per_point={}, is_take=is_take, closes_day=closes_day
+                ACCOUNT, DAY, ruble_per_point={}, names=NAMES
             )
 
 

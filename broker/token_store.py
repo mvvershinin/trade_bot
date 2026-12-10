@@ -43,7 +43,14 @@ from typing import Any, Final
 from broker.errors import TokenFileError
 from broker.redaction import log
 from broker.secret import Secret
-from broker.tokens import RefreshToken, TokenScope, issued_for, now_utc, printable_client
+from broker.tokens import (
+    RefreshToken,
+    TokenScope,
+    expires_from,
+    issued_for,
+    now_utc,
+    printable_client,
+)
 
 #: Имя каталога рантайм-данных. Решение 0003.
 USERDATA_DIR_NAME: Final[str] = "userdata"
@@ -100,6 +107,19 @@ def _read(payload: dict[str, Any], key: str) -> object:
     if key in payload:
         return payload[key]
     return payload.get(LEGACY_KEYS[key])
+
+
+def _issued_at(payload: dict[str, Any]) -> datetime | None:
+    """Дата выпуска из файла; без часового пояса — UTC. Не разбирается — `None`.
+
+    Одна на два чтения: полное (`_build`) и тихое для плашки окна
+    (`TokenStore.expires_at`) — иначе срок в окне и срок обмена разошлись бы.
+    """
+    try:
+        issued = datetime.fromisoformat(str(_read(payload, _KEY_ISSUED)))
+    except (TypeError, ValueError):
+        return None
+    return issued if issued.tzinfo is not None else issued.replace(tzinfo=timezone.utc)
 
 
 def _legacy_names(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -523,6 +543,49 @@ class TokenStore:
             payload = None
             del payload
 
+    def expires_at(self) -> datetime | None:
+        """Срок токена по файлу — тихо: без значения токена, без правки прав и без журнала.
+
+        Для плашки окна при запуске и раз в минуту (`app/token_watch.py`).
+        `load` для этого не годится по трём причинам. Он сужает права файла —
+        и сессия, прочитав файл при подключении, уже не скажет в журнал, что
+        права были шире. Он пишет в журнал о правах на каждом чтении — на
+        Windows это строка в минуту. И он собирает `Secret` из значения,
+        которое здесь не нужно.
+
+        Правило срока то же, что у обмена: `expires_from` от поля `issued`
+        (`_issued_at` общая с `_build`). Совпадение сторожит
+        `test_quiet_expiry_is_the_expiry_the_exchange_checks`.
+
+        `None` — файла нет, это не обычный файл, он не читается, формат
+        другой или дата испорчена. Почему — скажет словами `load`
+        при подключении; здесь нужен только срок.
+
+        ⚠️ Значение токена отсюда не выходит. Отказы разбора гасятся без
+        привязки к имени (тот же приём, что в `issued_for`): у
+        `JSONDecodeError` и `UnicodeDecodeError` в полях лежит весь файл.
+        Прочитанное затирается в `finally` на всех путях.
+        """
+        raw = b""
+        payload: object = None
+        try:
+            if not stat.S_ISREG(self._path.lstat().st_mode):
+                return None
+            raw = self._path.read_bytes()
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or _read(payload, _KEY_VERSION) != FORMAT_VERSION:
+                return None
+            issued = _issued_at(payload)
+            return None if issued is None else expires_from(issued)
+        except (OSError, ValueError, RecursionError):
+            return None
+        finally:
+            if isinstance(payload, dict):
+                payload.clear()
+            payload = None
+            raw = b""
+            del payload, raw
+
     def _build(self, payload: dict[str, Any], *, loose: bool, enforced: bool) -> StoredToken:
         self._note_previous_format(payload)
         # Значение вынимается из словаря, а не читается из него: словарь живёт
@@ -574,17 +637,16 @@ class TokenStore:
             )
         scope = self._settle_scope(by_token, in_file, raw_scope)
 
-        issued_raw = _read(payload, _KEY_ISSUED)
-        try:
-            issued_at = datetime.fromisoformat(str(issued_raw))
-        except (TypeError, ValueError):
+        issued_at = _issued_at(payload)
+        if issued_at is None:
             raise TokenFileError(
                 "В файле настроек испорчена дата выпуска токена. Вставьте "
                 "токен заново, чтобы программа знала, когда кончится его срок.",
-                technical=f"{self._path}: дата выпуска {issued_raw!r} не разбирается",
-            ) from None
-        if issued_at.tzinfo is None:
-            issued_at = issued_at.replace(tzinfo=timezone.utc)
+                technical=(
+                    f"{self._path}: дата выпуска "
+                    f"{_read(payload, _KEY_ISSUED)!r} не разбирается"
+                ),
+            )
 
         account = _read(payload, _KEY_ACCOUNT)
         return StoredToken(

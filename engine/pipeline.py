@@ -1853,6 +1853,22 @@ def is_take_order(order_id: str) -> bool:
     )
 
 
+#: Приставка имени заявки входа (`_open_order`) и её узнавание (`is_entry_order`):
+#: одна строка на два места, как у тейка.
+_ENTRY_PREFIX = "open:"
+
+
+def is_entry_order(order_id: str) -> bool:
+    """Заявка с этим именем — вход движка: позиция начинается с нуля.
+
+    Нужна тому, кто восстанавливает позицию робота по журналу команд
+    (решение 0073, `B-119`, `market.day._Replay`): вход начинает её заново,
+    потому что перед входом брокер подтвердил, что позиции робота нет.
+    Формат имени знает только движок; `market/` получает предикат от сборки.
+    """
+    return isinstance(order_id, str) and order_id.startswith(_ENTRY_PREFIX)
+
+
 def closes_entries_day(order_id: str) -> bool:
     """Заявка с этим именем закрывает день для входов — **с момента подачи**.
 
@@ -3162,7 +3178,7 @@ def _open_order(
         volume=volume,
         submitted_at=at,
         reason=reason,
-        order_id=f"open:{side.value}:{at.isoformat()}",
+        order_id=f"{_ENTRY_PREFIX}{side.value}:{at.isoformat()}",
     )
 
 

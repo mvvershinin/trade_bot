@@ -43,6 +43,22 @@ ACCESS_LIFETIME: Final[timedelta] = timedelta(hours=24)
 #: За сколько предупреждать о конце срока токена личного кабинета. ТЗ §4.1.
 WARN_BEFORE: Final[timedelta] = timedelta(days=10)
 
+#: Московское время для даты в тексте человеку. Часы окна идут по МСК
+#: с пометкой, а машина владельца счёта стоит в другом поясе: дата «по часам
+#: машины» у полуночи разошлась бы с часами окна на сутки.
+MSK: Final[timezone] = timezone(timedelta(hours=3), "МСК")
+
+#: Что сделать, когда токен кончился или кончается. Токен программа читает
+#: из файла, в окне его не спрашивает (`examples/README.txt`), — поэтому
+#: назван файл и **оба** поля: срок считается от `issued` (`expires_from`),
+#: и новый токен со старой датой выпуска программа сочтёт просроченным.
+#: Путь сверяет с `token_store` тест `test_the_renewal_hint_names_the_real_file`.
+RENEW_HINT: Final[str] = (
+    "Выпустите новый токен в личном кабинете БКС (Профиль → счёт → «Токены API») "
+    "и впишите его и дату выпуска в файл userdata/broker-token.json "
+    "(поля token и issued)."
+)
+
 #: За сколько до конца срока обновлять рабочий токен.
 #:
 #: Полчаса, а не минута. Требование роли: «обновление рабочего токена не должно
@@ -180,6 +196,61 @@ def _ru_days(count: int) -> str:
             return f"{count} дней"
 
 
+def expires_from(issued_at: datetime) -> datetime:
+    """Конец срока токена личного кабинета по дате выпуска — 90 суток.
+
+    Одно правило на два чтения файла: полное (`RefreshToken.declared_expires_at`,
+    по нему обмен отказывает `TokenExpired`) и тихое для плашки окна
+    (`TokenStore.expires_at`). Разойдись они — плашка говорила бы «всё
+    в порядке» при отказе обмена.
+    """
+    return issued_at + REFRESH_LIFETIME
+
+
+def expiry_notice(expires_at: datetime, now: datetime) -> TokenNotice:
+    """Что показать в окне и записать в журнал про срок токена.
+
+    Отдельно от `RefreshToken`, потому что плашке окна значение токена
+    не нужно вовсе: ей хватает срока (`TokenStore.expires_at`).
+    """
+    left = expires_at - now
+    # Пометка пояса — вне шаблона `strftime`: кириллица в шаблоне на Windows
+    # проходит через кодировку локали, а она бывает не та.
+    when = f"{expires_at.astimezone(MSK):%d.%m.%Y %H:%M} МСК"
+
+    if left <= timedelta(0):
+        return TokenNotice(
+            level=NoticeLevel.EXPIRED,
+            days_left=0,
+            expires_at=expires_at,
+            text=(
+                f"Срок токена брокера истёк {when} — робот не может торговать. "
+                f"{RENEW_HINT} Затем нажмите «Подключиться»."
+            ),
+        )
+
+    # Дней осталось — с округлением вниз: «осталось 10 дней» при 10 днях
+    # и 5 часах честнее, чем «11». Предупреждение включается на десятом дне.
+    days = left.days
+    if left <= WARN_BEFORE:
+        return TokenNotice(
+            level=NoticeLevel.WARNING,
+            days_left=days,
+            expires_at=expires_at,
+            text=(
+                f"Токен брокера действует ещё {_ru_days(days)} — до {when}, "
+                f"потом робот остановится. {RENEW_HINT}"
+            ),
+        )
+
+    return TokenNotice(
+        level=NoticeLevel.CALM,
+        days_left=days,
+        expires_at=expires_at,
+        text=f"Токен брокера действует ещё {_ru_days(days)} — до {when}.",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class RefreshToken:
     """Токен личного кабинета: значение, права и срок.
@@ -204,7 +275,7 @@ class RefreshToken:
 
     @property
     def declared_expires_at(self) -> datetime:
-        return self.issued_at + REFRESH_LIFETIME
+        return expires_from(self.issued_at)
 
     @property
     def expires_at(self) -> datetime:
@@ -226,46 +297,8 @@ class RefreshToken:
         return self.expires_at - now
 
     def notice(self, now: datetime) -> TokenNotice:
-        """Что показать в окне и записать в журнал про срок токена."""
-        left = self.time_left(now)
-        when = self.expires_at.astimezone().strftime("%d.%m.%Y")
-
-        if left <= timedelta(0):
-            return TokenNotice(
-                level=NoticeLevel.EXPIRED,
-                days_left=0,
-                expires_at=self.expires_at,
-                text=(
-                    f"Срок токена брокера истёк {when}. Робот торговать не может: "
-                    "брокер не примет ни один запрос. Выпустите новый токен "
-                    "в личном кабинете БКС — Профиль, ваш счёт, «Токены API» — "
-                    "и вставьте его в настройках программы."
-                ),
-            )
-
-        # Дней осталось — с округлением вниз: «осталось 10 дней» при 10 днях
-        # и 5 часах честнее, чем «11». Предупреждение включается на десятом дне.
-        days = left.days
-        if left <= WARN_BEFORE:
-            return TokenNotice(
-                level=NoticeLevel.WARNING,
-                days_left=days,
-                expires_at=self.expires_at,
-                text=(
-                    f"Токен брокера действует ещё {_ru_days(days)} — до {when}. "
-                    "Когда срок кончится, робот остановится: брокер перестанет "
-                    "отвечать. Выпустите новый токен в личном кабинете БКС — "
-                    "Профиль, ваш счёт, «Токены API» — и вставьте его "
-                    "в настройках программы."
-                ),
-            )
-
-        return TokenNotice(
-            level=NoticeLevel.CALM,
-            days_left=days,
-            expires_at=self.expires_at,
-            text=f"Токен брокера действует ещё {_ru_days(days)} — до {when}.",
-        )
+        """Что показать в окне и записать в журнал про срок токена (`expiry_notice`)."""
+        return expiry_notice(self.expires_at, now)
 
 
 @dataclass(frozen=True, slots=True)

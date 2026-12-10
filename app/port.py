@@ -63,6 +63,7 @@ from app.fact import (
 )
 from app.minutes import minute_plan, minutes_under
 from app.observe import FactLeg, LiveObserver, RunRecording
+from app.ownership import AdoptAsk
 from app.runs import (
     ProgramFields,
     RunConditions,
@@ -183,6 +184,8 @@ from ui.version import version
 
 if TYPE_CHECKING:  # только для проверки типов: в рантайме модуль не нужен
     from _typeshed import DataclassInstance
+
+    from app.ownership import Unsplit
 
 __all__ = [
     "HistoryPort",
@@ -835,6 +838,15 @@ class _Live:
     #: Причины недоступности «Включить бой», последними записанные
     #: в технический лог (`_log_blockers`): строка — при смене, не на опрос.
     blocked: tuple[str, ...] = ()
+    #: Открытый вопрос владельцу по последнему отказу включения (решение 0073):
+    #: «не разобрать» — «начать с нуля?» (`Unsplit`), позиция робота только
+    #: по журналу — «вести как позицию робота?» (`AdoptAsk`). Ответы
+    #: (`start_from_zero`, `confirm_adoption`) берут его отсюда. `None` —
+    #: спрашивать не о чем: не спрашивали, уже ответили или бой включали заново.
+    asked: Unsplit | AdoptAsk | None = None
+    #: Какая часть позиции у брокера робота, не разобрать (`_unsplit_left`):
+    #: окно пишет «не разобрать», почему — в `left_note` (`/review` B-119, 2).
+    left_unsplit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1255,6 +1267,9 @@ class HistoryPort(TerminalPort):
     #: «Считается на: …» последнего прогона по склейке (B-069) — в шапку
     #: отчёта и в «Отчёты». Пусто — прогон одним рядом.
     _basis: str = ""
+    #: Таймер проверки срока токена (`watch_token`). `None` — не проведена.
+    #: У класса — по тому же доводу, что `_context`.
+    _token_timer: QTimer | None = None
 
     def __init__(
         self,
@@ -1480,6 +1495,70 @@ class HistoryPort(TerminalPort):
         self._live.desks = desks
         self._publish_live()
 
+    def watch_token(self, check: Callable[[], None], every_ms: int) -> None:
+        """Проверка срока токена: сейчас и дальше по таймеру. Зовётся при сборке.
+
+        Порт решает **когда** (таймер живёт и умирает с ним), сборка — **чем**
+        (`app/token_watch.py`). Первая проверка — сразу: плашка об истёкшем
+        токене обязана стоять до «Подключиться», а не через минуту.
+        """
+        self._token_timer = QTimer(self)
+        self._token_timer.timeout.connect(check)
+        self._token_timer.start(every_ms)
+        check()
+
+    def show_token(self, text: str, expired: bool) -> None:
+        """Плашка о сроке токена брокера в окно; пустой текст — снять (`token_changed`)."""
+        self._send(self.token_changed, text, expired)
+
+    def start_from_zero(self) -> None:
+        """Ответ «Начать с нуля» на любой из двух вопросов окна (решение 0073, ответы 1, 4).
+
+        Вся позиция у брокера из последнего отказа — не робота
+        (`FactDesks.start_from_zero`); ответ — строкой в журнал решений, и бой
+        включается тем же путём, что кнопкой. Брокеру — ни одной команды:
+        следующая сборка сверит, что у брокера всё ещё ровно эта позиция,
+        иначе снова откажет и снова спросит.
+
+        Вопрос уже снят (бой включали заново, ответ пришёл дважды) — отказ
+        словами, бой не включается: отвечать не на что.
+        """
+        asked, self._live.asked = self._live.asked, None
+        desks = self._live.desks
+        if asked is None or desks is None:
+            self._stale_answer("Начать с нуля")
+            return
+        self.note("Начать с нуля", desks.start_from_zero(asked), DecisionLevel.WARNING)
+        self.set_live(True)
+
+    def confirm_adoption(self) -> None:
+        """Ответ «Вести как позицию робота» на вопрос окна (решение 0073, ответ 4): бой снова.
+
+        Позиция у брокера — робота (`FactDesks.confirm_adoption`); ответ —
+        строкой в журнал решений, и бой включается тем же путём, что кнопкой:
+        сборка подхватит позицию, если у брокера всё ещё ровно она. Брокеру —
+        ни одной команды. Вопроса «вести?» нет (снят или был другой) — отказ
+        словами: подхватить по ответу на другой вопрос нельзя.
+        """
+        asked, self._live.asked = self._live.asked, None
+        desks = self._live.desks
+        if not isinstance(asked, AdoptAsk) or desks is None:
+            self._stale_answer("Вести как позицию робота")
+            return
+        self.note(
+            "Вести как позицию робота", desks.confirm_adoption(asked), DecisionLevel.WARNING
+        )
+        self.set_live(True)
+
+    def _stale_answer(self, event: str) -> None:
+        """Ответ на вопрос, которого уже нет, — отказ словами, бой не включается."""
+        self._refuse(
+            event,
+            "Вопрос уже не о чем: после него бой включали заново или на него уже "
+            "ответили. Нажмите «Включить бой» — если вопрос снова нужен, окно спросит "
+            "ещё раз.",
+        )
+
     def set_live(self, on: bool) -> None:
         """Команда окна: включить или выключить бой. Причина отказа — вслух.
 
@@ -1516,6 +1595,9 @@ class HistoryPort(TerminalPort):
             self._publish_live()
             return
         if on:
+            # Новое включение — новая сверка: прежний вопрос владельцу больше
+            # не о той позиции, и запоздалый ответ на него не сработает.
+            self._live.asked = None
             reasons = self._live_blockers()
             if reasons:
                 self._live.refused = " ".join(reasons)
@@ -1618,6 +1700,7 @@ class HistoryPort(TerminalPort):
             position=self._fact_position(),
             position_note="" if paired else self._live.left_note,
             take_note="" if paired else self._live.left_take,
+            position_unsplit=not paired and self._live.left_unsplit,
             fact=None if observer is None else observer.fact_run,
             forecast=observer.run if observer is not None and paired else None,
             hand_refused=self._hand_refusal(),
@@ -3927,6 +4010,9 @@ class HistoryPort(TerminalPort):
         # в окно, которого уже нет.
         if self._stuck.timer is not None:
             self._stuck.timer.stop()
+        # Проверка срока токена — по той же причине: плашка в окно, которого нет.
+        if self._token_timer is not None:
+            self._token_timer.stop()
         # Отложенный прогон закрывающейся программе не нужен.
         self._history.after_load = ""
         if self._history.term.daily is not None:
@@ -5741,6 +5827,7 @@ class HistoryPort(TerminalPort):
             self._refused_position(refusal.position)
             await self._close_live_run(f"Бой не включён: {refusal.human}")
             self._live_refused(refusal.human)
+            self._ask_owner(refusal)
             return None
         except asyncio.CancelledError:
             raise
@@ -5756,7 +5843,7 @@ class HistoryPort(TerminalPort):
         finally:
             self._live.opening = False
         # Позиция у брокера теперь у «факта» (ноль или подхвачена, 0070): запомненной нет.
-        self._live.left, self._live.left_note, self._live.left_take = None, "", ""
+        self._forget_left()
         for note in desk.notes:
             self.note("Сверка с брокером", note, DecisionLevel.WARNING)
         if not self._live.wanted:
@@ -5771,7 +5858,7 @@ class HistoryPort(TerminalPort):
             return None
         return desk
 
-    def position_read(self, ticker: str, signed: int) -> None:
+    def position_read(self, ticker: str, signed: int | None) -> None:
         """Опрос счёта прочитал позицию у брокера — запомненная позиция боя по ней (`B-097`).
 
         Запомненная позиция («на момент остановки») прежде снималась только
@@ -5782,11 +5869,27 @@ class HistoryPort(TerminalPort):
         тейка и словами о нём; другая — на её место встаёт брокерская
         (`_refused_position`). Остановку робота не снимает: это кнопка владельца.
         У собранной пары позиция своя, опрос её не трогает.
+
+        `signed` `None` — опрос не разобрал, какая часть позиции у брокера
+        робота (решение 0073): числа нет, и окно пишет «не разобрать», а не
+        молчит со старым числом (`/review` B-119, 2). Разобрал снова — «не
+        разобрать» снимается.
         """
-        left = self._live.left
-        if left is None or self._live.desk is not None or self._live.opening:
+        if self._live.desk is not None or self._live.opening:
             return
-        if ticker != self._values.instrument.strip() or signed == left.signed:
+        if ticker != self._values.instrument.strip():
+            return
+        if signed is None:
+            if not self._live.left_unsplit:
+                self._unsplit_left("опрос счёта: позиция у брокера не сходится с журналом команд")
+                self._publish_live()
+            return
+        if self._live.left_unsplit:
+            self._forget_left()
+            self._publish_live()
+            return
+        left = self._live.left
+        if left is None or signed == left.signed:
             return
         self._refused_position(signed, how="")
         self._publish_live()
@@ -5805,8 +5908,9 @@ class HistoryPort(TerminalPort):
         if position is None:
             return
         if position == 0:
-            self._live.left, self._live.left_note, self._live.left_take = None, "", ""
+            self._forget_left()
             return
+        self._live.left_unsplit = False
         at = f"{in_moscow(self._clock()):%H:%M}"
         note = f"по брокеру на {at} МСК{how} — могла измениться"
         left = self._live.left
@@ -5866,6 +5970,47 @@ class HistoryPort(TerminalPort):
         self._live.refused = why
         self.note("Бой не включён", why, DecisionLevel.WARNING)
         self._publish_live()
+
+    def _ask_owner(self, refusal: FactRefused) -> None:
+        """Отказ, на который отвечает владелец, — вопросом в окно (решение 0073).
+
+        «Не разобрать» (`unsplit`) — «начать с нуля?» (ответ 1); позиция робота
+        только по журналу (`adopt`) — «вести как позицию робота?» (ответ 4).
+        Спрашивается **после** строки «Бой не включён»: отказ остаётся
+        в журнале и у кнопки, что бы владелец ни ответил. Вопрос один —
+        последний; ответы — `start_from_zero` и `confirm_adoption`.
+        """
+        self._live.asked = refusal.unsplit or refusal.adopt
+        if refusal.unsplit is not None:
+            # Чья позиция у брокера, не разобрать: запомненная позиция робота
+            # больше не правда, а позицию брокера целиком окно назвало бы
+            # позицией робота (`/review` B-119, 5) — числа у окна нет, слова есть.
+            self._unsplit_left(
+                f"у брокера {position_words(refusal.unsplit.broker)}, а журнал команд "
+                "робота с ней не сходится"
+            )
+            self._publish_live()
+            self._send(self.zero_asked, refusal.unsplit.question)
+        elif refusal.adopt is not None:
+            self._send(self.adopt_asked, refusal.adopt.question)
+
+    def _forget_left(self) -> None:
+        """Оставшейся позиции у окна нет: ни числа, ни оговорок, ни «не разобрать»."""
+        live = self._live
+        live.left, live.left_note, live.left_take, live.left_unsplit = None, "", "", False
+
+    def _unsplit_left(self, why: str) -> None:
+        """Какая часть позиции у брокера робота, не разобрать (0073) — словами, без числа.
+
+        `/review` B-119, 2: окно не молчит и не показывает число — ячейка
+        «Позиция у брокера» пишет «не разобрать», оговорка говорит почему.
+        """
+        live = self._live
+        live.left, live.left_take, live.left_unsplit = None, "", True
+        live.left_note = (
+            f"у брокера не разобрана на робота и не робота: {why} (решение 0073); "
+            "смотрите строку «Счёт у брокера»"
+        )
 
     async def _retire(self) -> None:
         """Закрыть живой ход: снять задачу и дописать итог в журнал прогонов.
@@ -5957,15 +6102,29 @@ class HistoryPort(TerminalPort):
                 None if guessed is None else dataclasses.replace(guessed, take_level=None)
             )
             self._live.left_take = _take_words(None, resting, sure=False)
+            self._live.left_unsplit = False
             self._live.left_note = (
                 f"у брокера не прочитана на момент остановки {at} МСК: показана позиция "
                 "по роботу — с исполненным у брокера, но ещё не отданным движку, — у брокера "
                 "могла быть другой; жив ли тейк у брокера, неизвестно"
             )
             return
-        if signed == 0:
-            self._live.left, self._live.left_note, self._live.left_take = None, "", ""
+        if signed is None:
+            # Раздел потерян чужой сделкой (0073): позиции робота у окна нет,
+            # числом её не назвать — словами в журнал (`/review` B-119, 5)
+            # и «не разобрать» в окне (`/review` B-119, 2).
+            self._unsplit_left("в бою прошла сделка не робота")
+            self.note(
+                "Позиция у брокера",
+                "Не разобрать, какая часть позиции у брокера робота: в бою прошла сделка "
+                "не робота (решение 0073). Позицию смотрите в строке «Счёт у брокера».",
+                DecisionLevel.WARNING,
+            )
             return
+        if signed == 0:
+            self._forget_left()
+            return
+        self._live.left_unsplit = False
         note = f"на момент остановки {at} МСК — у брокера могло измениться"
         sure = engine is not None and engine.signed == signed and resting is not None
         if engine is not None and engine.signed == signed:

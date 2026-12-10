@@ -167,10 +167,13 @@ from market.commands import (
 from market.day import (
     AttributedExecution,
     OpeningFunds,
+    OrderNames,
+    RobotHolding,
     TradingDay,
     day_of,
     entries_closed_date,
     execution_events,
+    robot_holding,
     trade_events,
 )
 from market.gaps import Gap, count_missing_minutes, find_gaps
@@ -4092,8 +4095,7 @@ class CandleStore:
         day: date,
         *,
         ruble_per_point: Mapping[str, float],
-        is_take: Callable[[str], bool],
-        closes_day: Callable[[str], bool],
+        names: OrderNames,
     ) -> TradingDay:
         """День счёта по исполнениям брокера — для боевого движка («факт»).
 
@@ -4107,10 +4109,10 @@ class CandleStore:
         Разбор и соответствие счёту движка — шапка `market.day`.
 
         :param ruble_per_point: рублей за пункт по тикеру.
-        :param is_take: имя заявки движка → это выход по уровню тейка.
-        :param closes_day: имя заявки движка → она закрыла день для входов.
-            Спрашивается у **команд** счёта, а не у исполнений
-            (`market.day.entries_closed_date`).
+        :param names: что значат имена заявок движка (`market.day.OrderNames`).
+            «Закрыла день» спрашивается у **команд** счёта, а не у исполнений
+            (`market.day.entries_closed_date`); вход начинает позицию робота
+            заново (`market.day._Replay`, решение 0073).
         :raises ValueError: у тикера с выходом не назван вес пункта.
         """
         mine = self._clean(account)
@@ -4133,7 +4135,10 @@ class CandleStore:
                 attributed.append(AttributedExecution(
                     execution, CommandSide(str(side)), str(symbol), str(order_id)
                 ))
-        events = execution_events(attributed, ruble_per_point=ruble_per_point, is_take=is_take)
+        events = execution_events(
+            attributed, ruble_per_point=ruble_per_point, is_take=names.is_take,
+            is_entry=names.is_entry,
+        )
         commands = (
             (str(order_id), _from_ts(int(at)))
             for order_id, at in self._db.execute(
@@ -4146,9 +4151,42 @@ class CandleStore:
             events, account=account, day=day,
             opening=self.opening_funds(account, day), foreign=tuple(foreign),
         )
-        return replace(
-            built, entries_closed_date=entries_closed_date(commands, day=day, closes_day=closes_day)
-        )
+        closed = entries_closed_date(commands, day=day, closes_day=names.closes_day)
+        return replace(built, entries_closed_date=closed)
+
+    def robot_holding(
+        self, account: str, symbol: str, *, is_entry: Callable[[str], bool]
+    ) -> RobotHolding:
+        """Позиция робота по `symbol` на этом счёте — проигрыш журнала команд (0073, `B-119`).
+
+        Только исполнения по командам робота этого счёта, все — без границы
+        по дате: позиция, открытая неделю назад, — тоже позиция робота.
+        Исполнения без команды (чужие) сюда не входят. Разбор — `market.day._Replay`.
+
+        Порядок — время исполнения у биржи (`at`), при равенстве — порядок
+        записи (`id`): после обрыва исполнения добираются статусом по ключу
+        не в порядке времени. Часов программы в `at` нет — исполнение без
+        времени биржи встаёт на время предыдущего (`LiveExecutor._exec_at`).
+        """
+        mine = self._clean(account)
+        attributed = [
+            AttributedExecution(
+                _execution_of(row[: len(_EXECUTION_COLUMNS)]),
+                CommandSide(str(row[len(_EXECUTION_COLUMNS)])),
+                symbol,
+                str(row[len(_EXECUTION_COLUMNS) + 1]),
+            )
+            for row in self._db.execute(
+                "SELECT " + ", ".join(f"e.{name}" for name in _EXECUTION_COLUMNS)
+                + ", c.side, c.order_id "
+                "FROM broker_execution AS e "
+                "JOIN broker_command AS c ON c.client_order_id = e.client_order_id "
+                "WHERE c.account = ? AND c.symbol = ? AND c.side IS NOT NULL "
+                "ORDER BY e.at, e.id",
+                (mine, symbol),
+            )
+        ]
+        return robot_holding(attributed, symbol, is_entry=is_entry)
 
     def journal_day(
         self,

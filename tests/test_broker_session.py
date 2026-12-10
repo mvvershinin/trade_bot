@@ -1810,3 +1810,72 @@ def test_the_clock_reading_never_carries_a_request_header(store: TokenStore) -> 
     assert clearing < measuring, (
         "сверка часов делается до стирания заголовка: секрет живёт в кадре дольше"
     )
+
+
+# --- токен, заменённый в файле на ходу; отказ — сразу в окно ---
+
+
+def test_an_expired_token_replaced_in_the_file_is_used_without_a_restart(
+    store: TokenStore,
+) -> None:
+    """Срок вышел, человек вписал новый токен в файл — обмен идёт по новому.
+
+    Сессия читает файл один раз; без перечитывания на отказе обмен шёл бы
+    прежним токеном до перезапуска, а плашка окна, читающая тот же файл,
+    уже сказала бы «всё в порядке».
+    """
+    recorder = Recorder(json_reply(200, good_auth()))
+    clock = Clock(START + timedelta(days=91))
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            with pytest.raises(TokenExpired):
+                await broker.access_token()
+            store.save(Secret(FAKE_REFRESH), TokenScope.TRADE, issued_at=clock.now)
+            await broker.access_token()
+
+    run(scenario())
+    assert len(recorder.requests) == 1, "новый токен из файла не дошёл до обмена"
+
+
+def test_a_live_token_is_not_reread_from_the_file(store: TokenStore) -> None:
+    """Действующий токен сеанса под ногами не меняется: файл перечитывается только на истёкшем."""
+    recorder = Recorder(json_reply(200, good_auth()))
+    clock = Clock()
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            broker.stored()
+            store.delete()
+            await broker.access_token()
+
+    run(scenario())
+    assert len(recorder.requests) == 1
+
+
+def test_an_expired_exchange_tells_the_listener_before_refusing(store: TokenStore) -> None:
+    """Отказ `TokenExpired` зовёт получателя — плашку окна — до подъёма, один раз на отказ.
+
+    Получатель, упавший сам, отказу не мешает: человек обязан получить
+    `TokenExpired`, а не чужую ошибку.
+    """
+    recorder = Recorder(json_reply(200, good_auth()))
+    clock = Clock()
+    heard: list[str] = []
+
+    def broken() -> None:
+        raise RuntimeError("получатель упал")
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            broker.on_token_expired(broken)
+            broker.on_token_expired(lambda: heard.append("истёк"))
+            await broker.access_token()
+            assert heard == [], "получатель позван на действующем токене"
+            clock.advance(days=91)
+            broker.forget_access_token()
+            with pytest.raises(TokenExpired):
+                await broker.access_token()
+
+    run(scenario())
+    assert heard == ["истёк"]

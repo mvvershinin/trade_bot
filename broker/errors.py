@@ -57,6 +57,7 @@ import re
 from typing import Any, Callable, Final, Mapping
 
 from broker.redaction import quotable, scrub
+from broker.tokens import RENEW_HINT
 
 #: Сколько символов описания отказа (`error_description`) цитируется дословно.
 MAX_DESCRIPTION: Final[int] = 300
@@ -246,10 +247,12 @@ class TokenExpired(BrokerError):
     """Срок токена личного кабинета (90 дней) вышел — по нашему счёту."""
 
     def __init__(self, technical: str = "") -> None:
+        # Что делать — та же фраза, что на плашке окна (`tokens.RENEW_HINT`).
+        # До 08.12.2026 здесь звали «вставить токен в настройках», а такого
+        # поля в окне нет: токен читается из файла.
         super().__init__(
             "Срок токена брокера истёк. Робот торговать не может: брокер "
-            "не примет ни один запрос. Выпустите новый токен в личном кабинете "
-            "БКС (Профиль → счёт → «Токены API») и вставьте его в настройках.",
+            f"не примет ни один запрос. {RENEW_HINT} Затем нажмите «Подключиться».",
             technical,
         )
 

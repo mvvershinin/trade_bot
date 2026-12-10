@@ -30,12 +30,15 @@ from __future__ import annotations
 import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 from backtest import HistoryRun
 from engine import AccountFunds, DayRecord, OrderExecutor, Side
 from market import DecisionLevel, OpeningFunds, TradingDay
 from ui.models import RunOrigin
+
+if TYPE_CHECKING:
+    from app.ownership import AdoptAsk, Unsplit
 
 __all__ = [
     "DAY_FIELDS",
@@ -171,17 +174,35 @@ class FactRefused(Exception):
         (снятие живой заявки — тоже команда брокеру) — каждое своей фразой.
         Порт говорит их строками журнала и при отказе: молча снятая заявка
         хуже отказа.
-    :param position: позиция у брокера со знаком, если её успели прочитать;
-        `None` — не прочитана.
+    :param position: позиция у брокера со знаком, если её успели прочитать:
+        позиция **робота**, если её удалось отделить от позиции не робота
+        (решение 0073), иначе — вся позиция у брокера (окно подписывает её
+        «по брокеру»). `None` — не прочитана.
+    :param unsplit: отказ потому, что не разобрать, какая часть позиции
+        у брокера робота (`app.ownership.Unsplit`, 0073): окно может спросить
+        «Позиция у брокера не робота — начать с нуля?» и на «да» позвать
+        `LiveDesks.start_from_zero(unsplit)`. `None` — отказ по другой причине.
+    :param adopt: отказ потому, что подхват по журналу команд спрашивается
+        (`app.ownership.AdoptAsk`, 0073, ответ 4): окно спрашивает «вести как
+        позицию робота?»; «да» — `confirm_adoption(adopt)`, «нет» —
+        `start_from_zero(adopt)`. `None` — отказ по другой причине.
     """
 
     def __init__(
-        self, human: str, *, notes: tuple[str, ...] = (), position: int | None = None
+        self,
+        human: str,
+        *,
+        notes: tuple[str, ...] = (),
+        position: int | None = None,
+        unsplit: Unsplit | None = None,
+        adopt: AdoptAsk | None = None,
     ) -> None:
         super().__init__(human)
         self.human = human
         self.notes = notes
         self.position = position
+        self.unsplit = unsplit
+        self.adopt = adopt
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +289,7 @@ class FactDesk(Protocol):
         """Незакрытые команды журнала этого счёта — словами; пусто — нет ни одной."""
         ...
 
-    async def holding(self) -> tuple[int, float | None]:
+    async def holding(self) -> tuple[int | None, float | None]:
         """Позиция у брокера свежим чтением: со знаком и средняя цена; отказ — исключение."""
         ...
 
@@ -290,6 +311,23 @@ class FactDesks(Protocol):
 
     def open(self, request: FactRequest) -> Awaitable[FactDesk]:
         """Собрать исполнитель после сверки. Отказ — `FactRefused` с причиной."""
+        ...
+
+    def start_from_zero(self, unsplit: Unsplit | AdoptAsk) -> str:
+        """Ответ «начать с нуля» на любой из двух вопросов (решение 0073, ответы 1 и 4).
+
+        Вся позиция у брокера из вопроса — не робота; следующее включение
+        боя начинает робота с нуля. Брокеру ни одной команды. Возврат —
+        строка для журнала решений.
+        """
+        ...
+
+    def confirm_adoption(self, ask: AdoptAsk) -> str:
+        """Ответ «вести как позицию робота» (решение 0073, ответ 4).
+
+        Позиция у брокера — робота; следующее включение боя её подхватывает.
+        Брокеру ни одной команды. Возврат — строка для журнала решений.
+        """
         ...
 
 
@@ -450,3 +488,9 @@ class LiveStatus:
     #: пусто — доступны. Не зависит от боя: кнопки нужны и при остановленном
     #: роботе, и при выключенном бое (задача владельца 13.11.2026).
     hand_refused: str = "Ручные действия ещё не проверены: программа не ответила."
+    #: Какая часть позиции у брокера робота, не разобрать (решение 0073): раздел
+    #: потерян в бою чужой сделкой, отказ включения «не разобрать» или опрос
+    #: счёта не сошёлся с журналом команд. Позиции (`position`) тогда нет,
+    #: почему — в `position_note`; окно пишет «не разобрать», а не число
+    #: и не «не прочитана» (`/review` B-119, 2).
+    position_unsplit: bool = False

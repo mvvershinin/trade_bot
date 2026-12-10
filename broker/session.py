@@ -535,6 +535,8 @@ class BrokerSession:
         self._refused: tuple[str, str] | None = None
         #: Кого позвать после каждой команды брокеру (`after_commands`).
         self._after_command: list[Callable[[], None]] = []
+        #: Кого позвать, когда обмен отказал `TokenExpired` (`on_token_expired`).
+        self._on_expired: list[Callable[[], None]] = []
 
     # --- жизненный цикл ---
 
@@ -549,12 +551,16 @@ class BrokerSession:
 
     def _commanded(self) -> None:
         """Позвать получателей `after_commands`; упавший — в лог, команде не мешает."""
-        logger = log()
-        for listener in self._after_command:
-            try:
-                listener()
-            except Exception:  # чужой получатель не ломает ответ на команду
-                logger.exception("получатель «после команды» упал")
+        _call_each(self._after_command, "после команды")
+
+    def on_token_expired(self, listener: Callable[[], None]) -> None:
+        """Звать `listener`, когда обмен отказал: срок токена вышел (`TokenExpired`).
+
+        Зачем: плашка окна о сроке токена (`app/token_watch.py`) перечитывает
+        файл сразу, а не на следующем круге своего таймера. Получатель обязан
+        вернуться немедленно; его исключение в отказ не идёт — только в лог.
+        """
+        self._on_expired.append(listener)
 
     async def __aenter__(self) -> "BrokerSession":
         return self
@@ -606,9 +612,11 @@ class BrokerSession:
         :param reread: прочитать файл токена заново, а не взять прочитанное
             однажды за сеанс (`D-175`). Пишущий путь перечитывает всегда:
             подмена файла на токен для чтения отнимает торговлю на следующей
-            же команде, а не после перезапуска. Перечитанное **не заменяет**
-            токен сеанса: обмен идёт прежним до перезапуска, проверка прав —
-            по тому, что лежит в файле сейчас.
+            же команде, а не после перезапуска. Проверка прав — по тому, что
+            лежит в файле сейчас. Токен сеанса меняется, когда срок прежнего
+            вышел (`_unexpired_token`): обмен идёт уже токеном из файла, и это
+            может быть токен другого счёта — исполнитель поэтому сверяет номер
+            договора портфеля при каждом чтении позиции (B-119).
         """
         stored = self._store.load() if reread else self.stored()
         scope = stored.token.scope
@@ -667,14 +675,33 @@ class BrokerSession:
                 self._refused = (refused.description, refused.technical)
                 raise
 
+    def _unexpired_token(self) -> RefreshToken:
+        """Токен личного кабинета для обмена; срок вышел — перечитать файл, потом отказ.
+
+        Сессия читает файл один раз (`stored`), а токен меняют на ходу: человек
+        выпустил новый и вписал его в файл, не закрывая программу. Без
+        перечитывания обмен шёл бы прежним, просроченным, до перезапуска —
+        а плашка окна (`app/token_watch.py`), читающая тот же файл, уже
+        сказала бы, что всё в порядке. Перечитывается только просроченный:
+        действующий токен сеанса под ногами не меняется.
+
+        Отказ — `TokenExpired`; получатели `on_token_expired` узнают о нём
+        до подъёма.
+        """
+        token = self.stored().token
+        if not token.expired(self._clock()):
+            return token
+        self._stored = None
+        token = self.stored().token
+        if not token.expired(self._clock()):
+            log().info("срок прежнего токена вышел; в файле новый, обмен идёт по нему")
+            return token
+        _call_each(self._on_expired, "об истёкшем токене")
+        raise TokenExpired(f"срок токена вышел {token.expires_at.isoformat()}")
+
     async def _exchange(self) -> AccessToken:
         """Обменять токен личного кабинета на рабочий."""
-        stored = self.stored()
-        token = stored.token
-        now = self._clock()
-
-        if token.expired(now):
-            raise TokenExpired(f"срок токена вышел {token.expires_at.isoformat()}")
+        token = self._unexpired_token()
 
         # Значение достаётся в отдельную короткую переменную, а не подставляется
         # выражением прямо в словарь: имя поля рядом с длинным выражением —
@@ -1269,6 +1296,16 @@ class BrokerSession:
         if self.connection.came_online(self._clock()) is not None:
             log().info("связь с брокером восстановлена")
 
+
+
+def _call_each(listeners: list[Callable[[], None]], what: str) -> None:
+    """Позвать получателей по очереди; упавший — в лог, остальным и делу не мешает."""
+    logger = log()
+    for listener in listeners:
+        try:
+            listener()
+        except Exception:  # чужой получатель не ломает ни команду, ни отказ
+            logger.exception("получатель «%s» упал", what)
 
 
 def _refuse_absolute(path: str) -> None:

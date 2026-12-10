@@ -27,7 +27,7 @@ from broker.orders import (
     parse_order_state,
 )
 from broker.session import PORTFOLIO_PATH
-from market import CandleStore, MarketWorker
+from market import CandleStore, MarketWorker, RobotHolding
 from market.commands import BrokerCommand, CommandAction, CommandSide
 from market.journal import RunOrigin, SessionRecord
 from ui.models import MinuteBarLimit, Settings
@@ -216,3 +216,78 @@ def test_the_account_line_shows_the_robot_conditional_missing_from_the_list(
     text = text.replace("\xa0", " ")
     assert "тейк стоит условной заявкой, включение 248 150" in text, text
     assert "тейка у брокера нет" not in text, text
+
+
+def test_the_account_line_splits_a_foreign_position_and_does_not_call_its_order_a_take() -> None:
+    """Решение 0073: шорт 1 не робота и его заявка — «не робота», не «тейк»; окну — ноль.
+
+    Портфель и список заявок — те же, что у первого сторожа, но журнал
+    команд говорит: у робота позиции нет (`FundsWatchers.robot`), а живых
+    заявок робота нет. Строка делит позицию на робота и не робота, покупку
+    по 249 400 называет заявкой не робота, а порту отдаёт позицию робота —
+    ноль, а не шорт 1.
+    """
+    session: Any = BrokerSession()
+    seen: list[AccountSeen] = []
+    told: list[tuple[str, int | None]] = []
+
+    async def robot(account: str, ticker: str) -> RobotHolding:
+        return RobotHolding()
+
+    watch = FundsWatch(Account(session), ticker="MXZ6", watchers=FundsWatchers(
+        funds=lambda *_: None, say=lambda *_: None, halt=lambda *_: None,
+        halted=lambda: False, account=seen.append,
+        position=lambda ticker, signed: told.append((ticker, signed)), robot=robot,
+    ))
+
+    async def go() -> None:
+        watch.start()
+        for _ in range(200):
+            if seen:
+                break
+            await asyncio.sleep(0.005)
+        await watch.aclose()
+
+    asyncio.run(go())
+
+    assert seen, "заход опроса не отдал прочитанное строке счёта"
+    text = AccountPanel().line(seen[0], at=datetime.now(UTC), ruble_per_point=1.0).text
+    text = text.replace("\xa0", " ")
+    assert "(из них робота — позиции нет, не робота — шорт 1)" in text, text
+    assert "покупка 1 по 249 400 (не робота)" in text, text
+    assert "тейк 249 400 стоит" not in text, text
+    assert told and told[0] == ("MXZ6", 0), told
+
+
+def test_an_order_whose_owner_is_not_known_is_neither_a_take_nor_foreign() -> None:
+    """`/review` B-119, 7: статус заявок робота не прочитан — заявка «не известно чья».
+
+    Робота ли покупка по 249 400, сказать нельзя: назвать её «не робота» —
+    неправда про тейк робота, назвать «тейком» — про чужую заявку.
+    """
+    session: Any = BrokerSession()
+    seen: list[AccountSeen] = []
+
+    async def robot(account: str, ticker: str) -> RobotHolding:
+        return RobotHolding()
+
+    watch = FundsWatch(Account(session), ticker="MXZ6", watchers=FundsWatchers(
+        funds=lambda *_: None, say=lambda *_: None, halt=lambda *_: None,
+        halted=lambda: False, account=seen.append, robot=robot,
+    ))
+
+    async def go() -> None:
+        watch.start()
+        for _ in range(200):
+            if seen:
+                break
+            await asyncio.sleep(0.005)
+        await watch.aclose()
+
+    asyncio.run(go())
+    assert seen, "заход опроса не отдал прочитанное строке счёта"
+    unread = replace(seen[0], robot_trouble="статус заявки робота не прочитан — 503")
+    text = AccountPanel().line(unread, at=datetime.now(UTC), ruble_per_point=1.0).text
+    text = text.replace("\xa0", " ")
+    assert "покупка 1 по 249 400 (не известно чья)" in text, text
+    assert "(не робота)" not in text and "тейк 249 400 стоит" not in text, text

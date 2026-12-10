@@ -108,6 +108,18 @@ class TerminalPort(QObject):
     settings_refused = Signal(object, str, str)  # Settings в силе, причина, поле
     backtest_refused = Signal(str)        # прогон не состоится — почему
     stuck_changed = Signal(str)           # работа не отвечает; «» — снять сообщение
+    #: Срок токена брокера: текст плашки и «истёк ли» (`app/token_watch.py`).
+    #: Пустой текст — снять плашку. Шлётся при запуске, раз в минуту при
+    #: перемене и сразу на отказе обмена; окно только показывает.
+    token_changed = Signal(str, bool)
+    #: Бой не включён: не разобрать, какая часть позиции у брокера робота
+    #: (решение 0073). Текст вопроса «начать с нуля?» с обоими числами — готовый;
+    #: окно спрашивает и на «да» зовёт `start_from_zero`.
+    zero_asked = Signal(str)
+    #: Бой не включён: позиция робота известна только по журналу команд
+    #: (решение 0073, ответ 4). Текст вопроса «вести как позицию робота?»
+    #: готовый; ответы — `confirm_adoption` и `start_from_zero`.
+    adopt_asked = Signal(str)
     backtest_options_ready = Signal(object)  # BacktestOptions — из чего выбирать
     backtest_finished = Signal(object)    # BacktestReport — что вышло из прогона
     history_facts_ready = Signal(object)  # HistoryFacts — что уже есть в базе
@@ -210,6 +222,23 @@ class TerminalPort(QObject):
         Подтверждение у человека окно спрашивает **до** команды.
         """
         self._not_connected("Включение боя" if on else "Выключение боя")
+
+    def start_from_zero(self) -> None:
+        """Ответ «да» на вопрос `zero_asked`: позиция у брокера — не робота, бой снова.
+
+        Брокеру ни одной заявки: порт запоминает ответ и включает бой тем же
+        путём, что кнопка. Ответ «нет» команды не имеет — отказ остаётся как был.
+        """
+        self._not_connected("Начать с нуля")
+
+    def confirm_adoption(self) -> None:
+        """Ответ «Вести как позицию робота» на вопрос `adopt_asked`: подхват, бой снова.
+
+        Брокеру ни одной заявки: порт запоминает ответ и включает бой тем же
+        путём, что кнопка. «Начать с нуля» — `start_from_zero`, «Отмена» —
+        команды нет.
+        """
+        self._not_connected("Вести как позицию робота")
 
     def apply_settings(self, settings: Settings) -> None:
         """Отдать новые настройки.

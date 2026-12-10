@@ -17,6 +17,11 @@
 
 Единственное число не от брокера — стоимость пункта (биржа, настройки), ею
 разница цен переводится в рубли. Нет её — результат в пунктах.
+
+Чья позиция и чьи заявки (решение 0073, `B-119`): на счёте торгует не только
+робот. Позиция делится по журналу команд (`AccountSeen.holding`,
+`app.ownership.split_position`) — «из них робота …, не робота …»; тейком
+называется только заявка робота, прочие закрывающие — «не робота».
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from datetime import datetime
 from typing import NamedTuple
 from uuid import UUID
 
+from app.ownership import Split, Unsplit, split_position
 from broker.account import AccountSnapshot, Position
 from broker.errors import BrokerError
 from broker.orders import (
@@ -37,6 +43,7 @@ from broker.orders import (
     OrderState,
     OrderType,
 )
+from market import RobotHolding
 from market.commands import CommandAction, CommandSide, StoredCommand
 from ui.formatting import fmt_level, fmt_money, fmt_number, fmt_time, fmt_volume
 from ui.models import AccountLine
@@ -83,6 +90,12 @@ class AccountSeen:
         причина в `orders_trouble`.
     :param robot: живые заявки робота по ключам журнала (`robot_live_orders`);
         `robot_trouble` — про какие спросить не удалось.
+    :param holding: позиция робота по журналу команд (0073); `None` — журнал
+        не спрашивали, и чья позиция и чьи заявки, строка не говорит.
+    :param known: раздел позиции, известный в этом запуске (`LiveDesks.known`):
+        ответ «начать с нуля» или исполнитель живого боя. Без него после «да»
+        строка писала «не разобрать» — журнал команд ответа не знает. `None` —
+        делить только по журналу.
     """
 
     ticker: str
@@ -92,6 +105,8 @@ class AccountSeen:
     orders_trouble: str = ""
     robot: tuple[RobotOrder, ...] = ()
     robot_trouble: str = ""
+    holding: RobotHolding | None = None
+    known: Split | None = None
 
 
 class AccountPanel:
@@ -114,7 +129,7 @@ class AccountPanel:
         if snapshot is None:
             return self._failed(seen.trouble or "брокер не ответил", at)
         parts = [
-            _position_words(seen.ticker, snapshot, ruble_per_point),
+            _position_words(seen.ticker, snapshot, ruble_per_point) + _whose(seen, snapshot),
             _orders_words(seen, snapshot),
             _cash_words(snapshot.cash_rub),
         ]
@@ -170,6 +185,41 @@ def _position_words(
     return words
 
 
+def _whose(seen: AccountSeen, snapshot: AccountSnapshot) -> str:
+    """Чья позиция у брокера — по журналу команд (0073); пусто — вся робота или не знаем."""
+    if seen.holding is None:
+        return ""
+    try:
+        position = snapshot.position(seen.ticker)
+    except BrokerError:
+        return ""
+    quantity = 0.0 if position is None else float(position.quantity)
+    if not quantity.is_integer():
+        return ""
+    split = split_position(
+        int(quantity), seen.holding, seen.known, account="", ticker=seen.ticker
+    )
+    if isinstance(split, Unsplit):
+        robot = (
+            _signed_words(seen.holding.signed) if seen.holding.clear else "не разобрать"
+        )
+        return f" (по журналу у робота — {robot}; чья позиция, не разобрать)"
+    if not split.foreign:
+        return ""
+    return (
+        f" (из них робота — {_signed_words(split.robot)}, "
+        f"не робота — {_signed_words(split.foreign)})"
+    )
+
+
+def _signed_words(signed: int) -> str:
+    if signed > 0:
+        return f"лонг {fmt_volume(signed)}"
+    if signed < 0:
+        return f"шорт {fmt_volume(-signed)}"
+    return "позиции нет"
+
+
 def _result(position: Position, ruble_per_point: float | None) -> str:
     """Результат позиции по ценам брокера: рубли, если известна стоимость пункта."""
     if not position.average_price or not position.current_price:
@@ -190,14 +240,24 @@ class _Shown(NamedTuple):
     conditional: bool
     #: Прочитана по ключу робота, а в списке брокера её нет (`B-105`).
     by_key: bool
+    #: Заявка не робота: в журнале команд её нет (0073). `False` — робота
+    #: или журнал не спрашивали (`AccountSeen.holding` — `None`).
+    foreign: bool = False
+    #: Чья — не известно: статус заявки робота по ключу не прочитан, и робота
+    #: ли эта заявка, сказать нельзя (`/review` B-119, 7). Тейком не зовётся.
+    unknown: bool = False
 
 
 def _live(seen: AccountSeen) -> list[_Shown]:
     """Список брокера плюс заявки робота, которых в нём нет (по стороне и уровню)."""
+    mine = {(one.side, one.level) for one in seen.robot}
+    judged = seen.holding is not None
     listed = [] if seen.orders is None else [
         _Shown(
             order.side, order.remained_quantity or order.order_quantity, order.level,
             order.conditional, by_key=False,
+            foreign=judged and not seen.robot_trouble and (order.side, order.level) not in mine,
+            unknown=judged and bool(seen.robot_trouble) and (order.side, order.level) not in mine,
         )
         for order in seen.orders.records
         if order.status is ListedOrderStatus.ACTIVE
@@ -228,8 +288,12 @@ def _orders_words(seen: AccountSeen, snapshot: AccountSnapshot) -> str:
         position = None
     if position is not None and position.open:
         closing = _CLOSING[position.quantity > 0]
-        takes = [order for order in live if order.side is closing]
-        rest = [order for order in live if order.side is not closing]
+        # Тейк — только заявка робота (0073): чужая закрывающая — «не робота».
+        takes = [
+            order for order in live
+            if order.side is closing and not order.foreign and not order.unknown
+        ]
+        rest = [order for order in live if order not in takes]
         if takes:
             parts.append("; ".join(map(_take_words, takes)))
         elif certain:
@@ -264,6 +328,10 @@ def _order_words(order: _Shown) -> str:
 
 
 def _by_key(order: _Shown) -> str:
+    if order.unknown:
+        return " (не известно чья)"
+    if order.foreign:
+        return " (не робота)"
     return " (заявка робота, по ключу)" if order.by_key else ""
 
 

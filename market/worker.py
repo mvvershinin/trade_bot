@@ -93,7 +93,7 @@ from market.contracts import (
     load_contract_minutes,
     refresh_contracts,
 )
-from market.day import OpeningFunds, TradingDay
+from market.day import OpeningFunds, OrderNames, RobotHolding, TradingDay
 from market.gaps import Gap
 from market.history import HistoryOutcome, HistoryRequest, load_history
 from market.inventory import Inventory, take_inventory
@@ -1105,21 +1105,29 @@ class MarketWorker:
         day: date,
         *,
         ruble_per_point: Mapping[str, float],
-        is_take: Callable[[str], bool],
-        closes_day: Callable[[str], bool],
+        names: OrderNames,
     ) -> TradingDay:
         """День счёта по исполнениям — боевому движку при старте.
 
-        ⚠️ `is_take` и `closes_day` исполняются **в потоке базы**: они обязаны
-        быть чистыми функциями имени, без обращений к окну и к циклу событий.
-        Умолчаний у них нет нарочно: забытый предикат — отказ вызова, а не
-        тихо снятый запрет после перезапуска. Разбор — `CandleStore.executions_day`.
+        ⚠️ Предикаты `names` исполняются **в потоке базы**: они обязаны быть
+        чистыми функциями имени, без обращений к окну и к циклу событий
+        (`market.day.OrderNames`). Разбор — `CandleStore.executions_day`.
         """
         return await self.call(
             lambda store: store.executions_day(
-                account, day, ruble_per_point=ruble_per_point,
-                is_take=is_take, closes_day=closes_day,
+                account, day, ruble_per_point=ruble_per_point, names=names
             )
+        )
+
+    async def robot_holding(
+        self, account: str, symbol: str, *, is_entry: Callable[[str], bool]
+    ) -> RobotHolding:
+        """Позиция робота по журналу команд (решение 0073). `is_entry` — в потоке базы.
+
+        Разбор — `CandleStore.robot_holding`.
+        """
+        return await self.call(
+            lambda store: store.robot_holding(account, symbol, is_entry=is_entry)
         )
 
     async def journal_day(
