@@ -510,7 +510,7 @@ def test_no_window_text_promises_the_position_will_survive(
             simulation=simulation, position=position,
         )
         window.apply_state(state)
-        window.show_token_notice(TokenRefused("Token is not active").human)
+        window.show_token_notice(TokenRefused("Token is not active").human, True)
         # Журналы наполняются, иначе итоговая строка и таблицы остаются
         # пустыми и из-под проверки выпадают: дефект переезжает и туда.
         window.set_trades(TRADES, SUMMARY)

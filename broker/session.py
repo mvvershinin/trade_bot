@@ -89,7 +89,9 @@ from broker.tokens import (
     ACCESS_LIFETIME,
     ACCESS_REFRESH_MARGIN,
     AccessToken,
+    CabinetTerm,
     RefreshToken,
+    cabinet_seconds,
     now_utc,
 )
 
@@ -535,7 +537,7 @@ class BrokerSession:
         #: Кого позвать после каждой команды брокеру (`after_commands`).
         self._after_command: list[Callable[[], None]] = []
         #: Кого позвать с исходом обмена токена (`on_token_answer`).
-        self._token_heard: list[Callable[[AuthFailed | None], None]] = []
+        self._token_heard: list[Callable[[AuthFailed | CabinetTerm], None]] = []
 
     # --- жизненный цикл ---
 
@@ -552,14 +554,17 @@ class BrokerSession:
         """Позвать получателей `after_commands`; упавший — в лог, команде не мешает."""
         _call_each(self._after_command, "после команды")
 
-    def on_token_answer(self, listener: Callable[[AuthFailed | None], None]) -> None:
+    def on_token_answer(self, listener: Callable[[AuthFailed | CabinetTerm], None]) -> None:
         """Звать `listener` с ответом брокера на каждый обмен токена.
 
         Отказ (`AuthFailed`, в том числе `TokenRefused`) — им; обмен прошёл —
-        `None`. Зачем: плашка окна (`app/token_banner.py`) говорит отказ
-        брокера над графиком и снимает его на первом удачном обмене — годен ли
-        токен, решает брокер, а не дата в файле (`B-120`). Получатель обязан
-        вернуться немедленно; его исключение в обмен не идёт — только в лог.
+        срок токена кабинета, как его назвал брокер (`CabinetTerm`,
+        `refresh_expires_in`, `B-121`). Зачем: плашка окна
+        (`app/token_banner.py`) говорит отказ брокера над графиком, снимает его
+        на первом удачном обмене и заранее предупреждает о конце срока — годен
+        ли токен и сколько ему осталось, решает брокер, а не дата в файле
+        (`B-120`, решение 0074). Получатель обязан вернуться немедленно; его
+        исключение в обмен не идёт — только в лог.
         """
         self._token_heard.append(listener)
 
@@ -675,7 +680,7 @@ class BrokerSession:
             except AuthFailed as refused:
                 self._token_refused(refused)
                 raise
-            self._tell_token(None)
+            self._tell_token(CabinetTerm(self._clock(), access.cabinet_left))
             return access
 
     def _token_refused(self, refused: AuthFailed) -> None:
@@ -696,9 +701,9 @@ class BrokerSession:
         self._stored = None
         self._tell_token(refused)
 
-    def _tell_token(self, refused: AuthFailed | None) -> None:
+    def _tell_token(self, answer: AuthFailed | CabinetTerm) -> None:
         """Ответ брокера на обмен — получателям `on_token_answer`; упавший — в лог."""
-        _call_each([partial(listener, refused) for listener in self._token_heard], "токен")
+        _call_each([partial(listener, answer) for listener in self._token_heard], "токен")
 
     async def _exchange(self) -> AccessToken:
         """Обменять токен личного кабинета на рабочий."""
@@ -778,6 +783,7 @@ class BrokerSession:
                 expires_at=self._clock() + lifetime,
                 scope=token.scope,
                 scope_reported=_text(payload.get("scope")),
+                cabinet_left=cabinet_seconds(payload.get("refresh_expires_in")),
             )
         finally:
             value = ""
@@ -785,11 +791,8 @@ class BrokerSession:
             del value, payload
 
         self._access = access
-        log().info(
-            "рабочий токен получен, срок до %s, права %s",
-            access.expires_at.isoformat(),
-            token.scope.value,
-        )
+        log().info("рабочий токен получен, срок до %s, права %s",
+                   access.expires_at.isoformat(), token.scope.value)
         return access
 
     async def _auth_post(self, form: dict[str, str]) -> object:

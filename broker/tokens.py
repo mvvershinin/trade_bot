@@ -174,6 +174,10 @@ class AccessToken:
     #: заявляет, но состав значений не описывает — поэтому строка хранится
     #: как есть, для журнала, и ни на какое решение не влияет.
     scope_reported: str | None = None
+    #: Сколько ещё секунд действует токен кабинета, по ответу брокера на этот
+    #: обмен (`refresh_expires_in`, `cabinet_seconds`). `None` — брокер не назвал,
+    #: назвал не числом или нулём.
+    cabinet_left: float | None = None
 
     def expired(self, now: datetime) -> bool:
         return now >= self.expires_at
@@ -181,3 +185,46 @@ class AccessToken:
     def stale(self, now: datetime, margin: timedelta = ACCESS_REFRESH_MARGIN) -> bool:
         """Пора обновлять: срок кончится раньше, чем через запас."""
         return now >= self.expires_at - margin
+
+
+CABINET_SECONDS_CEILING = 10 * 365 * 24 * 3600
+"""Десять лет: остаток длиннее программа считает «срок не назван» (`B-121`, находка `/risk`)."""
+
+
+def cabinet_seconds(value: object) -> float | None:
+    """`refresh_expires_in` ответа на обмен → секунды, если это положительное число.
+
+    Документация БКС: «Время жизни refresh-токена (всего 90 суток)», число;
+    замер 04.09.2026 — 7 775 555 с. Строка с числом принимается тоже: соседнее
+    `expires_in` документация объявляет строкой. Нет поля, не число, ноль,
+    бесконечность, больше `CABINET_SECONDS_CEILING` — `None`: срока брокер
+    не назвал, и предупреждать не о чем. Потолок нужен не для торговли: срок
+    в тысячи лет `timedelta` не сложит, и обмен упал бы на исправном ответе.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(str(value))
+    except ValueError:
+        return None
+    return seconds if 0 < seconds <= CABINET_SECONDS_CEILING else None
+
+
+@dataclass(frozen=True, slots=True)
+class CabinetTerm:
+    """Срок токена кабинета по ответу брокера на удачный обмен (`B-121`, решение 0074).
+
+    Не дата из файла: её программа не считает (0074). Брокер называет остаток
+    `refresh_expires_in` на каждом обмене; выход срока — момент ответа плюс
+    остаток. `seconds` — `None`, если брокер срока не назвал.
+    """
+
+    answered_at: datetime
+    seconds: float | None
+
+    @property
+    def expires_at(self) -> datetime | None:
+        """Когда кончится токен кабинета; `None` — брокер срока не назвал."""
+        if self.seconds is None:
+            return None
+        return self.answered_at + timedelta(seconds=self.seconds)

@@ -1125,3 +1125,43 @@ def test_a_run_with_another_minute_bar_limit_is_not_credited_to_the_set(
         "прогон при другом пороге минуток засчитан набору, хотя сделки "
         f"у них разные: {[len(one) for one in found.runs]} {found.trouble!r}"
     )
+
+
+# --- test-expert 10.12.2026: правило 16 для `token_warn_days` (B-121) --------
+
+
+def test_the_run_snapshot_keeps_the_token_warning_days() -> None:
+    """Число дней предупреждения о сроке токена записано в снимок прогона — подписью окна.
+
+    Правило 16: новое число — ещё и место в снимке прогона. По снимку владелец
+    восстанавливает, с какими настройками шёл прогон, и число, которого в нём
+    нет, «ни на что не влияло» только на словах. Мутация (test-expert
+    10.12.2026): убрать поле из `ProgramFields` — весь набор был зелёным.
+    """
+    marks = snapshot_marks(runs.snapshot_of(Settings(token_warn_days=23)))
+    assert marks.get("Предупреждать о конце срока токена, за дней") == "23", marks
+
+
+def test_a_run_with_another_token_warning_is_credited_to_the_set(tmp_path) -> None:
+    """Число дней предупреждения о сроке токена не различает прогоны тестера.
+
+    Плашку окна оно меняет, сделки прогона — нет. Прогон, записанный при
+    предупреждении за 30 дней, — прогон того же набора, в окне которого
+    стоит 10. Иначе поменял срок плашки — и шаблон «не гонялся ни разу».
+    Мутация (test-expert 10.12.2026): убрать `token_warn_days` из
+    `_UNCONTROLLED_TITLES` — весь набор был зелёным.
+    """
+    database = tmp_path / "candles.sqlite3"
+    values = Settings(token_warn_days=10)
+    with CandleStore(database) as store:
+        store.open_journal_session(SessionRecord(
+            origin=RunOrigin.BACKTEST, symbol=convert.instrument_of(values.instrument),
+            timeframe=values.timeframe, strategy="EMA-разворот",
+            settings=runs.snapshot_of(values.replace(token_warn_days=30)),
+            note="прогон прерван",
+        ))
+    found = runs.matching_runs(database, [values])
+    assert len(found.runs[0]) == 1, (
+        "прогон с предупреждением за 30 дней не засчитан набору с 10, хотя сделки "
+        f"у них одни: {found.trouble!r}"
+    )

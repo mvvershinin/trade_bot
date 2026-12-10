@@ -1267,6 +1267,9 @@ class HistoryPort(TerminalPort):
     #: «Считается на: …» последнего прогона по склейке (B-069) — в шапку
     #: отчёта и в «Отчёты». Пусто — прогон одним рядом.
     _basis: str = ""
+    #: Кого позвать после принятого «Применить» (`follow_settings`). `None` — никого.
+    #: У класса — по тому же доводу, что `_context`.
+    _after_apply: Callable[[], None] | None = None
 
     def __init__(
         self,
@@ -1492,12 +1495,27 @@ class HistoryPort(TerminalPort):
         self._live.desks = desks
         self._publish_live()
 
-    def show_token(self, text: str) -> None:
-        """Отказ брокера по токену — плашкой в окно; пустой текст — снять (`token_changed`).
+    def show_token(self, text: str, refused: bool) -> None:
+        """Плашка о токене в окно; пустой текст — снять (`token_changed`).
 
-        Текст готовый (`app/token_banner.py`): что ответил брокер и что делать.
+        Текст готовый (`app/token_banner.py`): отказ брокера (`refused`, красная)
+        или близкий конец срока по ответу брокера (жёлтая) — и что делать.
         """
-        self._send(self.token_changed, text)
+        self._send(self.token_changed, text, refused)
+
+    def follow_settings(self, listener: Callable[[], None]) -> None:
+        """Звать `listener` после каждого принятого применения настроек. Зовётся при сборке.
+
+        Нужен плашке о конце срока токена (`app/token_banner.py`, `B-121`):
+        новое число дней предупреждения действует сразу, по уже известному
+        сроку, а не со следующего обмена токена.
+        """
+        self._after_apply = listener
+
+    def _tell_applied(self) -> None:
+        """Настройки приняты — позвать получателя `follow_settings`, если он есть."""
+        if self._after_apply is not None:
+            self._after_apply()
 
     def start_from_zero(self) -> None:
         """Ответ «Начать с нуля» на любой из двух вопросов окна (решение 0073, ответы 1, 4).
@@ -2254,7 +2272,7 @@ class HistoryPort(TerminalPort):
             # принятая окном, дойдёт до брокера.
             for check in (
                 convert.strategy_settings, convert.expiry_days_of, convert.live_limits,
-                self._fits_live,
+                convert.token_warn_days_of, self._fits_live,
             ):
                 check(settings)
             self._check_switch(settings)
@@ -2287,6 +2305,7 @@ class HistoryPort(TerminalPort):
             self._file_holds.clear()
             self._trouble = ("", "")
         self._follow_instrument(settings.instrument)
+        self._tell_applied()
         self._send(self.settings_applied, settings)
         if by_person:
             self._send(self.settings_to_file, settings, (), ())

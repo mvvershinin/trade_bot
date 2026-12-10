@@ -585,7 +585,7 @@ def test_theme_change_repaints_what_is_already_on_screen(window, qapp) -> None:
 
     from ui.theme import DARK, LIGHT
 
-    window.port.token_changed.emit("Брокер не принял токен: токен не действует.")
+    window.port.token_changed.emit("Брокер не принял токен: токен не действует.", True)
     assert window.token_banner.isVisibleTo(window)
     assert LIGHT.danger in window.token_banner.styleSheet()
 
@@ -623,7 +623,7 @@ def test_a_refused_token_is_shouted_not_whispered(window) -> None:
     from ui.theme import LIGHT
 
     refused = "Брокер не принял токен: токен не действует — срок истёк или токен отозван."
-    window.port.token_changed.emit(refused)
+    window.port.token_changed.emit(refused, True)
     assert window.token_banner.isVisibleTo(window), "отказ брокера не показан"
     assert window.token_banner.text() == refused, "окно переписало текст порта"
     assert LIGHT.danger in window.token_banner.styleSheet(), "отказ брокера не красный"
@@ -631,7 +631,13 @@ def test_a_refused_token_is_shouted_not_whispered(window) -> None:
     window.apply_state(synthetic.state())
     assert window.token_banner.isVisibleTo(window), "снимок состояния снял плашку"
 
-    window.port.token_changed.emit("")
+    # Близкий конец срока по ответу брокера (B-121) — жёлтая, текстом порта как есть.
+    soon = "Срок токена брокера кончится через 7 дн. (17.12.2026 по МСК)."
+    window.port.token_changed.emit(soon, False)
+    assert window.token_banner.text() == soon
+    assert LIGHT.warning in window.token_banner.styleSheet(), "предупреждение о сроке не жёлтое"
+
+    window.port.token_changed.emit("", False)
     assert not window.token_banner.isVisibleTo(window), "пустой текст плашку не снял"
 
 

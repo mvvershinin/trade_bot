@@ -86,6 +86,7 @@ from ui.models import (
     MAX_TIME_EXIT_WAIT_BARS,
     STEP_WAIT,
     TIME_EXIT_LIMIT_PCT_LIMITS,
+    TOKEN_WARN_DAYS_LIMITS,
     AfterTakeProfit,
     AlgorithmOption,
     AverageKind,
@@ -266,18 +267,29 @@ PLACEMENT: tuple[tuple[str, str, str], ...] = (
     ("live_band_wait_sec", "Бой", "live_band_wait_sec"),
     ("live_trailing_spread_pct", "Бой", "live_trailing_spread_pct"),
     ("log_directory", "Программа", "log_directory"),
+    ("token_warn_days", "Программа", "token_warn_days"),
 )
 
 #: Поля «Бой», задаваемые целыми секундами: имя поля `Settings`
-#: равно имени поля окна. Таблица на сборку (`_build_live_fields`), показ
-#: и обмен (`set_values`, `values`): пять полей одной формы, и шестое,
-#: забытое в одном из трёх мест, вернулось бы к умолчанию на «Применить».
+#: равно имени поля окна. Показ и обмен — через `_AS_SHOWN` ниже.
 _LIVE_WHOLE: tuple[str, ...] = (
     "live_stale_after_sec",
     "live_event_wait_sec",
     "live_fill_wait_sec",
     "live_cancel_wait_sec",
     "live_band_wait_sec",
+)
+
+#: Числа, которые окно показывает и отдаёт как есть: имя поля окна равно
+#: имени поля `Settings`. Одна таблица на показ (`set_values`) и обмен
+#: (`values`): поле, забытое в одном из двух мест, вернулось бы к умолчанию
+#: на «Применить».
+_AS_SHOWN: tuple[str, ...] = (
+    *_LIVE_WHOLE,
+    "live_position_settle_sec",
+    "live_fok_pct",
+    "live_trailing_spread_pct",
+    "token_warn_days",
 )
 
 #: Порядок полей «Бой» на вкладке и в обходе Tab: сначала цена заявки
@@ -1257,6 +1269,8 @@ class SettingsDialog(QDialog):
         self.log_directory.setPlaceholderText(
             "по умолчанию — папка userdata/logs рядом с программой"
         )
+        # За сколько дней до конца срока токена брокера — жёлтая плашка (B-121).
+        self.token_warn_days = _whole(*TOKEN_WARN_DAYS_LIMITS, " дн.")
 
         self.depth_note = _hint("")
 
@@ -1749,6 +1763,12 @@ class SettingsDialog(QDialog):
              "поле означает папку по умолчанию рядом с программой. Торговый "
              "журнал и журнал решений здесь ни при чём: они лежат в базе "
              "и выгружаются кнопкой под таблицами."),
+            ("Предупреждать о конце срока токена, за дней", self.token_warn_days,
+             "За сколько дней до конца срока токена брокера показать жёлтую плашку "
+             "над графиком: «Срок токена брокера кончится через … дн.» и что "
+             "сделать. Срок называет сам брокер при каждом подключении — дата "
+             "в файле токена здесь ни при чём. Новое значение действует сразу "
+             "после «Применить»."),
         ])
 
     def _volume_group(self) -> QGroupBox:
@@ -2306,7 +2326,7 @@ class SettingsDialog(QDialog):
             # «Бой»
             *(getattr(self, name) for name in _LIVE_ORDER),
             # «Программа»
-            self.log_directory,
+            self.log_directory, self.token_warn_days,
         ]
         for previous, following in zip(order, order[1:]):
             QWidget.setTabOrder(previous, following)
@@ -2380,9 +2400,7 @@ class SettingsDialog(QDialog):
         self.slippage_steps.setValue(settings.slippage_steps)
         self.time_exit_limit.setValue(settings.time_exit_limit_pct)
         self.time_exit_wait_bars.setValue(settings.time_exit_wait_bars)
-        for name in _LIVE_WHOLE:
-            getattr(self, name).setValue(getattr(settings, name))
-        for name in ("live_position_settle_sec", "live_fok_pct", "live_trailing_spread_pct"):
+        for name in _AS_SHOWN:
             getattr(self, name).setValue(getattr(settings, name))
         self.live_reconnect_pauses_sec.setText(
             _pauses_text(settings.live_reconnect_pauses_sec)
@@ -2520,9 +2538,6 @@ class SettingsDialog(QDialog):
             # Календарь окно не правит, а переносит: правится он в своём окне.
             calendar=self._calendar,
             slippage_steps=self.slippage_steps.value(),
-            live_position_settle_sec=self.live_position_settle_sec.value(),
-            live_fok_pct=self.live_fok_pct.value(),
-            live_trailing_spread_pct=self.live_trailing_spread_pct.value(),
             live_reconnect_pauses_sec=_pauses_of(self.live_reconnect_pauses_sec.text()),
             log_directory=self.log_directory.text().strip(),
             volume=self.volume.value(),
@@ -2545,7 +2560,7 @@ class SettingsDialog(QDialog):
             ),
         ).replace(
             **chosen,
-            **{name: getattr(self, name).value() for name in _LIVE_WHOLE},
+            **{name: getattr(self, name).value() for name in _AS_SHOWN},
         )
 
     # ПРЕДОХРАНИТЕЛЬ ВЫКЛЮЧЕН НА ЭТАПЕ (D-113)

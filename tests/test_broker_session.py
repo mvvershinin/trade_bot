@@ -52,7 +52,7 @@ from broker.session import (
 )
 from broker.throttle import Throttle
 from broker.token_store import TokenStore
-from broker.tokens import ACCESS_LIFETIME, TokenScope
+from broker.tokens import ACCESS_LIFETIME, CabinetTerm, TokenScope
 
 FAKE_REFRESH = "FAKE-session-refresh-0000-NOT-A-REAL-TOKEN"
 FAKE_ACCESS = "FAKE-session-access-1111-NOT-A-REAL-TOKEN"
@@ -1906,4 +1906,42 @@ def test_the_broker_answer_reaches_the_listener(
     run(scenario())
     assert len(heard) == 2, heard
     assert isinstance(heard[0], kind), heard
-    assert heard[1] is None, "удачный обмен не сказан"
+    assert isinstance(heard[1], CabinetTerm), "удачный обмен не сказан"
+
+
+@pytest.mark.parametrize(
+    ("named", "seconds"),
+    [(7_775_555, 7_775_555.0), ("7775555", 7_775_555.0), (None, None), ("скоро", None),
+     (0, None), (-5, None), (True, None), ("nan", None), ("inf", None), ("1e999", None),
+     ("1e300", None), (315_360_000, 315_360_000.0), (315_360_001, None)],
+    ids=["number", "text-number", "absent", "garbage", "zero", "negative", "bool", "nan",
+         "inf", "overflow", "absurd", "ten-years", "past-ten-years"],
+)
+def test_the_cabinet_term_is_what_the_broker_named(
+    store: TokenStore, named: object, seconds: float | None
+) -> None:
+    """Срок токена кабинета — `refresh_expires_in` ответа (B-121); не назван или мусор — `None`.
+
+    Выход срока — момент ответа плюс остаток; дата в файле ни при чём (0074).
+    """
+    body = good_auth()
+    body.pop("refresh_expires_in")
+    if named is not None:
+        body["refresh_expires_in"] = named
+    recorder = Recorder(json_reply(200, body))
+    clock = Clock()
+    heard: list[object] = []
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            broker.on_token_answer(heard.append)
+            await broker.access_token()
+
+    run(scenario())
+    term = heard[0]
+    assert isinstance(term, CabinetTerm), heard
+    assert term.seconds == seconds, term
+    if seconds is None:
+        assert term.expires_at is None
+    else:
+        assert term.expires_at == clock.now + timedelta(seconds=seconds)

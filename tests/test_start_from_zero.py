@@ -358,7 +358,8 @@ def _panel_after(tmp_path: pathlib.Path, *, yes: bool) -> str:
     async def go() -> None:
         watch = FundsWatch(Account(session), ticker="MXZ6", watchers=watchers)
         watch.start()
-        for _ in range(200):
+        # До 10 с: под нагрузкой полного прогона первый заход опроса дольше секунды.
+        for _ in range(2000):
             if seen:
                 break
             await asyncio.sleep(0.005)

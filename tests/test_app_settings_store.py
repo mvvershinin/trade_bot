@@ -104,6 +104,7 @@ DIFFERENT = Settings(
     live_band_wait_sec=12,
     live_trailing_spread_pct=0.25,
     log_directory="/tmp/терминал-логи",
+    token_warn_days=21,
     # Оба вида отметки сразу: «не торгуем» на будний день и «торгуем»
     # на субботу. Один вид проверял бы половину: перевод «да/нет» в файл
     # и обратно можно испортить в одну сторону и не заметить.
@@ -605,7 +606,9 @@ def _migrated(text: str) -> str:
     что выставлены при чтении (решение 0063). Отступ предельной цены —
     процентом по умолчанию вместо шагов (решение 0067, `REPLACED_KEYS`).
     Пауза сверки позиции — старое умолчание 1,0 поднято до 30 (B-111,
-    `RAISED_DEFAULTS`).
+    `RAISED_DEFAULTS`). Поле, которого в файле владельца ещё нет, — «за
+    сколько дней предупреждать о конце срока токена» (B-121), — дописано
+    умолчанием на своём месте по алфавиту.
     Строками, а не через `json`: проверка ниже сверяет файл знак в знак.
     """
     gone = ('"confirm_bars"', '"filter_enabled"', '"on_price_equals_average"',
@@ -617,6 +620,10 @@ def _migrated(text: str) -> str:
         .replace('"time_exit_order": "market"', '"time_exit_order": "limit"')
         .replace('"time_exit_limit_steps": 10', '"time_exit_limit_pct": 2.0')
         .replace('"live_position_settle_sec": 1.0', '"live_position_settle_sec": 30.0')
+        .replace(
+            '    "trailing_enabled": true,',
+            '    "token_warn_days": 10,\n    "trailing_enabled": true,',
+        )
     )
 
 

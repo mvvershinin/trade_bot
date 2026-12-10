@@ -167,6 +167,9 @@ BUILTIN_NAME: Final[str] = "Умолчания проекта"
 NOT_IN_TEMPLATE: Final[tuple[str, ...]] = (
     "instrument",
     "expiry_halt_days",
+    # Предупреждение о конце срока токена (`B-121`) — про связь с брокером,
+    # а не про торговое правило: шаблон его не переносит.
+    "token_warn_days",
     *LIVE_LIMITS_BOUNDS,
 )
 

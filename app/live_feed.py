@@ -211,7 +211,7 @@ from broker.schedule import DailySchedule, Schedule, TradingStatus
 from broker.session import BrokerSession
 from broker.stream import CandleSnapshot, candle_stream, snapshot_of
 from broker.token_store import TokenStore
-from broker.tokens import now_utc
+from broker.tokens import CabinetTerm, now_utc
 from engine import AccountFunds, is_entry_order
 from market import MSK, MarketWorker, RobotHolding, floor_to_minute
 from market import Candle as MarketCandle
@@ -2502,7 +2502,7 @@ class LiveLink:
         #: Слова строки «Счёт у брокера» и последнее удачное чтение (0070).
         self._account_panel = AccountPanel()
         #: Кому отдавать ответ брокера на обмен токена (`watch_token`).
-        self._token_answer: Callable[[AuthFailed | None], None] | None = None
+        self._token_answer: Callable[[AuthFailed | CabinetTerm], None] | None = None
         #: Боевая сторона — одна на звено: порт собирает по ней бой, а строка
         #: счёта читает её память раздела позиции (`LiveDesks.known`, 0073).
         self._desks = LiveDesks(lambda: self._session, worker, class_code=class_code)
@@ -2548,15 +2548,18 @@ class LiveLink:
         self._exchange = exchange
 
     def watch_token(self) -> None:
-        """Отказ брокера по токену — плашкой в окне; удачный обмен её снимает (`B-120`).
+        """Токен — плашкой в окне: отказ брокера и близкий конец срока (`B-120`, `B-121`).
 
         Зовёт сборка (`app/main.py::_live_feed`), до первого включения. Файл
         с токеном здесь не читается: плашку ставит только ответ брокера на обмен
         (`BrokerSession.on_token_answer`). Сессии получатель передаётся при её
         сборке (`_build`) — тем же приёмом, что `deliver_funds_to`: до первого
-        включения сессии нет.
+        включения сессии нет. Число дней предупреждения — из настроек порта,
+        и «Применить» перерисовывает плашку сразу (`HistoryPort.follow_settings`).
         """
-        self._token_answer = TokenBanner(self._port.show_token).heard
+        banner = TokenBanner(self._port.show_token, lambda: self._port.values)
+        self._token_answer = banner.heard
+        self._port.follow_settings(banner.refresh)
 
     @property
     def session(self) -> BrokerSession | None:

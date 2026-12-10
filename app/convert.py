@@ -102,6 +102,7 @@ from ui.models import (
     LIVE_LATER,
     LIVE_LIMITS_BOUNDS,
     TIME_EXIT_LIMIT_PCT_LIMITS,
+    TOKEN_WARN_DAYS_LIMITS,
     AfterTakeProfit,
     AlgorithmDemand,
     AlgorithmOption,
@@ -846,6 +847,22 @@ def expiry_days_of(values: Settings) -> int:
     return days
 
 
+def token_warn_days_of(values: Settings) -> int:
+    """За сколько дней до конца срока токена предупреждать (`B-121`) — или отказ вслух.
+
+    :raises SettingsRefused: не целое число или вне `TOKEN_WARN_DAYS_LIMITS`.
+    """
+    low, high = TOKEN_WARN_DAYS_LIMITS
+    days = values.token_warn_days
+    if isinstance(days, bool) or not isinstance(days, int) or not low <= days <= high:
+        raise SettingsRefused(
+            f"Предупреждать о конце срока токена — целое число дней от {low} до {high}, "
+            f"а стоит {days!r}. Прежние настройки остались в силе.",
+            field="token_warn_days",
+        )
+    return days
+
+
 def retired_line(strategy_id: str) -> str:
     """Строка журнала про убранный алгоритм. Пусто — имя не из убранных."""
     gone = registry.retired_title(strategy_id)
@@ -1488,6 +1505,11 @@ _WINDOW_TOLD: dict[str, _Told] = {
     # в прогоне двигается только на закрытии свечи (`B-058`).
     "minute_bar_limit": _Told("Наибольшая свеча для проверки по минуткам", _as_label),
     "log_directory": _Told("Каталог технического журнала", _as_text),
+    # Плашка о конце срока токена (`B-121`): движок её не знает, рассказать
+    # больше некому. Действует сразу — плашка перерисовывается на «Применить».
+    "token_warn_days": _Told(
+        "Предупреждение о конце срока токена", lambda value: f"за {value} дн."
+    ),
     # Числа боевого исполнителя (вкладка «Бой», правило 16) — обходом
     # таблицы границ: поле «Боя», заведённое завтра, получит строку само,
     # и в своей единице. Подпись — та же, что у строки окна: человек ищет

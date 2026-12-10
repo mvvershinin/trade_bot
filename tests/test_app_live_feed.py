@@ -1387,8 +1387,10 @@ class FakePort:
         #: Настройки порта (`HistoryPort.values`): звено читает отсюда порог
         #: сторожа отставания потока (`LiveLink._lag_after`).
         self.values = Settings()
-        #: Сказанное окну об отказе брокера по токену (`HistoryPort.show_token`).
-        self.tokens: list[str] = []
+        #: Сказанное окну о токене (`HistoryPort.show_token`): текст и «отказ ли».
+        self.tokens: list[tuple[str, bool]] = []
+        #: Кого порт позовёт после «Применить» (`HistoryPort.follow_settings`).
+        self.after_apply: Callable[[], None] | None = None
 
     def note(self, event: str, reason: str, level: DecisionLevel = DecisionLevel.INFO) -> None:
         self.notes.append((event, reason, level))
@@ -1433,8 +1435,11 @@ class FakePort:
     def attach_live(self, desks: object) -> None:
         self.desks = desks
 
-    def show_token(self, text: str) -> None:
-        self.tokens.append(text)
+    def show_token(self, text: str, refused: bool) -> None:
+        self.tokens.append((text, refused))
+
+    def follow_settings(self, listener: Callable[[], None]) -> None:
+        self.after_apply = listener
 
     def account_read(self, account: str, funds: object) -> None:
         self.accounts.append((account, funds))
