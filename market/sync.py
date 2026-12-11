@@ -83,6 +83,7 @@ from market.storage import CandleStore, Source
 
 __all__ = [
     "sync_minutes",
+    "catch_up_span",
     "contiguous_ranges",
     "split_range",
     "GAP_THRESHOLD_MINUTES",
@@ -166,6 +167,39 @@ def split_range(since: date, until: date, chunk_days: int) -> list[tuple[date, d
 
 #: Сутки — шаг по календарю.
 _DAY = timedelta(days=1)
+
+
+def catch_up_span(
+    store: CandleStore, symbol: str, today: date, *, depth_days: int = 0
+) -> tuple[date, date] | None:
+    """Что догрузить с биржи при запуске: от первого неотмеченного дня по вчера (B-116).
+
+    По **отметкам дней**, а не от последней минутки: поток пишет минуты,
+    но дней не отмечает, и «от последней минутки» не видит дыру позади неё —
+    база с потоком за 01.12 и пустыми 19–30.11 дала бы отрезок [01.12, 01.12].
+
+    Слева — начало собственной истории кода (первая отметка или минутка):
+    ряд влево не растёт, глубокую историю грузит кнопка, а сдвиг начала ряда
+    меняет список сделок целиком (`DEFAULT_DEPTH_DAYS`). И не глубже
+    `depth_days` — глубины показа; `0` — без предела. Справа — вчера:
+    сегодняшние минуты ведёт поток, и ISS (ранг выше) их переписала бы.
+
+    `None` — догружать нечего: всё отмечено либо истории до сегодня нет.
+    """
+    yesterday = today - _DAY
+    first = store.coverage(symbol).first
+    starts = store.settled_days(symbol) | (
+        {ensure_msk(first).date()} if first is not None else set()
+    )
+    if not starts:
+        return None
+    since = min(starts)
+    if depth_days > 0:
+        since = max(since, today - timedelta(days=depth_days))
+    if since > yesterday:
+        return None
+    days = store.days_to_request(symbol, since, yesterday)
+    return (days[0], yesterday) if days else None
 
 
 @dataclass(frozen=True, slots=True)

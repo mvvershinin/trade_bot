@@ -212,6 +212,5 @@ def state(**changes: object) -> RobotState:
         day_commission_rub=84.0,
         day_trades=3,
         token_read_only=False,
-        token_days_left=6,
     )
     return replace(base, **changes) if changes else base

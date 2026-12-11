@@ -218,6 +218,8 @@ class FakePort:
         #: Двигается ли граница на очередном подтверждении. Порт отвечает
         #: `False`, когда граница уже стоит правее (`HistoryPort._confirm`).
         self.moves = True
+        #: Отчёты захода догрузки (B-116, `backfilled`).
+        self.reported: list[str] = []
 
     def note(
         self, event: str, reason: str, level: DecisionLevel = DecisionLevel.INFO
@@ -233,6 +235,9 @@ class FakePort:
 
     def halt(self, event: str, reason: str) -> None:
         self.halts.append((event, reason))
+
+    def backfilled(self, symbol: str) -> None:
+        self.reported.append(symbol)
 
     def warnings(self) -> list[str]:
         return [
@@ -1503,3 +1508,157 @@ def test_both_sources_answer_the_same_contract() -> None:
         "ранги источников догрузки сравнялись — правило конфликта стало "
         "зависеть от порядка вставки"
     )
+
+
+def test_days_proven_by_the_exchange_let_the_broker_fill_today_from_midnight(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Стережёт B-116: опора по отметкам дней доходит до догрузки у брокера.
+
+    Своих минут за четверо суток нет (праздники), но биржа при запуске
+    подтвердила все дни окна до сегодня. Догрузка не отказывает «опереться
+    не на что», а просит у брокера сегодняшнее утро — с полуночи до
+    границы потока — и двигает границу доверия. Ломается, если `run`
+    не передаёт отметки дней в план.
+    """
+    path = base_with_hole(tmp_path)
+    window = [date(2026, 7, 16) + timedelta(days=i) for i in range(4)]  # 16–19.07
+    with CandleStore(path) as store:
+        store.mark_days_requested(TICKER, window, now=NOW)
+    history = FakeHistory([broker_bar(datetime(2026, 7, 20, 9, 0, tzinfo=MSK))])
+    port = FakePort()
+
+    run(lambda: backfilled(path, history, port, boundary=NOW))
+
+    midnight = datetime(2026, 7, 20, tzinfo=MSK)
+    assert history.asked == [(midnight, NOW)], (
+        f"брокера спросили не о сегодняшнем утре: {history.asked}\n{port.texts()}"
+    )
+    assert port.confirmed, "граница доверия после догрузки утра не сдвинута"
+
+
+@pytest.mark.parametrize("outcome", ["filled", "refused", "broken", "stopped"])
+def test_every_finished_backfill_reports_to_the_port(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Стережёт B-116: заход догрузки отчитывается порту при любом исходе, кроме снятия.
+
+    Первый ход подключения ждёт отчёта (`HistoryPort.backfilled`): догрузка,
+    закрывшая дыру, отказавшая или упавшая программной ошибкой, отчитывается —
+    иначе робот ждал бы до закрытия бара. Снятая (смена инструмента, выход) —
+    нет: отчитается догрузка нового подключения. Мутация: убрать отчёт
+    из `_guarded` — отчёта нет.
+    """
+    answers = {
+        "filled": [broker_bar(HOLE)], "refused": NoConnection("проверка: брокер не отвечает"),
+        "broken": [broker_bar(HOLE)], "stopped": [broker_bar(HOLE)],
+    }
+    history = FakeHistory(answers[outcome])
+    port = FakePort()
+
+    async def go() -> None:
+        client, _ = exchange_client(iss_denies)
+        async with MarketWorker(base_with_hole(tmp_path), iss=client) as worker:
+            filler = Backfiller(history, worker, port, ticker=TICKER, class_code=CLASS)
+            if outcome == "broken":
+                async def broken(boundary: datetime) -> LoadReport:
+                    raise RuntimeError("проверка: поломка программы")
+
+                monkeypatch.setattr(filler, "run", broken)
+            filler.start(EDGE)
+            if outcome == "stopped":
+                filler.request_stop()
+            await filler.wait()
+
+    run(go)
+
+    expected = [] if outcome == "stopped" else [TICKER]
+    assert port.reported == expected, f"отчёт догрузки при исходе «{outcome}»: {port.reported}"
+
+
+def test_the_backfill_reports_only_after_it_has_written_and_confirmed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Стережёт B-116: отчёт порту — после того, как дыра записана и подтверждена.
+
+    По отчёту порт собирает первый ход подключения, и прогрев средней ложится
+    на то, что лежит в базе в этот момент. Отчёт раньше записи — ход собран
+    на ряду без догруженного, а бары, дописанные позже, в среднюю не войдут
+    до конца сеанса. Мутация: отчитаться в начале захода — в момент отчёта
+    граница не подтверждена и прогона нет.
+    """
+
+    class Ordered(FakePort):
+        """Порт, запоминающий, что догрузка успела сделать к моменту отчёта."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.at_report: list[tuple[int, int]] = []
+
+        def backfilled(self, symbol: str) -> None:
+            self.at_report.append((len(self.confirmed), len(self.refreshed)))
+            super().backfilled(symbol)
+
+    history = FakeHistory([broker_bar(HOLE)])
+    port = Ordered()
+
+    async def go() -> None:
+        client, _ = exchange_client(iss_denies)
+        async with MarketWorker(base_with_hole(tmp_path), iss=client) as worker:
+            filler = Backfiller(history, worker, port, ticker=TICKER, class_code=CLASS)
+            filler.start(EDGE)
+            await filler.wait()
+
+    run(go)
+
+    assert port.confirmed and port.refreshed, "догрузка не закрыла дыру — проверка вакуумна"
+    assert port.at_report == [(len(port.confirmed), len(port.refreshed))], (
+        f"отчёт ушёл раньше записи и подтверждения: на отчёте {port.at_report}, "
+        f"всего подтверждений {len(port.confirmed)}, прогонов {len(port.refreshed)}"
+    )
+
+
+def test_a_backfill_stopped_while_asking_the_broker_does_not_report(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Стережёт B-116: снятая посреди запроса догрузка порту не отчитывается.
+
+    Снимают её смена инструмента и выход из программы. Отчёт снятой открыл
+    бы сборку хода по инструменту, чью дыру никто не закрыл: на него
+    переключатся обратно — и ход соберётся без своей догрузки. Снятие —
+    посреди запроса к брокеру, а не до первого шага: снятая до старта
+    задача тела не исполняет вовсе, и такая проверка ничего не стережёт.
+    Мутация: отчитаться и при снятии — отчёт есть.
+    """
+
+    class Hanging(FakeHistory):
+        """Брокер, который не отвечает, пока догрузку не снимут."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = asyncio.Event()
+
+        async def candles(
+            self, *, ticker: str, class_code: str, start: datetime, end: datetime,
+            timeframe: str = "M1",
+        ) -> tuple[HistoricalCandle, ...]:
+            self.entered.set()
+            await asyncio.Event().wait()
+            return ()
+
+    history = Hanging()
+    port = FakePort()
+
+    async def go() -> None:
+        client, _ = exchange_client(iss_denies)
+        async with MarketWorker(base_with_hole(tmp_path), iss=client) as worker:
+            filler = Backfiller(history, worker, port, ticker=TICKER, class_code=CLASS)
+            filler.start(EDGE)
+            await asyncio.wait_for(history.entered.wait(), 5)
+            filler.request_stop()
+            await filler.wait()
+
+    run(go)
+
+    assert history.entered.is_set(), "догрузка не дошла до брокера — проверка вакуумна"
+    assert port.reported == [], f"снятая догрузка отчиталась: {port.reported}"

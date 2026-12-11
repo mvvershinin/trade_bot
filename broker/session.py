@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any, Callable, Final, Mapping
 from uuid import UUID, uuid4
 
@@ -55,7 +56,6 @@ from broker.errors import (
     ReadOnlyToken,
     ServerFailure,
     Timeout,
-    TokenExpired,
     TokenRefused,
     UnexpectedAnswer,
     WrongAddress,
@@ -67,11 +67,11 @@ from broker.orders import (
     ORDER_ID_BY_CLIENT,
     CancelOrder,
     CommandAccepted,
-    NewOrder,
     OrderCommand,
     OrdersPage,
     OrdersQuery,
     OrderState,
+    PlacedOrder,
     RecordCommand,
     TradesPage,
     TradesQuery,
@@ -89,8 +89,9 @@ from broker.tokens import (
     ACCESS_LIFETIME,
     ACCESS_REFRESH_MARGIN,
     AccessToken,
+    CabinetTerm,
     RefreshToken,
-    TokenNotice,
+    cabinet_seconds,
     now_utc,
 )
 
@@ -170,18 +171,26 @@ TRADING_STATUS_PATH: Final[str] = (
 #: `POST` создаёт новую (`13-create-order.md`). Поэтому допуск и повтор
 #: у слоя заданы парой «глагол и адрес», а не адресом.
 #:
-#: ⚠️ **Живьём не проверялось: токена с правами торговли в разработке нет.**
+#: Оба глагола проверены живьём 13.11.2026: подача — 200 с нашим ключом,
+#: статус — 200, где `data` **объект**, а не массив снимка (`parse_order_state`).
 ORDERS_PATH: Final[str] = "/trade-api-bff-operations/api/v1/orders"
 
-#: Отмена заявки — **другой сервис**, `bff-order-details`, а не `bff-operations`
-#: (`12-cancel-order.md`). Пишущий адрес. Живьём не проверялось.
-CANCEL_ORDER_PATH: Final[str] = "/trade-api-bff-order-details/api/v1/orders/cancel"
+#: Отмена заявки — сервис `bff-operations`, тот же, что у подачи. Пишущий адрес.
+#:
+#: ⚠️ **Сайт неверен, проверено живьём 13.11.2026 (`B-094`).** Снимок сайта
+#: называл `bff-order-details`; там шлюз отвечает 404 страницей HTML, и тейк
+#: перед переворотом не снимался. На этом адресе брокер ответил 200
+#: `{"clientOrderId": <ключ отмены>, "status": "OK"}` с тем же телом (12).
+CANCEL_ORDER_PATH: Final[str] = "/trade-api-bff-operations/api/v1/orders/cancel"
 
-#: Список заявок с 26.01.2026. ⚠️ По снимку живёт на сервисе **рыночных
-#: данных**, а не операций (`15-orders-search.md`) — так и написано; прецедент
-#: неверного имени сервиса уже был (`CANDLES_PATH`), поэтому адрес стоит
-#: в `ADDRESS_SENSITIVE`. Запрос читающий: `POST` с телом-фильтром.
-ORDERS_SEARCH_PATH: Final[str] = "/trade-api-market-data-connector/api/v1/orders/search"
+#: Список заявок с 26.01.2026. Запрос читающий: `POST` с телом-фильтром.
+#:
+#: ⚠️ **Сайт неверен, проверено живьём 13.11.2026 (`B-095`).** Снимок называл
+#: сервис рыночных данных (`market-data-connector`), там 404 HTML; на
+#: `bff-operations` — тоже 404. Отвечает `bff-order-details` — тот сервис,
+#: который сайт приписывал отмене. Даты фильтра — строго с миллисекундами
+#: (`OrdersQuery.body`), без них 422. Адрес остаётся в `ADDRESS_SENSITIVE`.
+ORDERS_SEARCH_PATH: Final[str] = "/trade-api-bff-order-details/api/v1/orders/search"
 
 #: Список сделок с 26.01.2026 (`16-trades-search.md`). Читающий `POST`.
 TRADES_SEARCH_PATH: Final[str] = "/trade-api-bff-operations/api/v1/trades/search"
@@ -525,8 +534,39 @@ class BrokerSession:
         #: Отказ `invalid_grant` на обмене токена: описание и технический текст.
         #: Пока он стоит, обмен к брокеру не идёт — до `allow_token_retry`.
         self._refused: tuple[str, str] | None = None
+        #: Кого позвать после каждой команды брокеру (`after_commands`).
+        self._after_command: list[Callable[[], None]] = []
+        #: Кого позвать с исходом обмена токена (`on_token_answer`).
+        self._token_heard: list[Callable[[AuthFailed | CabinetTerm], None]] = []
 
     # --- жизненный цикл ---
+
+    def after_commands(self, listener: Callable[[], None]) -> None:
+        """Звать `listener` после каждой команды — подачи и снятия, удачной или нет.
+
+        Зачем: окно перечитывает счёт у брокера сразу после команды, а не через
+        полминуты опроса (решение 0070). Получатель обязан вернуться немедленно;
+        его исключение в команду не идёт — только в лог.
+        """
+        self._after_command.append(listener)
+
+    def _commanded(self) -> None:
+        """Позвать получателей `after_commands`; упавший — в лог, команде не мешает."""
+        _call_each(self._after_command, "после команды")
+
+    def on_token_answer(self, listener: Callable[[AuthFailed | CabinetTerm], None]) -> None:
+        """Звать `listener` с ответом брокера на каждый обмен токена.
+
+        Отказ (`AuthFailed`, в том числе `TokenRefused`) — им; обмен прошёл —
+        срок токена кабинета, как его назвал брокер (`CabinetTerm`,
+        `refresh_expires_in`, `B-121`). Зачем: плашка окна
+        (`app/token_banner.py`) говорит отказ брокера над графиком, снимает его
+        на первом удачном обмене и заранее предупреждает о конце срока — годен
+        ли токен и сколько ему осталось, решает брокер, а не дата в файле
+        (`B-120`, решение 0074). Получатель обязан вернуться немедленно; его
+        исключение в обмен не идёт — только в лог.
+        """
+        self._token_heard.append(listener)
 
     async def __aenter__(self) -> "BrokerSession":
         return self
@@ -541,7 +581,12 @@ class BrokerSession:
     # --- токен ---
 
     def stored(self) -> StoredToken:
-        """Токен из файла. Читается один раз за сеанс."""
+        """Токен из файла. Читается один раз за сеанс — и заново после отказа брокера.
+
+        После отказа (`_token_refused`) прочитанное забывается: человек впишет
+        в файл новый токен, и следующий обмен («Подключиться») пойдёт уже с ним,
+        без перезапуска программы.
+        """
         if self._stored is None:
             self._stored = self._store.load()
         return self._stored
@@ -549,14 +594,10 @@ class BrokerSession:
     def cabinet_token(self) -> RefreshToken:
         return self.stored().token
 
-    def token_notice(self) -> TokenNotice:
-        """Обратный отсчёт до конца срока токена и предупреждение за 10 дней."""
-        return self.cabinet_token().notice(self._clock())
-
     def can_trade(self) -> bool:
         return self.cabinet_token().scope.can_trade
 
-    def require_trade_rights(self) -> None:
+    def require_trade_rights(self, *, reread: bool = False) -> None:
         """Предохранитель боевого режима: на токене для чтения он не включается.
 
         Пункт приёмки Э1-4 (`/risk`): «тип токена определяется, боевой режим
@@ -574,8 +615,17 @@ class BrokerSession:
         Зовётся **перед каждой командой** пишущего пути (`_command`), а не один
         раз при включении боя: токен заменяют на ходу, и замена на токен для
         чтения не должна оставить робота с разрешением, выданным прежнему.
+
+        :param reread: прочитать файл токена заново, а не взять прочитанное
+            однажды за сеанс (`D-175`). Пишущий путь перечитывает всегда:
+            подмена файла на токен для чтения отнимает торговлю на следующей
+            же команде, а не после перезапуска. Проверка прав — по тому, что
+            лежит в файле сейчас. Токен сеанса меняется, когда брокер отказал
+            прежнему (`_token_refused`): обмен идёт уже токеном из файла, и это
+            может быть токен другого счёта — исполнитель поэтому сверяет номер
+            договора портфеля при каждом чтении позиции (B-119).
         """
-        stored = self.stored()
+        stored = self._store.load() if reread else self.stored()
         scope = stored.token.scope
         if not scope.can_trade:
             source = "по самому токену" if stored.scope_from_token else "по файлу настроек"
@@ -587,6 +637,8 @@ class BrokerSession:
         Единственный способ снять запомненный отказ `invalid_grant`. Зовёт его
         только действие человека (`app/live_feed.LiveLink.switch`), а не цикл
         переподключения: повтор того же токена без изменений даёт тот же отказ.
+        Файл с токеном после отказа уже забыт (`_token_refused`), поэтому
+        новый токен, вписанный туда, идёт на этот обмен без перезапуска.
         """
         self._refused = None
 
@@ -624,22 +676,40 @@ class BrokerSession:
                     description, f"{technical}; повтор без запроса — обмен уже отклонён"
                 )
             try:
-                return await self._exchange()
-            except TokenRefused as refused:
-                # Запоминается до действия человека: повтор того же токена
-                # получит тот же отказ, а опрос счёта и расписание спрашивали
-                # бы сервис авторизации на каждом круге (`B-062`).
-                self._refused = (refused.description, refused.technical)
+                access = await self._exchange()
+            except AuthFailed as refused:
+                self._token_refused(refused)
                 raise
+            self._tell_token(CabinetTerm(self._clock(), access.cabinet_left))
+            return access
+
+    def _token_refused(self, refused: AuthFailed) -> None:
+        """Брокер не принял токен на обмене: запомнить, забыть файл, сказать.
+
+        * `invalid_grant` запоминается до действия человека (`B-062`): повтор
+          того же токена получит тот же отказ, а опрос счёта и расписание
+          спрашивали бы сервис авторизации на каждом круге;
+        * прочитанный файл забывается: следующий обмен прочтёт его заново,
+          и новый токен, вписанный туда после отказа, пойдёт к брокеру на ближайшем
+          «Подключиться» без перезапуска. Старый и новый токен программа
+          не сравнивает и ничего о старом не хранит — ни значения, ни отпечатка
+          (правило 7): решает ответ брокера на обмен;
+        * получатели `on_token_answer` узнают отказ — окно показывает его плашкой.
+        """
+        if isinstance(refused, TokenRefused):
+            self._refused = (refused.description, refused.technical)
+        self._stored = None
+        self._tell_token(refused)
+
+    def _tell_token(self, answer: AuthFailed | CabinetTerm) -> None:
+        """Ответ брокера на обмен — получателям `on_token_answer`; упавший — в лог."""
+        _call_each([partial(listener, answer) for listener in self._token_heard], "токен")
 
     async def _exchange(self) -> AccessToken:
         """Обменять токен личного кабинета на рабочий."""
-        stored = self.stored()
-        token = stored.token
-        now = self._clock()
-
-        if token.expired(now):
-            raise TokenExpired(f"срок токена вышел {token.expires_at.isoformat()}")
+        # Срок по дате из файла не проверяется (решение владельца 10.12.2026,
+        # `B-120`): токен идёт к брокеру всегда, годен ли он — его ответ.
+        token = self.stored().token
 
         # Значение достаётся в отдельную короткую переменную, а не подставляется
         # выражением прямо в словарь: имя поля рядом с длинным выражением —
@@ -713,6 +783,7 @@ class BrokerSession:
                 expires_at=self._clock() + lifetime,
                 scope=token.scope,
                 scope_reported=_text(payload.get("scope")),
+                cabinet_left=cabinet_seconds(payload.get("refresh_expires_in")),
             )
         finally:
             value = ""
@@ -720,11 +791,8 @@ class BrokerSession:
             del value, payload
 
         self._access = access
-        log().info(
-            "рабочий токен получен, срок до %s, права %s",
-            access.expires_at.isoformat(),
-            token.scope.value,
-        )
+        log().info("рабочий токен получен, срок до %s, права %s",
+                   access.expires_at.isoformat(), token.scope.value)
         return access
 
     async def _auth_post(self, form: dict[str, str]) -> object:
@@ -831,14 +899,20 @@ class BrokerSession:
     # --- заявки: команды ---
 
     async def create_order(
-        self, order: NewOrder, *, record: RecordCommand
+        self, order: PlacedOrder, *, record: RecordCommand
     ) -> CommandAccepted:
         """Подать заявку (`13-create-order.md`). Порядок шагов — `_command`.
+
+        Заявка — `NewOrder` (рыночная, лимитная) или `ConditionalTake`
+        (условная, `D-196`): адрес и шесть шагов у обеих одни.
 
         Возврат значит «брокер принял», а не «исполнена»: факт приходит
         потоком статусов или запросом `order_status` по `CommandAccepted.key`.
         """
-        return await self._command(ORDERS_PATH, order, record)
+        try:
+            return await self._command(ORDERS_PATH, order, record)
+        finally:
+            self._commanded()
 
     async def cancel_order(
         self, target: UUID, *, record: RecordCommand
@@ -849,7 +923,10 @@ class BrokerSession:
         от `target`. Возврат значит «запрос на отмену принят», а не «снята»:
         снятой заявку делает событие `4` по исходной (план Э4 §2.7).
         """
-        return await self._command(CANCEL_ORDER_PATH, CancelOrder(target), record)
+        try:
+            return await self._command(CANCEL_ORDER_PATH, CancelOrder(target), record)
+        finally:
+            self._commanded()
 
     async def _command(
         self, path: str, request: OrderCommand, record: RecordCommand
@@ -857,7 +934,8 @@ class BrokerSession:
         """Пишущий путь: **шаблон из шести шагов, порядок которых и есть защита.**
 
         1. Пара в `WRITE_ENDPOINTS` — иначе отказ без единого запроса.
-        2. Права токена (`require_trade_rights`): токен для чтения — `ReadOnlyToken`.
+        2. Права токена (`require_trade_rights`), файл перечитан (`D-175`):
+           токен для чтения — `ReadOnlyToken`.
         3. Адрес, погашенный ответом шлюза в этом сеансе, — `WrongAddress`.
         4. Рабочий токен — **до** записи журнала: отказ обмена не оставляет
            в журнале команду, которая не уходила.
@@ -873,7 +951,7 @@ class BrokerSession:
         перевооружениям тейка — план §2.9).
         """
         self._guard_write(path)
-        self.require_trade_rights()
+        self.require_trade_rights(reread=True)
         if self.address_is_wrong(path):
             raise self._wrong_address_error(_bare(path), repeated=True)
         await self.access_token()
@@ -1189,8 +1267,8 @@ class BrokerSession:
         `redaction.RedactingSink`, который перекидывал записи слоя
         в `logging.lastResort`, то есть в stderr; перекидывание убрано там же.
 
-        Уровни: отказ — WARNING (техническому логу он важен), тело ответа —
-        DEBUG (оно длинное и нужно редко).
+        Уровни: отказ и тело ответа — оба WARNING (тело — с 13.11.2026, иначе
+        в файл оно не попадало); тело уже вычищено и обрезано до 500 символов.
         """
         if isinstance(error, OUTAGE):
             # Человеческую строку `went_offline` возвращает для журнала
@@ -1205,12 +1283,17 @@ class BrokerSession:
 
     @staticmethod
     def _note_technical(error: BrokerError, headline: str) -> None:
-        """Отказ в технический лог: тип, код, адрес, тело. Без текста человеку."""
+        """Отказ в технический лог: тип, код, адрес, тело. Без текста человеку.
+
+        Тело — WARNING, а не DEBUG (решение владельца 13.11.2026): на 503
+        портфеля в логе было «текст, 19 симв.», а что ответил брокер — нет.
+        `details` уже вычищено `scrub` и обрезано (`body_details`).
+        """
         log().warning(
             "%s: %s", headline, error.technical or type(error).__name__
         )
         if error.details:
-            log().debug("тело ответа брокера: %s", error.details)
+            log().warning("тело ответа брокера: %s", error.details)
 
     def _note_online(self) -> None:
         # `came_online` возвращает строку для журнала решений — человеческую,
@@ -1219,6 +1302,16 @@ class BrokerSession:
         if self.connection.came_online(self._clock()) is not None:
             log().info("связь с брокером восстановлена")
 
+
+
+def _call_each(listeners: list[Callable[[], None]], what: str) -> None:
+    """Позвать получателей по очереди; упавший — в лог, остальным и делу не мешает."""
+    logger = log()
+    for listener in listeners:
+        try:
+            listener()
+        except Exception:  # чужой получатель не ломает ни команду, ни отказ
+            logger.exception("получатель «%s» упал", what)
 
 
 def _refuse_absolute(path: str) -> None:

@@ -63,9 +63,8 @@ KNOWN: dict[str, int] = {
     "broker/token_store.py::TokenStore.load": 136,
     "broker/token_store.py::TokenStore.save": 134,
     "ui/notices.py::guard_note": 109,
-    "broker/session.py::BrokerSession._exchange": 95,
+    "broker/session.py::BrokerSession._exchange": 85,
     "market/sync.py::sync_minutes": 93,
-    "ui/status_panel.py::StatusPanel.apply_state": 83,
 }
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent

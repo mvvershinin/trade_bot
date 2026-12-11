@@ -19,6 +19,7 @@ from market.reports import LoadReport
 from market.storage import CandleStore, Source
 from market.sync import (
     EMPTY_CHUNK_TRUSTED_DAYS,
+    catch_up_span,
     contiguous_ranges,
     split_range,
     sync_minutes,
@@ -976,3 +977,65 @@ def test_a_chunk_hands_its_edge_only_to_the_chunk_right_after_it(store: CandleSt
     assert server.requests == [(FRI, SUN), (wed, thu)]
     assert report.incomplete == [FRI, SAT, SUN, thu]
     assert not {FRI, SAT, SUN} & store.settled_days("MXU6")
+
+
+# -- отрезок догрузки при запуске (B-116) ------------------------------------
+
+#: Утро после того, как владелец счёта увидел дыру 19–30.11 (снимок 01.12).
+DEC_2 = date(2026, 12, 2)
+
+
+def _history(store: CandleStore, days: list[date]) -> None:
+    """Отмеченная история с биржи за эти дни."""
+    for day in days:
+        store.put_minutes("MXZ6", session_of(day), Source.ISS)
+    store.mark_days_requested("MXZ6", days, now=msk(2026, 12, 2, 7, 0))
+
+
+def test_the_start_span_reaches_the_hole_behind_the_last_minute(store: CandleStore) -> None:
+    """Стережёт B-116: дыра **позади** последней минутки входит в отрезок догрузки.
+
+    База как у владельца счёта: отмеченная история по 17.11, поток за 01.12,
+    пусто 18–30.11. Наутро 02.12 отрезок — с 18.11 по вчера. «От дня
+    последней минутки» дало бы [01.12, 01.12], и дыра не закрылась бы
+    никогда — молча (`market/sync.py`, «дыра в середине»).
+    """
+    _history(store, [date(2026, 11, 10) + timedelta(days=i) for i in range(8)])  # 10–17.11
+    store.put_minutes("MXZ6", session_of(date(2026, 12, 1)), Source.BROKER)
+
+    assert catch_up_span(store, "MXZ6", DEC_2) == (date(2026, 11, 18), date(2026, 12, 1))
+
+
+def test_the_start_span_never_grows_the_series_to_the_left(store: CandleStore) -> None:
+    """Стережёт: отрезок не глубже начала своей истории кода и не глубже глубины показа.
+
+    Дни до первой отметки или минутки кода не запрашиваются: ряд влево
+    не растёт — сдвиг его начала меняет список сделок целиком
+    (`market.history.DEFAULT_DEPTH_DAYS`), а глубокую историю грузит кнопка.
+    Глубина показа (`depth_days`) — второй нижний предел.
+    """
+    _history(store, [date(2026, 11, 20)])
+
+    assert catch_up_span(store, "MXZ6", DEC_2, depth_days=90) == (
+        date(2026, 11, 21), date(2026, 12, 1)
+    ), "отрезок ушёл левее начала истории кода"
+    assert catch_up_span(store, "MXZ6", DEC_2, depth_days=5) == (
+        date(2026, 11, 27), date(2026, 12, 1)
+    ), "глубина показа не ограничила отрезок"
+
+
+def test_the_start_span_stops_at_yesterday_and_is_empty_without_a_gap(
+    store: CandleStore,
+) -> None:
+    """Стережёт: сегодняшний день в отрезок не входит; нечего догружать — `None`.
+
+    Сегодня ведёт поток, и биржа (ранг выше) переписала бы его минуты.
+    Только сегодняшние минуты — истории до сегодня нет, отрезка нет.
+    """
+    store.put_minutes("MXZ6", session_of(DEC_2), Source.BROKER)
+    assert catch_up_span(store, "MXZ6", DEC_2) is None, "отрезок без истории до сегодня"
+
+    _history(store, [date(2026, 11, 25) + timedelta(days=i) for i in range(7)])  # 25.11–01.12
+    assert catch_up_span(store, "MXZ6", DEC_2) is None, (
+        "всё до вчера отмечено, а отрезок есть — значит, в него попал сегодняшний день"
+    )

@@ -30,7 +30,7 @@ from broker.errors import (
     ServerFailure,
     Throttled,
     Timeout,
-    TokenExpired,
+    TokenRefused,
     UnexpectedAnswer,
     WrongAddress,
 )
@@ -52,7 +52,7 @@ from broker.session import (
 )
 from broker.throttle import Throttle
 from broker.token_store import TokenStore
-from broker.tokens import ACCESS_LIFETIME, TokenScope
+from broker.tokens import ACCESS_LIFETIME, CabinetTerm, TokenScope
 
 FAKE_REFRESH = "FAKE-session-refresh-0000-NOT-A-REAL-TOKEN"
 FAKE_ACCESS = "FAKE-session-access-1111-NOT-A-REAL-TOKEN"
@@ -237,21 +237,23 @@ def test_concurrent_callers_cause_one_exchange(store: TokenStore) -> None:
     assert run(scenario()) == 1
 
 
-def test_expired_refresh_token_is_not_even_sent(store: TokenStore) -> None:
-    """Просроченный токен не отправляется: брокеру нечего отвечать."""
+def test_an_old_issue_date_does_not_stop_the_exchange(store: TokenStore) -> None:
+    """Дата выпуска в файле давно прошла — токен всё равно идёт к брокеру (B-120).
+
+    Решение владельца 10.12.2026: годен ли токен, говорит ответ брокера.
+    По дате «выпущен + 90 дней» программа заказчика с 03.12.2026 не отправила
+    брокеру ни одного запроса.
+    """
     recorder = Recorder(json_reply(200, good_auth()))
-    clock = Clock(START + timedelta(days=91))
+    clock = Clock(START + timedelta(days=400))
 
-    async def scenario() -> BrokerError:
+    async def scenario() -> None:
         async with session(store, recorder, clock) as broker:
-            with pytest.raises(TokenExpired) as caught:
-                await broker.access_token()
-            return caught.value
+            await broker.access_token()
 
-    error = run(scenario())
-    assert recorder.requests == [], "запрос ушёл на заведомо мёртвом токене"
-    assert "истёк" in error.human
-    assert "Токены API" in error.human
+    run(scenario())
+    assert len(recorder.requests) == 1, "токен со старой датой к брокеру не ушёл"
+    assert str(recorder.requests[0].url) == AUTH_URL
 
 
 def test_answer_without_a_working_token_is_an_error(store: TokenStore) -> None:
@@ -589,7 +591,8 @@ def endpoint_from_docs(page: str) -> tuple[str, str]:
 ORDER_ENDPOINTS = (
     ("POST", "/trade-api-bff-operations/api/v1/orders"),  # 13-create-order.md
     ("POST", "/trade-api-bff-operations/api/v1/orders/edit"),  # 14-update-order.md
-    ("POST", "/trade-api-bff-order-details/api/v1/orders/cancel"),  # 12-cancel-order.md
+    # 12-cancel-order.md; адрес в снимке исправлен по живому серверу 13.11.2026 (`B-094`)
+    ("POST", "/trade-api-bff-operations/api/v1/orders/cancel"),
 )
 
 #: Страницы снимка, откуда взята каждая строка `ORDER_ENDPOINTS`. Порядок тот же.
@@ -602,7 +605,7 @@ ORDER_PAGES = ("13-create-order.md", "14-update-order.md", "12-cancel-order.md")
 #: с `ORDER_ENDPOINTS`, он разводит чтение и торговлю, а не ищет подстроку.
 READING_AROUND_ORDERS = (
     ("GET", "/trade-api-bff-operations/api/v1/orders"),  # 11-get-order-by-id.md
-    ("POST", "/trade-api-market-data-connector/api/v1/orders/search"),  # 15
+    ("POST", "/trade-api-bff-order-details/api/v1/orders/search"),  # 15, живьём 13.11 (`B-095`)
     ("POST", "/trade-api-bff-operations/api/v1/trades/search"),  # 16
 )
 READING_PAGES = ("11-get-order-by-id.md", "15-orders-search.md", "16-trades-search.md")
@@ -713,7 +716,7 @@ EXPECTED_REPEATABLE = {
     # со страниц снимка 11, 15, 16 (`READING_AROUND_ORDERS` ниже), а не
     # взяты из `broker/session.py`. Подачи и отмены здесь нет и не будет.
     ("GET", "/trade-api-bff-operations/api/v1/orders"),
-    ("POST", "/trade-api-market-data-connector/api/v1/orders/search"),
+    ("POST", "/trade-api-bff-order-details/api/v1/orders/search"),
     ("POST", "/trade-api-bff-operations/api/v1/trades/search"),
 }
 
@@ -1436,19 +1439,13 @@ def test_the_layer_logs_technical_only_and_never_the_human_text(
     assert opening not in written, f"начало человеческого текста в логе:\n{written}"
 
     loud = [record for record in caplog.records if record.levelno >= logging.WARNING]
-    quiet = [record for record in caplog.records if record.levelno < logging.WARNING]
     assert any(f"HTTP {status}" in record.getMessage() for record in loud), (
         "отказ не записан техническим текстом — разбирать его будет нечем"
     )
-    for record in caplog.records:
-        for piece in BODY_PIECES:
-            if piece in record.getMessage():
-                assert record.levelno < logging.WARNING, (
-                    f"тело ответа записано уровнем {record.levelname}: оно длинное "
-                    "и нужно редко, ему место на DEBUG"
-                )
-    assert any("404 Not Found" in record.getMessage() for record in quiet), (
-        "тело ответа не записано вовсе — разбирать отказ будет нечем"
+    # Тело — WARNING (решение владельца 13.11.2026): технический лог пишет
+    # с INFO, и на DEBUG тело 503 портфеля до файла не доходило вовсе.
+    assert any("404 Not Found" in record.getMessage() for record in loud), (
+        "тело ответа не дошло бы до файла технического лога — что ответил брокер, не узнать"
     )
 
 
@@ -1563,7 +1560,10 @@ def test_a_wrong_address_is_asked_about_once_per_session(
     said = [
         record.getMessage()
         for record in caplog.records
+        # Тело ответа — своей строкой WARNING рядом с отказом (13.11.2026);
+        # «сказано» — сам отказ, а не его тело.
         if record.levelno >= logging.WARNING
+        and not record.getMessage().startswith("тело ответа брокера")
     ]
     assert len(said) == 1, f"о неверном адресе сказано {len(said)} раз: {said}"
 
@@ -1632,7 +1632,10 @@ def test_two_requests_racing_into_the_same_wrong_address_say_it_once(
     said = [
         record.getMessage()
         for record in caplog.records
+        # Тело ответа — своей строкой WARNING рядом с отказом (13.11.2026);
+        # «сказано» — сам отказ, а не его тело.
         if record.levelno >= logging.WARNING
+        and not record.getMessage().startswith("тело ответа брокера")
     ]
     assert len(said) == 1, f"о неверном адресе сказано {len(said)} раз: {said}"
 
@@ -1809,3 +1812,136 @@ def test_the_clock_reading_never_carries_a_request_header(store: TokenStore) -> 
     assert clearing < measuring, (
         "сверка часов делается до стирания заголовка: секрет живёт в кадре дольше"
     )
+
+
+# --- отказ брокера по токену: в окно, и новый токен из файла без перезапуска ---
+
+FAKE_NEW = "FAKE-session-renewed-2222-NOT-A-REAL-TOKEN"
+
+
+def invalid_grant(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        400, json={"error": "invalid_grant", "error_description": "Token is not active"}
+    )
+
+
+def sent_token(request: httpx.Request) -> str:
+    """Значение токена из формы обмена — только для сравнения внутри проверки."""
+    form = dict(item.split("=", 1) for item in request.content.decode().split("&"))
+    return form.get("refresh_token", "")
+
+
+def test_a_new_token_in_the_file_after_a_refusal_goes_to_the_next_exchange(
+    store: TokenStore,
+) -> None:
+    """Брокер отказал — человек вписал новый токен — «Подключиться» обменивает уже его.
+
+    Отказ запоминается до «Подключиться» (`B-062`): без него обмен не идёт.
+    После — файл читается заново, без перезапуска программы (B-120).
+    """
+    recorder = Recorder(invalid_grant, json_reply(200, good_auth()))
+    clock = Clock()
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            with pytest.raises(TokenRefused):
+                await broker.access_token()
+            store.save(Secret(FAKE_NEW), TokenScope.TRADE, issued_at=START - timedelta(days=500))
+            with pytest.raises(TokenRefused):
+                await broker.access_token()
+            assert len(recorder.requests) == 1, "запомненный отказ не удержал повтор"
+            broker.allow_token_retry()
+            await broker.access_token()
+
+    run(scenario())
+    assert len(recorder.requests) == 2
+    assert sent_token(recorder.requests[0]) == FAKE_REFRESH
+    assert sent_token(recorder.requests[1]) == FAKE_NEW, "обмен пошёл прежним токеном"
+
+
+def test_a_token_is_read_once_while_the_broker_accepts_it(store: TokenStore) -> None:
+    """Принятый токен сеанса под ногами не меняется: файл перечитывается только после отказа."""
+    recorder = Recorder(json_reply(200, good_auth()))
+    clock = Clock()
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            broker.stored()
+            store.delete()
+            await broker.access_token()
+
+    run(scenario())
+    assert len(recorder.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("refusal", "kind"),
+    [(invalid_grant, TokenRefused), (json_reply(401, {"error": "unauthorized"}), AuthFailed)],
+    ids=["invalid_grant", "401"],
+)
+def test_the_broker_answer_reaches_the_listener(
+    store: TokenStore, refusal: Callable[[httpx.Request], httpx.Response], kind: type
+) -> None:
+    """Отказ обмена — получателю тем же отказом, удачный обмен — `None`.
+
+    Упавший получатель отказу не мешает: человек получает отказ брокера,
+    а не чужую ошибку.
+    """
+    recorder = Recorder(refusal, json_reply(200, good_auth()))
+    clock = Clock()
+    heard: list[object] = []
+
+    def broken(_answer: object) -> None:
+        raise RuntimeError("получатель упал")
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock, attempts=1) as broker:
+            broker.on_token_answer(broken)
+            broker.on_token_answer(heard.append)
+            with pytest.raises(kind):
+                await broker.access_token()
+            broker.allow_token_retry()
+            await broker.access_token()
+
+    run(scenario())
+    assert len(heard) == 2, heard
+    assert isinstance(heard[0], kind), heard
+    assert isinstance(heard[1], CabinetTerm), "удачный обмен не сказан"
+
+
+@pytest.mark.parametrize(
+    ("named", "seconds"),
+    [(7_775_555, 7_775_555.0), ("7775555", 7_775_555.0), (None, None), ("скоро", None),
+     (0, None), (-5, None), (True, None), ("nan", None), ("inf", None), ("1e999", None),
+     ("1e300", None), (315_360_000, 315_360_000.0), (315_360_001, None)],
+    ids=["number", "text-number", "absent", "garbage", "zero", "negative", "bool", "nan",
+         "inf", "overflow", "absurd", "ten-years", "past-ten-years"],
+)
+def test_the_cabinet_term_is_what_the_broker_named(
+    store: TokenStore, named: object, seconds: float | None
+) -> None:
+    """Срок токена кабинета — `refresh_expires_in` ответа (B-121); не назван или мусор — `None`.
+
+    Выход срока — момент ответа плюс остаток; дата в файле ни при чём (0074).
+    """
+    body = good_auth()
+    body.pop("refresh_expires_in")
+    if named is not None:
+        body["refresh_expires_in"] = named
+    recorder = Recorder(json_reply(200, body))
+    clock = Clock()
+    heard: list[object] = []
+
+    async def scenario() -> None:
+        async with session(store, recorder, clock) as broker:
+            broker.on_token_answer(heard.append)
+            await broker.access_token()
+
+    run(scenario())
+    term = heard[0]
+    assert isinstance(term, CabinetTerm), heard
+    assert term.seconds == seconds, term
+    if seconds is None:
+        assert term.expires_at is None
+    else:
+        assert term.expires_at == clock.now + timedelta(seconds=seconds)

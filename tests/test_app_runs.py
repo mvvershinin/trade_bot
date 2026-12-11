@@ -341,6 +341,7 @@ _ANOTHER_ENGINE: dict[str, object] = {
     "trailing_offset_percent": 0.3,
     "trailing_step_percent": 0.07,
     "stop_after_take_profit": False,
+    "stop_after_loss": True,
     "min_exit_profit_sides": 2.0,
     "partial_candles": PartialCandles.SKIP,
     "commission_per_side": 7.0,
@@ -355,9 +356,10 @@ _ANOTHER_ENGINE: dict[str, object] = {
     # Предельная форма законна только при известном шаге — шаг стоит
     # в основе (см. следующий тест), как тариф для порога выхода.
     "time_exit_order": TimeExitOrder.LIMIT,
-    "time_exit_limit_steps": 3,
+    "time_exit_limit_percent": 3.0,
     "time_exit_wait_bars": 2,
     "price_step": 10.0,
+    "hold_after_unfilled_level": True,
 }
 
 _ANOTHER_STRATEGY: dict[str, object] = {
@@ -1039,8 +1041,8 @@ _TIME_EXIT_PAIRS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "time_exit_order": (
         {"time_exit_order": TimeExitKind.LIMIT}, {"time_exit_order": TimeExitKind.MARKET},
     ),
-    "time_exit_limit_steps": (
-        {"time_exit_limit_steps": 10}, {"time_exit_limit_steps": 3},
+    "time_exit_limit_pct": (
+        {"time_exit_limit_pct": 2.0}, {"time_exit_limit_pct": 3.0},
     ),
     "time_exit_wait_bars": ({"time_exit_wait_bars": 1}, {"time_exit_wait_bars": 2}),
     "price_step": ({"price_step": 25.0}, {"price_step": 10.0}),
@@ -1122,4 +1124,44 @@ def test_a_run_with_another_minute_bar_limit_is_not_credited_to_the_set(
     assert [len(one) for one in found.runs] == [1, 1], (
         "прогон при другом пороге минуток засчитан набору, хотя сделки "
         f"у них разные: {[len(one) for one in found.runs]} {found.trouble!r}"
+    )
+
+
+# --- test-expert 10.12.2026: правило 16 для `token_warn_days` (B-121) --------
+
+
+def test_the_run_snapshot_keeps_the_token_warning_days() -> None:
+    """Число дней предупреждения о сроке токена записано в снимок прогона — подписью окна.
+
+    Правило 16: новое число — ещё и место в снимке прогона. По снимку владелец
+    восстанавливает, с какими настройками шёл прогон, и число, которого в нём
+    нет, «ни на что не влияло» только на словах. Мутация (test-expert
+    10.12.2026): убрать поле из `ProgramFields` — весь набор был зелёным.
+    """
+    marks = snapshot_marks(runs.snapshot_of(Settings(token_warn_days=23)))
+    assert marks.get("Предупреждать о конце срока токена, за дней") == "23", marks
+
+
+def test_a_run_with_another_token_warning_is_credited_to_the_set(tmp_path) -> None:
+    """Число дней предупреждения о сроке токена не различает прогоны тестера.
+
+    Плашку окна оно меняет, сделки прогона — нет. Прогон, записанный при
+    предупреждении за 30 дней, — прогон того же набора, в окне которого
+    стоит 10. Иначе поменял срок плашки — и шаблон «не гонялся ни разу».
+    Мутация (test-expert 10.12.2026): убрать `token_warn_days` из
+    `_UNCONTROLLED_TITLES` — весь набор был зелёным.
+    """
+    database = tmp_path / "candles.sqlite3"
+    values = Settings(token_warn_days=10)
+    with CandleStore(database) as store:
+        store.open_journal_session(SessionRecord(
+            origin=RunOrigin.BACKTEST, symbol=convert.instrument_of(values.instrument),
+            timeframe=values.timeframe, strategy="EMA-разворот",
+            settings=runs.snapshot_of(values.replace(token_warn_days=30)),
+            note="прогон прерван",
+        ))
+    found = runs.matching_runs(database, [values])
+    assert len(found.runs[0]) == 1, (
+        "прогон с предупреждением за 30 дней не засчитан набору с 10, хотя сделки "
+        f"у них одни: {found.trouble!r}"
     )
