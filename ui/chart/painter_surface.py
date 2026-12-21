@@ -852,12 +852,25 @@ class PainterChartSurface(QWidget, ChartSurface):
         self._draw_crosshair(painter, plot, low, high)
         painter.end()
 
+    def _shade_edges(self, shade: Shade, plot: QRectF) -> tuple[float, float]:
+        """Края полосы по оси — **между** свечами, а не по их серединам.
+
+        `shade.start` и `shade.end` — отметки первой и последней молчащей
+        свечи (`app/convert.py::shades_of`), то есть места свечей на оси.
+        Полоса накрывает эти свечи целиком: на полсвечи влево от первой
+        и вправо от последней. Прежде края стояли по серединам: свечи
+        на краю окна резались пополам, а молчание в одну свечу давало
+        полосу нулевой ширины (B-123, снимок владельца 21.12.2026).
+        """
+        left = self._x_of_index(self._index_of_time(shade.start) - 0.5, plot)
+        right = self._x_of_index(self._index_of_time(shade.end) + 0.5, plot)
+        return left, right
+
     def _draw_shades(self, painter: QPainter, plot: QRectF) -> None:
         font = QFont(self.font())
         font.setPointSizeF(max(font.pointSizeF() - 1.5, 6.0))
         for shade in self._shades:
-            left = self._x_of_index(self._index_of_time(shade.start), plot)
-            right = self._x_of_index(self._index_of_time(shade.end), plot)
+            left, right = self._shade_edges(shade, plot)
             if right < plot.left() or left > plot.right():
                 continue
             box = QRectF(

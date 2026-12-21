@@ -847,6 +847,10 @@ class _Live:
     #: Какая часть позиции у брокера робота, не разобрать (`_unsplit_left`):
     #: окно пишет «не разобрать», почему — в `left_note` (`/review` B-119, 2).
     left_unsplit: bool = False
+    #: Программа закрывается (`HistoryPort.closing`): связь с брокером снимается
+    #: раньше, чем закрывается ход (`app/main.py::_close_live`), и позицию,
+    #: оставшуюся у брокера, читать уже нечем — и показывать некому (B-124).
+    exiting: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -4008,6 +4012,7 @@ class HistoryPort(TerminalPort):
         """
         term = self._history.term
         term.waiting = term.catching = False
+        self._live.exiting = True
 
     async def aclose(self) -> None:
         """Снять незаконченный прогон. Зовётся при завершении программы."""
@@ -5969,7 +5974,13 @@ class HistoryPort(TerminalPort):
             log.exception("запись боевого хода не закрыта")
 
     def _live_refused(self, why: str) -> None:
-        """Бой не включился: просьба снята, причина — в журнал и в снимок боя."""
+        """Бой не включился: просьба снята, причина — в журнал, в снимок боя и в лог.
+
+        Технический лог — файл, который человек может переслать. Без строки
+        в нём отказ 21.12.2026 видели только во всплывающей подсказке у кнопки,
+        и ни владелец, ни заказчик не смогли его скопировать (правило 13).
+        """
+        log.warning("бой не включён: %s", why, extra={"panel": False})
         self._live.wanted = False
         self._live.refused = why
         self.note("Бой не включён", why, DecisionLevel.WARNING)
@@ -6053,7 +6064,11 @@ class HistoryPort(TerminalPort):
                     "программы в консоли.",
                     DecisionLevel.WARNING,
                 )
-            if observer is not None and observer.paired:
+            # На выходе из программы связь с брокером уже снята: чтение портфеля
+            # падало `RuntimeError: client has been closed` строкой ERROR в логе
+            # (B-124, 21.12.2026 и у заказчика 14.12), а запомненную позицию
+            # окну, которое закрывается, показывать некому.
+            if observer is not None and observer.paired and not self._live.exiting:
                 await self._remember_left(desk, observer)
         fact = None if observer is None else observer.fact_run
         if self._live.record is not None:

@@ -435,6 +435,7 @@ def execution_events(
     ruble_per_point: Mapping[str, float],
     is_take: Callable[[str], bool],
     is_entry: Callable[[str], bool],
+    day: date | None = None,
 ) -> tuple[DayEvent, ...]:
     """Исполнения счёта → события дня. Порядок строк — порядок исполнений.
 
@@ -444,11 +445,17 @@ def execution_events(
     в выход с выдуманным результатом (−21 000 пунктов на базе владельца).
     Выход сверх позиции робота считается только на закрытый объём.
 
-    :param ruble_per_point: рублей за пункт по тикеру. Нужен только тикеру,
-        у которого был выход; нет его — отказ, а не единица: результат
+    :param ruble_per_point: рублей за пункт по тикеру. Нужен тикеру,
+        у которого был выход в `day`; нет его — отказ, а не единица: результат
         в пунктах, выданный за рубли, ошибается в десятки раз.
     :param is_entry: имя заявки движка → это вход (имя знает только движок).
-    :raises ValueError: у тикера с выходом не назван вес пункта.
+    :param day: день, рубли которого нужны. Выход **другого** дня без веса
+        пункта получает рубли ноль: в сумму дня он не входит (`day_of`),
+        а от него нужны только даты выхода и тейка. Без этого бой после
+        смены контракта не включался: история счёта держит выходы по MXZ6,
+        а вес пункта назван только для MXH7 (21.12.2026). `None` — вес нужен
+        каждому выходу.
+    :raises ValueError: у тикера с выходом в `day` не назван вес пункта.
     """
     replay = _Replay(is_entry)
     events: list[DayEvent] = []
@@ -458,6 +465,8 @@ def execution_events(
         gross = 0.0
         if closed:
             weight = ruble_per_point.get(row.symbol)
+            if weight is None and day is not None and ensure_msk(fill.at).date() != day:
+                weight = 0.0
             if weight is None:
                 raise ValueError(
                     f"исполнение {fill.execution_id} закрыло позицию по {row.symbol}, "

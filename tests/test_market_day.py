@@ -268,6 +268,26 @@ def test_an_exit_without_its_point_weight_is_refused(tmp_path: pathlib.Path) -> 
             )
 
 
+def test_exits_of_an_old_contract_on_past_days_do_not_block_the_day(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Смена контракта: вчерашние выходы по старому тикеру без его веса пункта.
+
+    21.12.2026 бой на MXH7 не включался: история счёта держит выходы по MXZ6,
+    а вес пункта назван только для MXH7. Рубли прошлых дней в сумму дня
+    не входят, даты тейка и выхода из них по-прежнему видны.
+    """
+    with CandleStore(tmp_path / "day.sqlite3") as store:
+        a_morning(store)
+        day = store.executions_day(
+            ACCOUNT, date(2026, 10, 29), ruble_per_point={"MXH7": 10.0}, names=NAMES
+        )
+
+    assert (day.gross, day.commission) == (0.0, 0.0)
+    assert day.take_profit_date == DAY
+    assert day.last_exit_date == DAY
+
+
 # -- день, закрытый для входов (0067, Р-10 п. 6) ------------------------------
 
 

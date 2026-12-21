@@ -806,7 +806,7 @@ class LiveDesks:
             )
         except (sqlite3.Error, ValueError, LookupError, RuntimeError, OSError) as error:
             raise FactRefused(
-                f"День счёта из базы не прочитан ({type(error).__name__}): без него "
+                f"День счёта из базы не прочитан ({type(error).__name__}: {error}). Без него "
                 "«стоп после тейка» после перезапуска не сработал бы. " + _tail(notes),
                 # Позиция у брокера только что прочитана нулём (`_prepare`): окно
                 # не должно держать запомненную позицию прошлого боя (B-081).

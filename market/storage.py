@@ -4113,7 +4113,7 @@ class CandleStore:
             «Закрыла день» спрашивается у **команд** счёта, а не у исполнений
             (`market.day.entries_closed_date`); вход начинает позицию робота
             заново (`market.day._Replay`, решение 0073).
-        :raises ValueError: у тикера с выходом не назван вес пункта.
+        :raises ValueError: у тикера с выходом в `day` не назван вес пункта.
         """
         mine = self._clean(account)
         attributed: list[AttributedExecution] = []
@@ -4137,7 +4137,7 @@ class CandleStore:
                 ))
         events = execution_events(
             attributed, ruble_per_point=ruble_per_point, is_take=names.is_take,
-            is_entry=names.is_entry,
+            is_entry=names.is_entry, day=day,
         )
         commands = (
             (str(order_id), _from_ts(int(at)))

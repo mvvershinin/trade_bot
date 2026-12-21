@@ -1191,6 +1191,41 @@ def test_stop_in_live_turns_the_live_off_and_keeps_the_position(
     assert not any(NO_LIVE in reason for _, reason in notes), notes
 
 
+def test_closing_the_program_in_live_does_not_ask_the_closed_broker_session(
+    loop, tmp_path: pathlib.Path, broker: FakeBroker, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Выход из программы в бою: связь снята раньше хода — брокера не спрашивают (B-124).
+
+    Порядок выхода — как у сборки (`app/main.py`): `closing()`, затем
+    снимается связь с брокером, затем `aclose()` порта закрывает ход.
+    Прежде закрытие хода читало портфель через уже закрытую сессию —
+    `RuntimeError: client has been closed` строкой ERROR в логе
+    (21.12.2026 у владельца, 14.12 у заказчика). Стережёт: строки
+    «позиция у брокера при закрытии боя не прочитана» нет, а ход боя
+    всё равно закрыт.
+    """
+
+    async def go() -> bool:
+        bench, session = await _bench(tmp_path, broker, NO_TAKE)
+        try:
+            await _connect(bench)
+            await _ride(bench, LIVE_FROM + timedelta(minutes=50))
+            assert bench.port.live_status().on, "бой не включился — проверять нечего"
+            assert broker.position(SYMBOL) == 1, "позиции нет — читать было бы нечего"
+            bench.port.closing()
+            await session.close()
+            await bench.port.aclose()
+            return bench.port.live_status().on
+        finally:
+            await bench.worker.close()
+
+    with caplog.at_level("ERROR", logger="app.port"):
+        still_on = loop.run_until_complete(go())
+    unread = [r for r in caplog.records if "при закрытии боя не прочитана" in r.getMessage()]
+    assert not unread, "на выходе из программы брокера спросили через закрытую сессию"
+    assert not still_on, "бой на выходе из программы не закрыт"
+
+
 @pytest.mark.skip(reason=BROKER_HOLDS_TRAILING)
 def test_mode_off_keeps_guarding_the_frozen_trailing_level(
     loop, tmp_path: pathlib.Path, broker: FakeBroker, monkeypatch: pytest.MonkeyPatch
