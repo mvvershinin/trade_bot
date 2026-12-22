@@ -211,11 +211,16 @@ def test_the_window_shows_the_text_as_given_and_without_a_cross(window) -> None:
 
 
 def test_the_banner_stands_below_the_halt_and_above_the_chart(window) -> None:
-    """Место в раскладке — по срочности: ниже остановки робота, выше графика."""
+    """Место в раскладке — по срочности: ниже остановки робота, выше графика.
+
+    График живёт в окне инструмента, а его место — `desk_area` в той же
+    колонке под плашками.
+    """
     layout = window.centralWidget().layout()
     halt = layout.indexOf(window.halt_banner)
     data = layout.indexOf(window.data_banner)
-    chart = layout.indexOf(window.chart.parentWidget())
+    chart = layout.indexOf(window.desk_area)
+    assert window.desk_area.isAncestorOf(window.chart), "график не в окне инструмента"
     assert data >= 0, "плашка «данных нет» не поставлена в окно"
     assert halt < data < chart, (halt, data, chart)
 

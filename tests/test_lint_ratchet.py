@@ -137,7 +137,9 @@ THRESHOLD_FILE: Final[str] = "tests/test_lint_ratchet.py"
 #: `live_history.compose`, `port._live_overlay` (B-102/B-104); минус два `D102`.
 #: **524 с 10.12.2026:** убран срок токена по дате из файла (`B-120`) — вместе
 #: с ним ушли находки `RefreshToken`, `TokenNotice` и отсчёта дней.
-KNOWN_RUFF_FINDINGS: Final[int] = 524
+#: **523 с 22.12.2026:** сборка места графика и журналов ушла из
+#: `MainWindow.__init__` в `_build_desk` — снят `PLR0915` (49 операторов).
+KNOWN_RUFF_FINDINGS: Final[int] = 523
 
 #: Порог `mypy`. Замер 09.09.2026: строка `Found 190 errors in 57 files`.
 #: Было 191 (замер 08.09.2026): число подняли под находку «Cannot find

@@ -1076,7 +1076,10 @@ def _menu_titles(window) -> list[str]:
 #: Меню окна по названию. Через поля окна, а не через `action.menu()`:
 #: обёртка Python у меню, взятого из строки меню, умирает вместе с прежним
 #: окном и на заново занятом адресе даёт «Internal C++ object already deleted».
-_MENUS = {"Программа": "program_menu", "Настройки": "settings_menu", "Справка": "help_menu"}
+_MENUS = {
+    "Программа": "program_menu", "Настройки": "settings_menu",
+    "Вид": "view_menu", "Справка": "help_menu",
+}
 
 
 def _items(window, title: str) -> list[str]:
@@ -1091,7 +1094,7 @@ def test_the_menu_bar_has_a_settings_menu_of_its_own(window) -> None:
     и там по пунктам уже». Складывать настроечные окна вперемешку с выходом
     и выгрузкой значит их прятать.
     """
-    assert _menu_titles(window) == ["Программа", "Настройки", "Справка"]
+    assert _menu_titles(window) == ["Программа", "Настройки", "Вид", "Справка"]
 
 
 def test_every_settings_menu_item_ends_with_an_ellipsis(window) -> None:

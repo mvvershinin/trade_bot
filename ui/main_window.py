@@ -45,17 +45,17 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
-    QSplitter,
     QToolBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from ui import backend
+from ui import backend, window_layout
 from ui.account_bar import AccountBar
 from ui.background import busy_cursor
 from ui.backtest_dialog import BacktestDialog
@@ -69,6 +69,7 @@ from ui.debug_panel import DebugPanel
 from ui.export import decisions_table, trades_table, write_csv
 from ui.formatting import MSK, fmt_time, fmt_volume
 from ui.history_dialog import HistoryDialog
+from ui.instrument_desk import DeskArea
 from ui.journals import JournalTabs
 from ui.live_control import (
     CANCEL_ORDER_HINT,
@@ -188,6 +189,15 @@ START_HALTED = (
     "Причина — в красной плашке над графиком: разберитесь с ней "
     "и проверьте счёт у брокера, прежде чем запускать снова."
 )
+
+#: Подсказки меню «Вид».
+DESK_HINT = (
+    "Развернуть или свернуть окно с графиком и журналами. Свёрнутое окно — "
+    "кнопка под областью графика. Робот работает одинаково при развёрнутом "
+    "и свёрнутом окне."
+)
+DEBUG_HINT = "Показать или свернуть живую ленту «Отладка» под графиком."
+RESET_LAYOUT_HINT = "Развернуть окно графика и журналов во всю область, как при первом запуске."
 
 
 @dataclass(frozen=True, slots=True)
@@ -578,6 +588,9 @@ class MainWindow(QMainWindow):
     #: Последний снимок боя (`TerminalPort.live_changed`). `None` — порт ещё
     #: не ответил. У класса — по тому же доводу, что `_loading`.
     _live: LiveView | None = None
+    #: Файл раскладки окна (`restore_layout`). `None` — раскладка не хранится:
+    #: окно собрано мимо `app/`, в проверках.
+    _layout_path: Path | None = None
 
     def __init__(
         self,
@@ -637,26 +650,9 @@ class MainWindow(QMainWindow):
 
         self._build_toolbar()
         self._build_menu()
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(self.chart)
-        splitter.addWidget(self.journals)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        splitter.setSizes([540, 320])
-
-        central = QWidget()
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(6)
-        layout.addWidget(self.status_panel)
-        layout.addWidget(self.account_bar)
-        for bar in self._banner_column:
-            layout.addWidget(bar)
-        layout.addWidget(splitter, 1)
-        self.setCentralWidget(central)
-
+        self._build_desk()
         self._build_status_bar(debug)
+        self._build_view_menu()
 
         self.journals.export_requested.connect(self.export_journals)
         self.journals.reports_requested.connect(self.open_reports)
@@ -675,6 +671,19 @@ class MainWindow(QMainWindow):
         # Последняя строка сборки — и именно её проверяет `changeEvent`.
         self._ready = True
 
+    def _build_desk(self) -> None:
+        """Панели и плашки сверху, под ними — область окна инструмента (`DeskArea`)."""
+        self.desk_area = DeskArea(self.chart, self.journals)
+        self.desk = self.desk_area.desk
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+        for panel in (self.status_panel, self.account_bar, *self._banner_column):
+            layout.addWidget(panel)
+        layout.addWidget(self.desk_area, 1)
+        self.setCentralWidget(central)
+
     def _build_status_bar(self, debug: DebugSource | None) -> None:
         """Строка состояния: кнопка «Отладка ▴/▾», часы МСК; над ней — док ленты.
 
@@ -690,12 +699,78 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self._clock)
         self.statusBar().showMessage(self.chart.renderer_note)
 
+    def _build_view_menu(self) -> None:
+        """Меню «Вид» перед «Справкой»: окно графика, «Отладка», раскладка.
+
+        Отдельной сборкой, а не в `_build_menu`: тому нужны окно графика
+        и «Отладка», которые собираются позже меню.
+        """
+        self.view_menu = QMenu("Вид", self)
+        self.menuBar().insertMenu(self.help_menu.menuAction(), self.view_menu)
+        self.view_menu.setToolTipsVisible(True)
+        self.desk_action = self._view_flag("Окно графика и журналов", DESK_HINT)
+        self.desk_action.triggered.connect(self._show_desk)
+        self.desk.folded.connect(lambda folded: self._check(self.desk_action, not folded))
+        self.debug_action = self._view_flag("Отладка", DEBUG_HINT)
+        self.debug_action.setChecked(False)
+        self.debug_action.triggered.connect(self._show_debug)
+        self.debug_panel.visibilityChanged.connect(
+            lambda *_: self._check(self.debug_action, not self.debug_panel.isHidden()))
+        self.view_menu.addSeparator()
+        self.reset_layout_action = QAction("Раскладка по умолчанию", self)
+        self.reset_layout_action.setToolTip(RESET_LAYOUT_HINT)
+        self.reset_layout_action.triggered.connect(self.reset_layout)
+        self.view_menu.addAction(self.reset_layout_action)
+
+    def _view_flag(self, text: str, hint: str) -> QAction:
+        """Флажок меню «Вид»: включён — окно на экране."""
+        action = QAction(text, self)
+        action.setCheckable(True)
+        action.setChecked(True)
+        action.setToolTip(hint)
+        self.view_menu.addAction(action)
+        return action
+
+    @staticmethod
+    def _check(action: QAction, checked: bool) -> None:
+        """Флажок следует за окном, не выдавая это за нажатие."""
+        with QSignalBlocker(action):
+            action.setChecked(checked)
+
+    def _show_desk(self, shown: bool) -> None:
+        if shown:
+            self.desk.unfold()
+        else:
+            self.desk.fold()
+
+    def _show_debug(self, shown: bool) -> None:
+        self.debug_panel.setVisible(shown)
+
+    def restore_layout(self, userdata: Path) -> None:
+        """Раскладка прошлого запуска из `userdata/window.json`.
+
+        Туда же она запишется при выходе. Зовёт `app/` после сборки и до
+        показа. Окно графика при запуске открыто всегда, даже если перед
+        выходом его свернули: свежий запуск с пустой областью и кнопкой
+        внизу выглядел бы как пропавший график.
+        """
+        path = self._layout_path = userdata / window_layout.FILE_NAME
+        placement = window_layout.restore(self, path)
+        if placement is None:
+            self.reset_layout()
+        else:
+            self.desk.place(placement.normal, placement.maximized)
+
+    def reset_layout(self) -> None:
+        """Окно графика и журналов — развёрнутым во всю область."""
+        self.desk.place(self.desk.normal_place, maximized=True)
+
     def _build_banners(self) -> None:
         """Плашки над графиком и их порядок на экране — `_banner_column`.
 
         Порядок — по срочности. Остановка сверху: пока робот остановлен,
         всё остальное вторично. Порядок записан **один раз**, данными:
-        раскладка в `__init__` его только обходит. Прежде объявление шло
+        раскладка в `_build_desk` его только обходит. Прежде объявление шло
         в одном порядке, а раскладка — в другом, и докстринг уверял, что
         они совпадают.
         """
@@ -741,6 +816,8 @@ class MainWindow(QMainWindow):
         self._build_view_actions()
 
         bar = QToolBar("Управление")
+        # Имя — ключ в раскладке окна (`saveState`); без него Qt ругается в лог.
+        bar.setObjectName("toolbar")
         bar.setMovable(False)
         bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         bar.addAction(self.start_action)
@@ -1117,6 +1194,7 @@ class MainWindow(QMainWindow):
         self._mirror_stream(state.connection)
 
         self._update_banners(state)
+        self.desk_area.show_state(state)
         title = f"{TITLE} {version()} — {state.instrument}"
         if not state.simulation:
             title += " — БОЕВОЙ РЕЖИМ"
@@ -2495,10 +2573,21 @@ class MainWindow(QMainWindow):
         ⚠️ Чего закрытие программы **не** отменяет — вооружённого тейка:
         это заявка у брокера, она переживает и выключение робота, и выход
         из программы (решение 0008). Прежний текст обещал обратное.
+
+        Раскладка пишется только при согласии на выход: отказ оставляет
+        и окно, и файл как были.
         """
+        if self._may_close():
+            self._remember_layout()
+            event.accept()
+        else:
+            event.ignore()
+
+    def _may_close(self) -> bool:
+        """Спросить про позицию, если она есть. `True` — выходить."""
         concern = self._fact_concern()
         if concern is not None:
-            if self.ask(
+            return self.ask(
                 "Закрыть окно: позиция робота у брокера",
                 unguarded_question(
                     concern,
@@ -2507,18 +2596,16 @@ class MainWindow(QMainWindow):
                     "Закрыть окно?",
                 ),
                 "Закрыть окно",
-            ):
-                event.accept()
-            else:
-                event.ignore()
-            return
-        if self._state.position is not None and not self._confirm_unattended(
+            )
+        return self._state.position is None or self._confirm_unattended(
             "Открыта позиция",
             "Закрытие программы позицию не закрывает — это сделано намеренно, "
             "чтобы выход из программы сам по себе не приводил к сделке. "
             "Но робот перестанет ею управлять.",
             "Всё равно закрыть программу?",
-        ):
-            event.ignore()
-            return
-        event.accept()
+        )
+
+    def _remember_layout(self) -> None:
+        """Выход принят: записать раскладку, если окно собрано с её файлом."""
+        if self._layout_path is not None:
+            window_layout.save(self, self.desk, self._layout_path)

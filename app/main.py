@@ -784,7 +784,7 @@ async def _run(
                            until=args.until, sanitize=scrub)
         port.attach_exchange(worker.point_value)
 
-        window = _main_window(port, scrub, missing)
+        window = _main_window(port, scrub, missing, database.parent)
 
         closed = asyncio.Event()
         application.lastWindowClosed.connect(closed.set)
@@ -980,7 +980,9 @@ def _announce(
         port.note("Папка данных", missing)
 
 
-def _main_window(port: HistoryPort, scrub: Callable[[str], str], missing: str) -> MainWindow:
+def _main_window(
+    port: HistoryPort, scrub: Callable[[str], str], missing: str, userdata: pathlib.Path
+) -> MainWindow:
     """Окно программы — собранное, с плашкой «данных нет», но ещё не показанное.
 
     `settings=port.values`, а не прочитанное из файла (`B-050`): порт
@@ -991,6 +993,9 @@ def _main_window(port: HistoryPort, scrub: Callable[[str], str], missing: str) -
 
     `scrub` — та же чистка и **под тем же именем**, что у слоя данных и порта
     в `_run`: одно имя на три места сверяет `tests/test_app_port.py`.
+
+    Раскладка окна прошлого запуска — из `userdata/window.json`, после размера
+    по умолчанию: иначе он затёр бы восстановленный.
 
     Отдельной функцией, а не тремя строками в `_run`: главная корутина стоит
     на пределе длины (`tests/test_function_size.py`) и числа операторов.
@@ -1003,6 +1008,7 @@ def _main_window(port: HistoryPort, scrub: Callable[[str], str], missing: str) -
     window = MainWindow(port=port, settings=port.values, sanitize=scrub,  # B-050
                         debug=install())
     window.resize(1440, 900)
+    window.restore_layout(userdata)
     window.show_missing_data(missing)
     return window
 
