@@ -25,8 +25,13 @@
 «торгуем»; повторный щелчок снимает отметку. Хранится при этом готовый ответ
 (`ui.models.CalendarDay`).
 
-«Один раз» на снятый день **делает его торговым** (0075 п. 3): окно ставит
-отметку дня. Снять её можно, тогда время этого дня не действует.
+«Один раз» на снятый день **делает его торговым, пока время есть** (0075 п. 3,
+ответ владельца 25.12.2026). Это правило дня в движке (`DayRule.EXTRA_ONCE`),
+а не отметка: окно отметок не ставит, удалили время — день снова такой,
+каким был. Щелчок по такому дню ничего не переключает и говорит почему.
+
+Конец окна внутри клиринга — предупреждение строкой под полями
+(`ui/clearing.py`), а не отказ: задать такое время можно.
 
 ⚠️ **Здесь нет ни одного торгового правила.** Торгуем ли в день — отвечает
 `engine.verdict_of_day`; допустимо ли дополнительное время — проверяет
@@ -43,7 +48,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import override
 
-from PySide6.QtCore import QDate, QEvent, QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QDate, QEvent, QObject, QPoint, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -70,8 +75,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import DayMarks, DayVerdict, TradingWindow, verdict_of_day, windows_of_day
-from engine.window import ExtraWindow
+from engine import (
+    DayMarks,
+    DayRule,
+    DayVerdict,
+    TradingWindow,
+    late_window_refusal,
+    verdict_of_day,
+    windows_of_day,
+)
+from engine.window import ExtraWindow, extra_windows_refusal
+from ui.clearing import clearing_warning
 from ui.formatting import to_msk
 from ui.models import WEEKDAYS, CalendarDay
 from ui.theme import Shades, blend, resize_within_screen, shades
@@ -122,6 +136,12 @@ MERGE_RULE = (
 
 #: Что показать в списке вместо пустоты.
 NO_EXTRA = "Дополнительного времени нет — робот торгует только в плановое время."
+
+#: Enter в полях «с … по …» время не добавляет (`/review` №3) — что сказать.
+ENTER_HINT = (
+    "Время ещё не добавлено: нажмите «Один раз» — только на {when} — "
+    "или «Повторять по рабочим дням»."
+)
 
 
 def usual_day(day: date) -> bool:
@@ -220,10 +240,15 @@ class MonthView(QWidget):
         self.update()
 
     def set_chosen(self, day: date) -> None:
-        """Выбранная дата — та, что в карточке справа."""
+        """Выбранная дата — та, что в карточке справа. Показанный месяц не меняется.
+
+        Перелистывать вид здесь нельзя: окно зовёт это после каждого щелчка,
+        и вид возвращался к месяцу выбранной даты — второй щелчок в то же
+        место попадал в другой месяц и переключал чужой день (`/review` №2).
+        Месяц выбранной даты показывает `show_month` — его зовёт выбор даты
+        (`CalendarDialog.select`).
+        """
         self._chosen = day
-        if day.replace(day=1) != self._first:
-            self._first = day.replace(day=1)
         self.update()
 
     # ------------------------------------------------------------ геометрия
@@ -531,20 +556,39 @@ class CalendarDialog(QDialog):
         return self._chosen
 
     def select(self, day: date) -> None:
-        """Выбрать дату для карточки, не трогая отметку дня."""
+        """Выбрать дату для карточки, не трогая отметку дня. Месяц — её."""
         self._chosen = day
         self.calendar.set_chosen(day)
+        self.calendar.show_month(day)
         self._refresh()
 
     # ------------------------------------------------------------ ответы движка
 
     def verdict(self, day: date) -> DayVerdict:
-        """Торгуем ли в день — ответ движка с отметками и днями биржи."""
+        """Торгуем ли в день — ответ движка с отметками, днями биржи и всем доп. временем.
+
+        Время передаётся целиком: разовое на дату делает день торговым, пока
+        оно есть, — правило движка (`DayRule.EXTRA_ONCE`), а не отметка окна.
+        """
         return verdict_of_day(
             day,
             trade_in_weekend=_TRADE_IN_WEEKEND,
             calendar=DayMarks.of(self._marks),
             exchange=DayMarks.of(self._exchange),
+            extra_windows=tuple(self._extra),
+        )
+
+    def _refusal(self, extra: tuple[ExtraWindow, ...]) -> str:
+        """Почему движок не примет это доп. время с плановым. Пусто — примет.
+
+        Обе проверки и их слова — движка: при «Применить» он откажет ими же.
+        Без дополнительного времени отказа здесь нет: плановое время правится
+        не в календаре, и его отказ — дело вкладки «Торговое окно».
+        """
+        if not extra:
+            return ""
+        return extra_windows_refusal(self._planned, extra) or late_window_refusal(
+            self._planned, extra
         )
 
     def _windows_on(self, day: date) -> list[ExtraWindow]:
@@ -563,10 +607,12 @@ class CalendarDialog(QDialog):
             for one in self._windows_on(day):
                 begin = one.start.hour * 60 + one.start.minute
                 spans.append((begin, one.end.hour * 60 + one.end.minute - begin, True))
-        return DayLook(
-            trading=verdict.trading, exchange=exchange, spans=tuple(spans),
-            tip=_tip(verdict.trading, mine=day in self._marks, exchange=exchange),
+        tip = (
+            f"{verdict.why}. Щелчок этого не меняет — сначала удалите это время."
+            if verdict.rule is DayRule.EXTRA_ONCE
+            else _tip(verdict.trading, mine=day in self._marks, exchange=exchange)
         )
+        return DayLook(trading=verdict.trading, exchange=exchange, spans=tuple(spans), tip=tip)
 
     # ------------------------------------------------------------ поведение
 
@@ -588,6 +634,16 @@ class CalendarDialog(QDialog):
                     else "Биржа в этот день работает."
                 ),
                 alarming=not exchange,
+            )
+            return
+        verdict = self.verdict(day)
+        if verdict.rule is DayRule.EXTRA_ONCE:
+            # День торговый из-за разового времени, и отметка этого не меняет
+            # (правило движка). Молча поменять отметку нельзя: она сработала бы
+            # потом, после удаления времени, — а окно сказало бы «снят» сейчас.
+            self._say(
+                f"{verdict.why}. Щелчок этого не меняет: чтобы не торговать в этот "
+                "день, удалите это время в списке «Всё дополнительное время»."
             )
             return
         if day in self._marks:
@@ -621,7 +677,12 @@ class CalendarDialog(QDialog):
         self.select(self._chosen + timedelta(days=by))
 
     def _add(self, *, once: bool) -> None:
-        """«Один раз» или «Повторять по рабочим дням»: проверка — у движка."""
+        """«Один раз» или «Повторять по рабочим дням»: проверка — у движка.
+
+        Торговым день «один раз» делает движок, пока время есть
+        (`DayRule.EXTRA_ONCE`): окно отметок не ставит и только говорит,
+        что вышло.
+        """
         day = self._chosen if once else None
         try:
             window = ExtraWindow(self.add_start.value(), self.add_end.value(), day)
@@ -631,66 +692,87 @@ class CalendarDialog(QDialog):
         if window in self._extra:
             self._say(f"{window.label}: такое время уже есть.")
             return
+        refusal = self._refusal((*self._extra, window))
+        if refusal:
+            self._say(f"Время не добавлено. {refusal}.", alarming=True)
+            return
+        was = self.verdict(self._chosen).trading
         self._extra.append(window)
         said = f"Добавлено {window.label}."
-        if once and self._make_trading(self._chosen):
-            said += f" День {self._chosen:%d.%m.%Y} стал торговым."
+        if once and not was and self.verdict(self._chosen).trading:
+            said += f" День {self._chosen:%d.%m.%Y} торговый, пока это время есть."
         self._say(said)
         self._refresh()
 
-    def _make_trading(self, day: date) -> bool:
-        """Сделать день торговым (0075 п. 3). Истина — день был снят и стал торговым.
-
-        Сначала снимается своя отметка «не торгуем», потом, если день всё ещё
-        не торговый (суббота), ставится «торгуем». Что получилось, отвечает
-        движок, а не догадка окна.
-        """
-        if self.verdict(day).trading:
-            return False
-        self._marks.pop(day, None)
-        if not self.verdict(day).trading:
-            self._marks[day] = True
-        return self.verdict(day).trading
-
     def _drop(self, window: ExtraWindow) -> None:
-        if window in self._extra:
-            self._extra.remove(window)
-            self._say(f"Удалено {window.label}. Отметки дней не тронуты.")
-            self._refresh()
+        """Удалить время. День, торговый только из-за него, снова такой, каким был."""
+        if window not in self._extra:
+            return
+        day = window.day
+        was = day is not None and self.verdict(day).trading
+        self._extra.remove(window)
+        said = f"Удалено {window.label}."
+        if day is not None and was and not self.verdict(day).trading:
+            said += f" День {day:%d.%m.%Y} снова не торговый — торговым его делало это время."
+        self._say(said)
+        self._refresh()
+
+    def _candidate(self) -> ExtraWindow | None:
+        """Время из полей на выбранную дату. Негодное — `None`: почему, скажет «Добавить»."""
+        if self.add_start.problem() or self.add_end.problem():
+            return None
+        try:
+            return ExtraWindow(self.add_start.value(), self.add_end.value(), self._chosen)
+        except ValueError:
+            return None
 
     def _sync_add(self, *_: object) -> None:
-        """Кнопки добавления гаснут на негодном времени и на дне биржи — со словами."""
+        """Кнопки добавления, строки под полями и «Готово» — по полям и списку.
+
+        Причина погасить кнопки — **первая подошедшая**, порядок задан
+        кортежем: негодное время, день биржи, отказ уже стоящему времени,
+        отказ движка набору с этим временем. «Готово» гаснет, пока движок не примет **уже стоящее**
+        время: по «Готово» он отказал бы, и вместе с временем пропали бы
+        отметки дней (`/review` №6).
+        """
+        candidate = self._candidate()
         problem = self.add_start.problem() or self.add_end.problem()
-        closed = self._exchange.get(self._chosen) is False
-        reason = (
-            f"Время не принято: {problem}." if problem
-            else "Биржа в этот день не работает — время сюда не добавляется." if closed
-            else ""
-        )
+        standing = self._refusal(tuple(self._extra))
+        refusal = self._refusal((*self._extra, candidate)) if candidate is not None else ""
+        reason = next((said for said in (
+            problem and f"Время не принято: {problem}.",
+            self._exchange.get(self._chosen) is False
+            and "Биржа в этот день не работает — время сюда не добавляется.",
+            # Отказ уже стоящему времени виден внизу окна; второй раз его
+            # абзац в карточке — шум, здесь только отсылка к нему.
+            standing and "Пока внизу окна стоит отказ, время не добавляется — "
+            "сначала исправьте его.",
+            refusal and f"⚠️ {refusal}.",
+        ) if said), "")
         for button in (self.add_once, self.add_repeat):
             button.setEnabled(not reason)
             button.setToolTip(reason or button.whatsThis())
-        self.add_problem.setText(reason)
-        self.add_problem.setVisible(bool(reason))
-        self.merge_note.setText(self._candidate_note())
+        _show(self.add_problem, reason)
+        self.merge_note.setText(self._candidate_note(candidate))
+        _show(self.clearing_note, self._clearing_note(candidate))
+        _show(self.set_problem, f"⚠️ {standing}." if standing else "")
+        self.done_button.setEnabled(not standing)
+        self.done_button.setToolTip(f"Недоступно: {standing}" if standing else "")
 
-    def _windows_answer(self, day: date, extra: tuple[ExtraWindow, ...]) -> str | tuple[str, ...]:
+    def _labels(self, day: date, extra: tuple[ExtraWindow, ...]) -> tuple[str, ...]:
         """Окна даты так, как их соберёт робот, — ответ движка, слияние там.
 
-        Строка — отказ движка (дополнительное время при плановом «весь день»
-        или через полночь), кортеж — подписи окон по порядку.
+        Зовётся только с набором, который движок примет (`_refusal` пуст):
+        иначе `windows_of_day` откажет, и отказ показан строкой окна.
         """
-        try:
-            return tuple(one.label for one in windows_of_day(day, self._planned, extra))
-        except ValueError as refusal:
-            return f"⚠️ {refusal}."
+        return tuple(one.label for one in windows_of_day(day, self._planned, extra))
 
     def _day_note(self) -> str:
         """«Робот торгует так: 09:30–13:00» — если время этого дня слилось."""
         day = self._chosen
-        answer = self._windows_answer(day, tuple(self._extra))
-        if isinstance(answer, str):
-            return answer
+        if self._refusal(tuple(self._extra)):
+            return ""
+        answer = self._labels(day, tuple(self._extra))
         if len(answer) == 1 + len(self._windows_on(day)):
             return ""
         return (
@@ -698,22 +780,64 @@ class CalendarDialog(QDialog):
             "время считается одним окном."
         )
 
-    def _candidate_note(self) -> str:
+    def _candidate_note(self, candidate: ExtraWindow | None) -> str:
         """Что получится, если добавить время из полей на выбранную дату."""
-        try:
-            candidate = ExtraWindow(self.add_start.value(), self.add_end.value(), self._chosen)
-        except ValueError:
+        if candidate is None or self._refusal((*self._extra, candidate)):
             return MERGE_RULE
-        before = self._windows_answer(self._chosen, tuple(self._extra))
-        after = self._windows_answer(self._chosen, (*self._extra, candidate))
-        if isinstance(after, str):
-            return after
-        if isinstance(before, str) or len(after) > len(before):
+        before = self._labels(self._chosen, tuple(self._extra))
+        after = self._labels(self._chosen, (*self._extra, candidate))
+        if len(after) > len(before):
             return MERGE_RULE
+        if after == before:
+            spans = {(one.start, one.end) for one in self._windows_on(self._chosen)}
+            spans.add((self._planned.start, self._planned.end))
+            if (candidate.start, candidate.end) in spans:
+                return "Такое время в этот день уже есть — добавлять нечего."
+            return (
+                f"Это время уже покрыто временем этого дня ({', '.join(after)}) — "
+                "добавлять нечего."
+            )
         return (
             f"Сливается с временем этого дня — получится {', '.join(after)}: "
             "на стыке нет ни выхода, ни нового входа."
         )
+
+    def _clearing_note(self, candidate: ExtraWindow | None) -> str:
+        """Конец окна этого дня — внутри клиринга (ответ владельца 25.12.2026).
+
+        Предупреждение, а не отказ. Окна — те, что соберёт движок вместе
+        с временем из полей; время, которое движок не примет, сюда не идёт —
+        про него говорит отказ.
+        """
+        extra = tuple(self._extra)
+        if candidate is not None and not self._refusal((*extra, candidate)):
+            extra = (*extra, candidate)
+        if self._refusal(extra):
+            return ""
+        return clearing_warning(windows_of_day(self._chosen, self._planned, extra))
+
+    @override
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Enter в полях «с … по …» не нажимает «Готово» (`/review` №3).
+
+        Поле Enter не принимает, и диалог отдаёт его кнопке по умолчанию:
+        окно закрывалось, время не добавлялось — и ни слова. Здесь Enter
+        заканчивает ввод (время приводится к «18:45») и говорит, какую
+        кнопку нажать.
+        """
+        fields = (self.add_start, self.add_end)
+        if (
+            isinstance(event, QKeyEvent)
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and any(watched is field for field in fields)
+        ):
+            next(field for field in fields if watched is field).editingFinished.emit()
+            when = f"{self._chosen.day} {MONTHS_OF[self._chosen.month - 1]}"
+            self.add_hint.setText(ENTER_HINT.format(when=when))
+            _kind(self.add_hint, "accent")
+            return True
+        return super().eventFilter(watched, event)
 
     # ------------------------------------------------------------ сборка
 
@@ -740,6 +864,12 @@ class CalendarDialog(QDialog):
         self.done_button = QPushButton("Готово")
         self.done_button.setDefault(True)
         self.done_button.clicked.connect(self.accept)
+        # Отказ движка уже стоящему времени — над кнопками окна, а не в
+        # карточке: «Готово» из-за него гаснет, и причина обязана быть видна
+        # рядом с серой кнопкой, а не под прокруткой.
+        self.set_problem = QLabel()
+        self.set_problem.setObjectName("problem")
+        self.set_problem.setWordWrap(True)
 
     def _build_card(self) -> None:
         """Поля карточки справа: день, его время, добавление, весь список."""
@@ -756,9 +886,12 @@ class CalendarDialog(QDialog):
         for field in (self.add_start, self.add_end):
             field.problem_changed.connect(self._sync_add)
             field.time_changed.connect(self._sync_add)
+            field.installEventFilter(self)
         self.add_once = QPushButton("Один раз")
         self.add_once.setObjectName("once")
-        self.add_once.setWhatsThis("Только на выбранную дату. Снятый день станет торговым.")
+        self.add_once.setWhatsThis(
+            "Только на выбранную дату. Снятый день станет торговым, пока это время есть."
+        )
         self.add_once.clicked.connect(lambda: self._add(once=True))
         self.add_repeat = QPushButton("↻  Повторять по рабочим дням")
         self.add_repeat.setWhatsThis(
@@ -770,6 +903,7 @@ class CalendarDialog(QDialog):
         self.add_problem = QLabel()
         self.add_problem.setObjectName("problem")
         self.add_problem.setWordWrap(True)
+        self.clearing_note = _wrapped("", kind="warning")
         self.all_rows = QVBoxLayout()
 
     def _lay_out(self) -> None:
@@ -798,6 +932,10 @@ class CalendarDialog(QDialog):
         bottom = QFrame()
         bottom.setFrameShape(QFrame.Shape.HLine)
         layout.addWidget(bottom)
+        refusal = QHBoxLayout()
+        refusal.setContentsMargins(16, 8, 16, 0)
+        refusal.addWidget(self.set_problem)
+        layout.addLayout(refusal)
         layout.addLayout(foot)
 
     def _left_panel(self) -> QWidget:
@@ -864,6 +1002,7 @@ class CalendarDialog(QDialog):
         rows = QVBoxLayout()
         rows.addLayout(times)
         rows.addWidget(self.merge_note)
+        rows.addWidget(self.clearing_note)
         rows.addLayout(buttons)
         rows.addWidget(self.add_hint)
         rows.addWidget(self.add_problem)
@@ -906,8 +1045,7 @@ class CalendarDialog(QDialog):
             else "биржа не работает" if closed else "не торгуем"
         )
         self.day_state.setProperty("state", "on" if verdict.trading else "off")
-        self.day_state.style().unpolish(self.day_state)
-        self.day_state.style().polish(self.day_state)
+        _repolish(self.day_state)
         self.day_state.setToolTip(verdict.why)
         _clear(self.day_rows)
         if verdict.trading:
@@ -915,7 +1053,8 @@ class CalendarDialog(QDialog):
         else:
             self.day_rows.addWidget(_wrapped(
                 f"Не торгуем. {verdict.why}. "
-                + ("" if closed else "Добавленное «один раз» сделает день торговым.")
+                + ("" if closed else "Добавленное «один раз» сделает день торговым, "
+                   "пока это время есть.")
             ))
         for one in self._windows_on(day):
             if one.day is None and verdict.trading:
@@ -931,6 +1070,7 @@ class CalendarDialog(QDialog):
         self.add_hint.setText(
             f"«Один раз» — только {when}. «Повторять» — каждый торговый день, прошлые тоже."
         )
+        _kind(self.add_hint, "")
 
     def _show_all(self) -> None:
         _clear(self.all_rows)
@@ -981,7 +1121,7 @@ class CalendarDialog(QDialog):
         look = shades(self.palette())
         theme = current_theme(self.palette())
         good = QColor(theme.success)
-        self.setStyleSheet(_sheet(look, good, QColor(theme.danger)))
+        self.setStyleSheet(_sheet(look, good, QColor(theme.danger), QColor(theme.warning)))
         big = QFont(self.font())
         big.setPointSizeF(max(big.pointSizeF(), 9.0) * 1.35)
         big.setBold(True)
@@ -1070,6 +1210,24 @@ def _block(caption: QLabel, rows: QVBoxLayout) -> QFrame:
     return frame
 
 
+def _show(label: QLabel, text: str) -> None:
+    """Строка, которая видна только с текстом: пустая не занимает места."""
+    label.setText(text)
+    label.setVisible(bool(text))
+
+
+def _kind(label: QLabel, kind: str) -> None:
+    """Сменить вид строки (свойство `kind` таблицы стилей) и перерисовать её."""
+    label.setProperty("kind", kind)
+    _repolish(label)
+
+
+def _repolish(widget: QWidget) -> None:
+    """Таблица стилей перечитывает свойства виджета только после этого."""
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
 def _clear(layout: QVBoxLayout | QGridLayout) -> None:
     """Убрать из раскладки всё прежнее — строки карточки строятся заново."""
     while layout.count():
@@ -1082,7 +1240,7 @@ def _clear(layout: QVBoxLayout | QGridLayout) -> None:
             widget.deleteLater()
 
 
-def _sheet(look: Shades, good: QColor, danger: QColor) -> str:
+def _sheet(look: Shades, good: QColor, danger: QColor, warning: QColor) -> str:
     """Таблица стилей окна: карточки, метки времени, кнопки добавления."""
     strong = blend(look.sheet, look.accent, 0.45)
     return (
@@ -1109,4 +1267,5 @@ def _sheet(look: Shades, good: QColor, danger: QColor) -> str:
         "QPushButton#once:disabled, QPushButton#repeat:disabled {"
         f" background: {look.raised.name()}; color: {look.faint.name()}; }}"
         f"QLabel#problem {{ color: {danger.name()}; font-weight: bold; }}"
+        f"QLabel[kind='warning'] {{ color: {warning.name()}; }}"
     )

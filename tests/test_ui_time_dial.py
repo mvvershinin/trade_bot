@@ -20,7 +20,7 @@ import ui.time_dial
 from engine.window import ExtraWindow
 from tests.helpers import settle_qt
 from ui.calendar_dialog import CalendarDialog
-from ui.models import CalendarDay, Settings
+from ui.models import Settings
 from ui.settings_dialog import SettingsDialog
 from ui.time_dial import INNER_RING, OUTER_RING, TimeDialog
 
@@ -193,7 +193,9 @@ def test_apply_keeps_the_extra_time_added_in_the_calendar(
     apply.click()
     expected = (ExtraWindow(time(18, 0), time(19, 0), SATURDAY),)
     assert sent and sent[-1].extra_windows == expected
-    assert CalendarDay(day=SATURDAY, trading=True) in sent[-1].calendar
+    # Субботу делает торговой само разовое время — правило движка, а не
+    # отметка окна (решение 0075 п. 3, ответ владельца 25.12.2026).
+    assert sent[-1].calendar == ()
 
     settings.average_period.setValue(settings.average_period.value() + 1)
     apply.click()

@@ -73,11 +73,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import TradingWindow
+from engine import TradingWindow, late_window_refusal
 from engine.window import ExtraWindow, extra_windows_refusal
 from market import warmup_bars
 from ui.algorithm_dialog import AlgorithmDialog
 from ui.calendar_dialog import CalendarDialog
+from ui.clearing import clearing_warning, windows_to_check
 from ui.confirm_changes import confirm_changes
 from ui.formatting import headline
 from ui.models import (
@@ -1216,6 +1217,10 @@ class SettingsDialog(QDialog):
         self._summary_rows.setContentsMargins(0, 0, 0, 0)
         self._summary_rows.setSpacing(4)
         self.extra_note = _alert()
+        # Конец окна внутри клиринга — предупреждение, а не отказ (ответ
+        # владельца счёта 25.12.2026): задать можно, кнопки не гаснут.
+        self.clearing_note = _hint("")
+        self.clearing_note.setVisible(False)
 
         # ⚠️ Умолчание «включено» — то же, что у движка, и на нём стоит сверка
         # с прототипом. Снятая галочка убирает верхнюю границу времени жизни
@@ -1827,12 +1832,12 @@ class SettingsDialog(QDialog):
             # и человек видит погасшие кнопки без причины (снимок 04.10).
             row = cast("tuple[int, object]", layout.getWidgetPosition(self.time_exit_order))
             layout.insertRow(row[0] + 1, self.time_exit_note)
-            # Под строкой планового времени — сводка календаря в столбце полей
-            # (макет A), отказ ввода времени и строка про несочетаемое.
-            # Подпись у сводки пустая: своей подписи поле не имеет.
+            # Под плановым временем — сводка календаря в столбце полей (макет A,
+            # подписи у неё нет), отказы ввода и движка, строка про клиринг.
             layout.insertRow(1, QLabel(""), self.calendar_summary)
             layout.insertRow(2, self.window_time_note)
             layout.insertRow(3, self.extra_note)
+            layout.insertRow(4, self.clearing_note)
         # Подсказка строки — и самим полям времени: наведение на поле объясняет его.
         for field in (self.window_start, self.window_end):
             field.set_hint(planned.toolTip())
@@ -2914,7 +2919,7 @@ class SettingsDialog(QDialog):
         # 04.10.2026 — причина стояла под полем, уехавшим под прокрутку).
         reason = (
             self.take_error() or self.costs_error() or self.live_error()
-            or self.time_error()
+            or self.time_error() or self.window_refusal()
         )
         hint = f"Недоступно: {reason}" if reason else ""
         for standard in (
@@ -3056,6 +3061,21 @@ class SettingsDialog(QDialog):
                 return f"плановое время, {caption}: {field.problem()}"
         return ""
 
+    def window_refusal(self) -> str:
+        """Почему движок не примет время работы. Пусто — примет.
+
+        Две проверки движка — доп. время с плановым «весь день» или через
+        полночь (`extra_windows_refusal`) и конец позже 23:00
+        (`late_window_refusal`, решение 0075 п. 8) — и их слова: при
+        «Применить» он откажет ими же, только позже и строкой над вкладками.
+        Пока время в полях не разобрано, отвечает `time_error`, а не это.
+        """
+        if self.time_error():
+            return ""
+        planned = self._planned_now()
+        extra = self._extra_windows
+        return extra_windows_refusal(planned, extra) or late_window_refusal(planned, extra)
+
     def _sync_window_time(self, *_: object) -> None:
         """Строка под плановым временем и кнопки — по набранному в полях."""
         trouble = self.time_error()
@@ -3107,11 +3127,18 @@ class SettingsDialog(QDialog):
                 line.addWidget(_chip(text, look, accent=accent))
             line.addStretch(1)
             self._summary_rows.addLayout(line)
-        # Сочетается ли доп. время с плановым — отвечает движок, этими же
-        # словами он откажет при «Применить» (решение 0075, «Следствия»).
-        refusal = extra_windows_refusal(self._planned_now(), self._extra_windows)
+        # Примет ли движок время работы — отвечает он сам, этими же словами
+        # он откажет при «Применить» (решение 0075, «Следствия» и п. 8).
+        # Пока отказ виден, «ОК» и «Применить» погашены (`_sync_buttons`).
+        refusal = self.window_refusal()
         self.extra_note.setText(f"⚠️ {refusal}." if refusal else "")
         self.extra_note.setVisible(bool(refusal))
+        warning = "" if refusal else clearing_warning(
+            windows_to_check(self._planned_now(), self._extra_windows)
+        )
+        self.clearing_note.setText(f"⚠️ {warning}" if warning else "")
+        self.clearing_note.setVisible(bool(warning))
+        self._sync_buttons()
 
     def _sync_window_close(self, *_: object) -> None:
         """Строки про выход по концу окна: форма заявки, её числа, галочка.

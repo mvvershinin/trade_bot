@@ -1947,6 +1947,42 @@ def test_numbers_agree_with_their_words(kind: str, count: float, expected: str) 
     assert _agree(count, *words) == expected
 
 
+def test_a_planned_end_inside_the_midday_clearing_is_warned_about(dialog) -> None:
+    """Плановое время до 14:05 — строка про промежуточный клиринг; до 14:00 — нет.
+
+    Ответ владельца 25.12.2026 «предупреждать строкой», и на вкладке тоже.
+    Сломается → человек ставит конец 14:05 и ждёт выхода в 14:05, а выход
+    случается после клиринга, по цене после него.
+    """
+    dialog.tabs.setCurrentWidget(dialog.page_of("Торговое окно"))
+    dialog.window_start.setTime(time(12, 0))
+    dialog.window_end.setTime(time(14, 5))
+    assert dialog.clearing_note.isVisibleTo(dialog)
+    assert "Конец 14:05 — в промежуточном клиринге 14:00–14:05" in dialog.clearing_note.text()
+    assert dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled(), (
+        "предупреждение о клиринге — не отказ"
+    )
+    dialog.window_end.setTime(time(14, 0))
+    assert not dialog.clearing_note.isVisibleTo(dialog)
+
+
+def test_a_planned_end_after_23_greys_ok_with_the_engines_words(dialog) -> None:
+    """Конец планового 23:30 — отказ словами движка сразу, «ОК» погашено (0075 п. 8).
+
+    Сломается → человек ставит 22:00–23:30 и узнаёт об отказе только после
+    «ОК», строкой над вкладками; или не узнаёт вовсе, и позиция ночует.
+    """
+    from engine import TradingWindow, late_window_refusal
+
+    dialog.tabs.setCurrentWidget(dialog.page_of("Торговое окно"))
+    dialog.window_start.setTime(time(22, 0))
+    dialog.window_end.setTime(time(23, 30))
+    words = late_window_refusal(TradingWindow(time(22, 0), time(23, 30)), ())
+    assert words in dialog.extra_note.text()
+    assert dialog.extra_note.isVisibleTo(dialog)
+    assert not dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled()
+
+
 def test_closing_at_the_window_end_has_a_field_and_a_price(dialog) -> None:
     """Галочка «закрывать в конце окна» есть, включена и называет цену снятия."""
     assert dialog.values().close_on_time_end is True, "умолчание изменилось"
