@@ -59,7 +59,7 @@ class SettingsTroubleBar(QWidget):
             self.label.clear()
             self.setVisible(False)
             return
-        fill = current_theme().danger
+        fill = current_theme().alarm
         self.label.setText(f"Настройки приняты не так, как записаны. {text}")
         self.label.setStyleSheet(
             f"background: {fill}; color: {text_on(fill)}; border-radius: 4px;"
@@ -93,7 +93,7 @@ class StepWaitBar(QLabel):
             self.clear()
             self.setVisible(False)
             return
-        fill = current_theme().danger
+        fill = current_theme().alarm
         self.setText(text)
         self.setStyleSheet(
             f"background: {fill}; color: {text_on(fill)}; border-radius: 4px;"

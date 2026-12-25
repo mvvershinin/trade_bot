@@ -381,11 +381,92 @@ def _use_dark_palette(application) -> None:
     """
     application.setStyle("Fusion")
     application.setPalette(_dark_palette())
+    application.setStyleSheet(_DARK_SHEET)
 
 
 #: Текст выключенного поля и кнопки в тёмной палитре. Числа — у цикла
-#: по `ColorGroup.Disabled` в `_dark_palette`.
-_DISABLED_INK = "#aaa5b0"
+#: по `ColorGroup.Disabled` в `_dark_palette`. Тот же серый, что приглушённый
+#: текст макета F-003.
+_DISABLED_INK = "#b8b5be"
+
+#: Тёмная палитра — со скриншотов владельца счёта (решение 0075 п. 7,
+#: макет `.docs/mockups/F-003/`). Роль Qt → цвет. Таблицей, а не вызовами
+#: подряд: сверяется с макетом одним взглядом.
+_DARK_ROLES: tuple[tuple[str, str], ...] = (
+    ("Window", "#252429"),           # лист: панели, тело диалога
+    ("Base", "#3b3a40"),             # поле ввода — приподнято над листом
+    # Фон снаружи окон. Читает его область окна инструмента
+    # (`ui/instrument_desk.py::_Area`); у таблиц чередование своё, `_DARK_SHEET`.
+    ("AlternateBase", "#0e0e10"),
+    ("Button", "#4b4a4f"),           # приглушённая кнопка
+    ("ToolTipBase", "#3b3a40"),
+    ("WindowText", "#fffeff"),       # 15,3:1 на листе
+    ("Text", "#fffeff"),
+    ("ButtonText", "#fffeff"),
+    ("ToolTipText", "#fffeff"),
+    # Рамки и фаски Fusion, не текст: прежний цвет, он и так серый палитры.
+    ("Mid", "#8a8590"),
+    # Коралловый акцент: выделение, фокус, выбранное в своих виджетах
+    # (`ui.theme.shades`). Текст на нём тёмный — 7,25:1; белый дал бы 2,4:1.
+    ("Highlight", "#fe817f"),
+    ("HighlightedText", "#2a1213"),
+    # Серый текст-подсказка в пустом поле («по умолчанию — папка userdata/logs»,
+    # «Выберите строку…» в «Отчётах»). Без этой строки Qt выводил его из
+    # `Text` с прозрачностью, и на снимке 05.10.2026 он почти не читался.
+    ("PlaceholderText", _DISABLED_INK),
+)
+
+#: Выключенное состояние. ⚠️ Обязано быть **видно**, и без этих строк его
+#: видно не было. `setColor(role, цвет)` красит **все** группы разом,
+#: включая `Disabled`: текст выключенной кнопки выходил того же цвета,
+#: что и живой, и отличалась она одной рамкой (замер 09.09.2026: 314
+#: различающихся точек из 3350 против 1039 в системной палитре).
+#:
+#: Кнопка, выглядящая живой и молчащая на нажатие, — это молчание
+#: по правилу 13 `CLAUDE.md`, и касается это не одной кнопки: так же
+#: выглядели «Старт» на токене только для чтения и любое другое
+#: запрещённое действие.
+#:
+#: Выключенная кнопка и поле утоплены в лист (`#2c2b31`, как в макете),
+#: текст на них — 6,9:1 против 13,9:1 у живого: вдвое тусклее и по-прежнему
+#: читается. Владелец счёта 05.10.2026 назвал прежние неактивные поля
+#: «очень плохо видно» — нижний порог стережёт `tests/test_ui_font_and_dim.py`.
+_DARK_DISABLED_ROLES: tuple[tuple[str, str], ...] = (
+    ("ButtonText", _DISABLED_INK),
+    ("WindowText", _DISABLED_INK),
+    ("Text", _DISABLED_INK),
+    ("Button", "#2c2b31"),
+    ("Base", "#2c2b31"),
+)
+
+#: Коралл на кнопках — то, чего палитрой не сказать: Fusion обводит кнопку
+#: по умолчанию акцентом, но не заливает. Правила задают **только цвета**:
+#: рисует по-прежнему Fusion, размеры кнопок не меняются.
+#:
+#: * кнопка по умолчанию («ОК», «Готово») — коралл с тёмным текстом, как
+#:   в макете. ⚠️ Только включённая: погашенная коралловая звала бы нажать
+#:   то, что не нажимается (правило 13 `CLAUDE.md`). И не плоская: у плоской
+#:   «Сохранить» циферблата коралловый текст, заливка его бы съела;
+#: * нажатая кнопка панели («Отключиться») — тёмный коралл, 5,1:1;
+#: * таблицы и списки (журналы, отчёты, выбор алгоритма, выпадающие списки)
+#:   лежат на листе, как в макете, а не на приподнятом цвете полей.
+#:   Выделенная строка — тёмный коралл, а не акцент: белый текст на ней
+#:   14,7:1, а на коралле нужен был бы тёмный;
+#: * разделительная черта (`QFrame` с формой `HLine` = 4 и `VLine` = 5,
+#:   панели календаря) — цветом плашки: простая черта берёт цвет текста,
+#:   и белая линия резала окно пополам.
+#:
+#: ⚠️ Таблицы — здесь, а не палитрой класса (`setPalette(…,
+#: "QAbstractItemView")`): при любой таблице стилей приложения поле таблицы
+#: перестаёт наследовать палитру таблицы и берёт общую — строки легли бы
+#: на цвет полей ввода (снимок 25.12.2026).
+_DARK_SHEET = (
+    "QPushButton:default:enabled:!flat { background-color: #fe817f; color: #2a1213; }"
+    "QToolBar QToolButton:checked:enabled { background-color: #50272b; color: #ff7e7c; }"
+    "QAbstractItemView { background-color: #252429; alternate-background-color: #29282e;"
+    " selection-background-color: #382226; selection-color: #fffeff; }"
+    'QFrame[frameShape="4"], QFrame[frameShape="5"] { color: #3b3a40; }'
+)
 
 #: То же для светлой (системной) палитры. Системный `#bebebe` на сером фоне
 #: окна `#efefef` давал 1,6:1 — неактивные поля окна настроек («С предельной
@@ -425,47 +506,12 @@ def _dark_palette() -> "QPalette":
     # при разборе ключей и при `--help`
 
     palette = QPalette()
-    ink, paper, panel = QColor("#e8e6e1"), QColor("#141317"), QColor("#1b1a20")
-    for role in (QPalette.ColorRole.Window, QPalette.ColorRole.Base):
-        palette.setColor(role, paper)
-    palette.setColor(QPalette.ColorRole.AlternateBase, panel)
-    palette.setColor(QPalette.ColorRole.Button, panel)
-    for role in (
-        QPalette.ColorRole.WindowText, QPalette.ColorRole.Text,
-        QPalette.ColorRole.ButtonText, QPalette.ColorRole.ToolTipText,
-    ):
-        palette.setColor(role, ink)
-    palette.setColor(QPalette.ColorRole.ToolTipBase, panel)
-    palette.setColor(QPalette.ColorRole.Mid, QColor("#8a8590"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#d9a441"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, paper)
-    # ⚠️ Выключенное состояние обязано быть **видно**, и без этих строк его
-    # видно не было. `setColor(role, цвет)` красит **все** группы разом,
-    # включая `Disabled`: текст выключенной кнопки выходил того же цвета,
-    # что и живой, и отличалась она одной рамкой (замер 09.09.2026: 314
-    # различающихся точек из 3350 против 1039 в системной палитре).
-    #
-    # Кнопка, выглядящая живой и молчащая на нажатие, — это молчание
-    # по правилу 13 `CLAUDE.md`, и касается это не одной кнопки: так же
-    # выглядели «Старт» на токене только для чтения и любое другое
-    # запрещённое действие. Цвет взят не новый, а уже стоящий в палитре
-    # (`Mid`): 4,8:1 на кнопке против 13,9:1 у живого текста — втрое тусклее
-    # и по-прежнему читаемо.
-    #
-    # С 05.10.2026 цвет свой, светлее `Mid`: владелец счёта назвал
-    # неактивные поля «очень плохо видно». 7,2:1 против 13,9:1 у живого —
-    # вдвое тусклее, отличить по-прежнему можно. `Mid` остался прежним:
-    # им Fusion рисует рамки и фаски, а не текст.
-    for role in (
-        QPalette.ColorRole.ButtonText,
-        QPalette.ColorRole.WindowText,
-        QPalette.ColorRole.Text,
-    ):
-        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(_DISABLED_INK))
-    # Серый текст-подсказка в пустом поле («по умолчанию — папка userdata/logs»,
-    # «Выберите строку…» в «Отчётах»). Без этой строки Qt выводил его из
-    # `Text` с прозрачностью, и на снимке 05.10.2026 он почти не читался.
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(_DISABLED_INK))
+    for name, colour in _DARK_ROLES:
+        palette.setColor(getattr(QPalette.ColorRole, name), QColor(colour))
+    for name, colour in _DARK_DISABLED_ROLES:
+        palette.setColor(
+            QPalette.ColorGroup.Disabled, getattr(QPalette.ColorRole, name), QColor(colour)
+        )
     return palette
 
 

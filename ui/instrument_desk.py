@@ -18,11 +18,12 @@
 `SH_Workspace_FillSpaceOnMaximize` оставляет шапку на месте (`_KeepTitle`).
 
 Там же — цвет шапки. Fusion заливает шапку активного подокна цветом выделения
-и пишет по нему белым. В тёмной теме выделение — янтарь, затемнённый до читаемости
-он стал коричневым пятном среди панелей. Владелец 22.12.2026: «поносно-коричневый,
-всё в одном стиле должно быть». Поэтому шапка берёт цвет панелей и кнопок темы
-(`Button`) и темнеет, только если белое по нему не читается (светлая тема).
-Выделение в журналах не трогается.
+и пишет по нему белым. В тёмной теме выделение — коралловый акцент, белое по нему
+не читается (2,4:1). Шапка тёмной темы — тёмный коралл макета F-003
+(`ui.theme.DARK_TITLE_BAR`): владелец 25.12.2026 выбрал его явно, вместо цвета
+панелей (решение 0075 п. 7; прежний затемнённый янтарь он назвал «поносно-
+коричневым» 22.12.2026). В светлой теме шапка — цвет панелей и кнопок (`Button`),
+затемнённый, пока белое по нему не читается. Выделение в журналах не трогается.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.models import RobotState
-from ui.theme import contrast
+from ui.theme import DARK_TITLE_BAR, contrast, is_dark
 
 __all__ = [
     "DESK_TITLE",
@@ -120,7 +121,12 @@ def fit_inside(rect: QRect, area: QRect) -> QRect:
 
 
 def title_bar_colour(palette: QPalette) -> QColor:
-    """Цвет шапки подокна — цвет панелей темы, а не выделения (см. докстринг модуля)."""
+    """Цвет шапки подокна: тёмный коралл в тёмной теме, цвет панелей в светлой.
+
+    Не цвет выделения — см. докстринг модуля.
+    """
+    if is_dark(palette):
+        return title_background(QColor(DARK_TITLE_BAR))
     return title_background(palette.color(QPalette.ColorRole.Button))
 
 
@@ -158,7 +164,7 @@ class _KeepTitle(QProxyStyle):
         painter: QPainter,
         widget: QWidget | None = None,
     ) -> None:
-        """Шапка — цветом панелей темы (`title_bar_colour`), прочее как у базы."""
+        """Шапка — своим цветом (`title_bar_colour`), прочее как у базы."""
         if control == QStyle.ComplexControl.CC_TitleBar:
             palette = QPalette(option.palette)
             palette.setColor(QPalette.ColorRole.Highlight, title_bar_colour(palette))

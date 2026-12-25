@@ -1158,7 +1158,7 @@ class MainWindow(QMainWindow):
         """Плашка о токене брокера: текст готовый, окно его не сочиняет.
 
         Текст — от `app/token_banner.py`: отказ брокера на обмене (`refused`,
-        `danger`: брокер не примет ни одного запроса) или близкий конец срока,
+        `alarm`: брокер не примет ни одного запроса) или близкий конец срока,
         названного брокером (`warning`, `B-121`). Что главнее, решено там же;
         окно только красит. Пустая строка — плашки нет. Крестика нет: снять
         плашку может только ответ брокера.
@@ -1173,7 +1173,7 @@ class MainWindow(QMainWindow):
         text, refused = self._token_notice
         if text:
             self.token_banner.show_text(
-                text, self.theme.danger if refused else self.theme.warning
+                text, self.theme.alarm if refused else self.theme.warning
             )
         else:
             self.token_banner.hide_text()
@@ -1238,7 +1238,7 @@ class MainWindow(QMainWindow):
         # из движка — окно её не сочиняет и не сокращает.
         halt = halt_note(state)
         if halt:
-            self.halt_banner.show_text(halt, self.theme.danger)
+            self.halt_banner.show_text(halt, self.theme.alarm)
         else:
             self.halt_banner.hide_text()
         # ⚠️ Кнопка возобновления привязана к **списку причин**, а не к тексту
@@ -1258,7 +1258,7 @@ class MainWindow(QMainWindow):
                 "Она остаётся без присмотра. "
                 f"{unmanaged_note(state.position, Context.of(state))} "
                 "Закройте её вручную или включите режим «Только закрытие».",
-                self.theme.danger,
+                self.theme.alarm,
             )
         else:
             self.mode_banner.hide_text()
@@ -1377,7 +1377,7 @@ class MainWindow(QMainWindow):
         полоски вложенного цикла не поднимают.
         """
         if text:
-            self.stuck_banner.show_text(text, self.theme.danger)
+            self.stuck_banner.show_text(text, self.theme.alarm)
         else:
             self.stuck_banner.hide_text()
         # ⚠️ Снятие сообщения идёт туда же, куда шло само сообщение (`B-044`).

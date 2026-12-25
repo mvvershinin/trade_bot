@@ -229,19 +229,19 @@ class StatusPanel(QFrame):
         elif state.simulation:
             self.regime.setText("  СИМУЛЯЦИЯ  ")
             self.regime.setStyleSheet(
-                f"color: {theme.background}; background: {theme.badge_quiet};"
+                f"color: {text_on(theme.badge_quiet)}; background: {theme.badge_quiet};"
                 " border-radius: 3px; padding: 4px 10px;"
             )
             self.regime.setToolTip("Заявки на биржу не отправляются.")
         else:
             # ⚠️ Цвет надписи считается по заливке, а не берётся белым.
-            # Белым по `danger` тёмной темы (`#ef5350`) контраст 3,49:1,
-            # тёмным — 5,31:1. Отметка «СИМУЛЯЦИЯ» идёт по `badge_quiet` и даёт
-            # 7,06:1, то есть безопасное состояние читалось лучше опасного,
-            # а спутать их нельзя (ТЗ §4.4 З).
+            # Белым по прежней лососевой заливке (`#ef5350`) контраст был
+            # 3,49:1, тёмным — 5,31:1, и безопасное «СИМУЛЯЦИЯ» читалось
+            # лучше опасного, а спутать их нельзя (ТЗ §4.4 З). Заливка —
+            # тревожная `alarm`, а не `danger`: `danger` — цвет убытка текстом.
             self.regime.setText("  БОЕВОЙ РЕЖИМ  ")
             self.regime.setStyleSheet(
-                f"color: {text_on(theme.danger)}; background: {theme.danger};"
+                f"color: {text_on(theme.alarm)}; background: {theme.alarm};"
                 " border-radius: 3px; padding: 4px 10px;"
             )
             self.regime.setToolTip("Заявки уходят на биржу. Сделки настоящие.")
