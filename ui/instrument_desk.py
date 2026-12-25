@@ -67,6 +67,7 @@ __all__ = [
     "desk_title",
     "fit_inside",
     "title_background",
+    "title_bar_colour",
 ]
 
 DESK_TITLE = "График и журналы"

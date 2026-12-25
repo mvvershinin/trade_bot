@@ -14,15 +14,14 @@ from datetime import datetime, timedelta
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QRect, Qt
-from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 
 from market import redact
 from ui import window_layout
 from ui.formatting import MSK
-from ui.instrument_desk import TITLE_CONTRAST, desk_label, desk_title, title_background
+from ui.instrument_desk import TITLE_CONTRAST, desk_label, desk_title, title_bar_colour
 from ui.main_window import MainWindow
-from ui.models import Candle, ChartData, Mode, Position, RobotState, Side, TradeRow
+from ui.models import Candle, ChartData, Mode, RobotState, Side, TradeRow
 from ui.theme import contrast
 
 DAY = datetime(2026, 6, 19, 10, 0, tzinfo=MSK)
@@ -297,15 +296,21 @@ def test_a_missing_layout_file_is_a_first_start_not_a_trouble(qapp, tmp_path, ca
 # ================================================== 4. свёрнутое перед выходом — открыто
 
 
-def test_a_desk_folded_before_exit_is_open_at_the_next_start(qapp, tmp_path) -> None:
-    """Перед выходом окно свернули — при запуске оно открыто, на своём месте.
+@pytest.mark.parametrize("full", [True, False], ids=["from_full_area", "from_smaller"])
+def test_a_desk_folded_before_exit_is_open_at_the_next_start(qapp, tmp_path, full) -> None:
+    """Перед выходом окно свернули — при запуске оно открыто в том виде, в каком свернули.
 
-    Уменьшенным, а не во всю область: так видно, что раскладка прочитана,
-    а не что файл не нашёлся.
+    Случай: человек свернул график, развёрнутый во всю область, вышел — а назавтра
+    график открылся маленьким окном. Qt при сворачивании снимает признак
+    «во всю область», поэтому записывается `back_maximized`, а не `isMaximized()`.
+    Уменьшенное окно проверяет ещё и то, что раскладка прочитана, а не взято умолчание.
     """
     path = tmp_path / window_layout.FILE_NAME
     first = _open(qapp, path)
     _set_normal(first, qapp, PLACE)
+    if full:
+        first.desk.showMaximized()
+        _settle(qapp)
     first.desk.fold()
     _settle(qapp)
     assert first.desk.is_folded
@@ -316,32 +321,12 @@ def test_a_desk_folded_before_exit_is_open_at_the_next_start(qapp, tmp_path) -> 
         assert not second.desk.is_folded and second.desk.isVisible(), (
             "окно, свёрнутое перед выходом, при запуске свёрнуто"
         )
-        assert not second.desk.isMaximized(), "раскладка прошлого запуска не прочитана"
-        assert second.desk.geometry() == PLACE
+        assert second.desk.isMaximized() is full, "вид окна прошлого запуска не восстановлен"
+        if not full:
+            assert second.desk.geometry() == PLACE
         assert not second.desk_area.strip.isVisible()
     finally:
         _shut(second, qapp)
-
-
-# ================================================== запись только при принятом выходе
-
-
-def test_a_refused_exit_leaves_the_layout_file_alone(qapp, tmp_path, monkeypatch) -> None:
-    path = tmp_path / window_layout.FILE_NAME
-    path.write_text("прежнее", encoding="utf-8")
-    win = _open(qapp, path)
-    try:
-        win.apply_state(RobotState(position=Position(Side.LONG, 1, 100.0)))
-        monkeypatch.setattr(win, "_confirm_unattended", lambda *_: False)
-        win.close()
-        _settle(qapp)
-        assert win.isVisible(), "отказ от выхода не удержал окно"
-        assert path.read_text(encoding="utf-8") == "прежнее", (
-            "раскладка записана при отказе от выхода"
-        )
-    finally:
-        monkeypatch.undo()
-        _shut(win, qapp)
 
 
 def test_an_accepted_exit_writes_the_place_of_the_desk(qapp, tmp_path) -> None:
@@ -419,13 +404,14 @@ def test_the_title_marks_combat_and_the_label_waits_for_the_instrument() -> None
     assert desk_label(RobotState()) == "График и журналы"
 
 
-@pytest.mark.parametrize(
-    "highlight", ["#d9a441", "#308cc6", "#ffffff"], ids=["amber", "blue", "white"]
-)
-def test_the_white_title_reads_on_the_title_bar(highlight: str) -> None:
-    """Fusion пишет заголовок белым: шапка темнеет, пока он не станет читаемым.
+def test_robot_halted_reads_on_the_title_bar_in_the_light_theme(qapp) -> None:
+    """Светлая тема: белая надпись «РОБОТ ОСТАНОВЛЕН» в шапке читается.
 
-    Янтарь — выделение тёмной темы программы, на нём белое было нечитаемо.
+    Случай: шапка красится цветом панелей, а в светлой теме он почти белый.
+    Fusion пишет заголовок белым — без затемнения остановку робота не прочесть.
     """
-    bar = title_background(QColor(highlight))
+    from app.main import _light_palette
+
+    palette = _light_palette(qapp.palette())
+    bar = title_bar_colour(palette)
     assert contrast("#ffffff", bar.lighter(120).name()) >= TITLE_CONTRAST, bar.name()

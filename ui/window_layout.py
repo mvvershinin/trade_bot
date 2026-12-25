@@ -116,7 +116,10 @@ def _placement(value: object) -> Placement:
         return Placement(None, value["maximized"])
     if not (
         isinstance(corners, list) and len(corners) == len(_CORNERS)
-        and all(isinstance(number, int) and not isinstance(number, bool) for number in corners)
+        and all(
+            isinstance(number, int) and not isinstance(number, bool) and abs(number) < 2**31
+            for number in corners
+        )
         and corners[2] > 0 and corners[3] > 0
     ):
         raise ValueError("место окна графика испорчено")
