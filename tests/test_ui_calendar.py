@@ -286,22 +286,31 @@ def test_paging_keeps_the_month_under_the_mouse(dialog: CalendarDialog) -> None:
     assert dialog.calendar.month() == date(2027, 1, 1)
 
 
-def test_enter_in_the_time_field_does_not_close_the_window(dialog: CalendarDialog) -> None:
-    """Enter в поле «по» не нажимает «Готово» и не теряет набранное (`/review` №3).
+@pytest.mark.parametrize(
+    ("field", "typed", "expected"),
+    [("add_start", "1730", time(17, 30)), ("add_end", "1845", time(18, 45))],
+    ids=["from", "till"],
+)
+def test_enter_in_the_time_field_does_not_close_the_window(
+    dialog: CalendarDialog, field: str, typed: str, expected: time,
+) -> None:
+    """Enter в поле «с» или «по» не нажимает «Готово» и не теряет набранное (`/review` №3).
 
     Сломается → человек набрал 18:45 и нажал Enter: окно закрылось, время
-    не добавлено, и ни слова — он уверен, что вечернее время стоит.
+    не добавлено, и ни слова — он уверен, что вечернее время стоит. Оба
+    поля: Enter после начала времени — такой же частый случай, как после конца.
     """
     accepted: list[bool] = []
     dialog.accepted.connect(lambda: accepted.append(True))
     dialog.show()
     dialog.select(MONDAY)
-    dialog.add_end.selectAll()
-    QTest.keyClicks(dialog.add_end, "1845")
-    QTest.keyClick(dialog.add_end, Qt.Key.Key_Return)
+    typing = getattr(dialog, field)
+    typing.selectAll()
+    QTest.keyClicks(typing, typed)
+    QTest.keyClick(typing, Qt.Key.Key_Return)
     assert not accepted, "Enter в поле времени нажал «Готово»"
     assert dialog.isVisible()
-    assert dialog.add_end.value() == time(18, 45)
+    assert typing.value() == expected
     assert dialog.extra_windows() == ()
     assert "нажмите «Один раз»" in dialog.add_hint.text()
 

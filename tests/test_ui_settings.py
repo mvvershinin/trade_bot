@@ -1966,6 +1966,27 @@ def test_a_planned_end_inside_the_midday_clearing_is_warned_about(dialog) -> Non
     assert not dialog.clearing_note.isVisibleTo(dialog)
 
 
+def test_extra_time_ending_inside_the_evening_clearing_is_warned_about_on_the_tab(
+    make_dialog,
+) -> None:
+    """Доп. время 18:00–19:00 «по рабочим дням» — на вкладке строка про вечерний клиринг.
+
+    Пример из вопроса владельцу счёта, ответ 25.12.2026 «предупреждать
+    строкой» — в календаре **и на вкладке** (решение 0075, п. 9). Сломается
+    (вкладка смотрит только плановое время) → человек открывает настройки
+    со своим вечерним временем, видит чистую вкладку, жмёт «ОК» и ждёт
+    выхода в 19:00, а выход случается после клиринга, по цене после него.
+    """
+    evening = (ExtraWindow(time(18, 0), time(19, 0)),)
+    dialog = make_dialog(Settings(extra_windows=evening))
+    dialog.tabs.setCurrentWidget(dialog.page_of("Торговое окно"))
+    assert dialog.clearing_note.isVisibleTo(dialog)
+    assert "Конец 19:00 — в вечернем клиринге 18:45–19:05" in dialog.clearing_note.text()
+    assert dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled(), (
+        "предупреждение о клиринге — не отказ"
+    )
+
+
 def test_a_planned_end_after_23_greys_ok_with_the_engines_words(dialog) -> None:
     """Конец планового 23:30 — отказ словами движка сразу, «ОК» погашено (0075 п. 8).
 

@@ -262,6 +262,92 @@ def test_one_time_extra_time_on_a_day_the_owner_took_off_trades() -> None:
     assert _entries(control, without) == [], without.deals
 
 
+def test_one_time_extra_time_on_a_day_the_exchange_closed_does_not_trade() -> None:
+    """Решение 0075, п. 3: «биржа сильнее» — разовое время на закрытый биржей вторник молчит.
+
+    Сломается порядок правил (разовое время выше «биржа не работает») →
+    робот шлёт заявки в день, когда биржа их не примет: отказ за отказом
+    на каждой свече окна. Контроль — тот же вторник без отметки биржи:
+    вход в 18:05, то есть молчание дал именно день биржи, а не что-то ещё.
+    Сверка порядка правил со списком (`test_engine_window.py`) этого
+    не стережёт: она зеленеет, если список поменяли вместе с кодом.
+    """
+    closed = DayMarks.of({date(2026, 6, TUESDAY): False})
+    once = ExtraWindow(time(18, 0), time(19, 0), date(2026, 6, TUESDAY))
+    bars = _span(TUESDAY, (17, 55), (19, 0), Intent.LONG)
+
+    engine, executor = _run(PLAIN.replace(exchange_days=closed, extra_windows=(once,)), bars)
+    assert _entries(engine, executor) == [], executor.deals
+
+    control, opened = _run(PLAIN.replace(extra_windows=(once,)), bars)
+    assert _entries(control, opened) == [(18, 5)], opened.deals
+
+
+@pytest.mark.parametrize(
+    ("day", "calendar"),
+    [
+        (SATURDAY, DayMarks.of({})),
+        (TUESDAY, DayMarks.of({date(2026, 6, TUESDAY): False})),
+    ],
+    ids=["saturday", "tuesday-taken-off"],
+)
+def test_repeating_extra_time_does_not_make_a_day_off_trading(
+    day: int, calendar: DayMarks,
+) -> None:
+    """Решение 0075, п. 3: «Повторять по рабочим дням» — только в торговые дни.
+
+    Торговым день делает только **разовое** время этой даты. Сломается
+    (повторяющееся тоже считается временем дня) → владелец счёта добавил
+    вечер «по рабочим дням», а робот торгует каждую субботу и воскресенье
+    и в дни, которые он снимал с торговли, — вечером и в плановое время.
+    Контроль — та же пятница с тем же временем: вход в 18:05.
+    """
+    settings = PLAIN.replace(calendar=calendar, extra_windows=(EVENING,))
+
+    engine, executor = _run(settings, _span(day, (17, 55), (19, 0), Intent.LONG))
+    assert _entries(engine, executor) == [], executor.deals
+
+    control, friday = _run(settings, _span(FRIDAY, (17, 55), (19, 0), Intent.LONG))
+    assert _entries(control, friday) == [(18, 5)], friday.deals
+
+
+def test_a_take_before_the_first_window_closes_that_window_not_the_evening() -> None:
+    """Решение 0075, п. 6: тейк до первого окна даты — этому окну, а не последнему.
+
+    Позиция с вечера четверга осталась на ночь («закрывать в конце окна»
+    снято), тейк исполнился в пятницу в 09:00, до утреннего окна. Сломается
+    (тейк отнесён к другому окну даты) → утром робот входит снова, хотя
+    «стоп после тейка» включён, а вечер, который должен начаться заново,
+    так и проходит с утренней позицией. Должно быть: утром входов нет,
+    вечером — вход в 18:05.
+    """
+    settings = PLAIN.replace(
+        extra_windows=(EVENING,), take_profit=True, take_profit_percent=0.5,
+        stop_after_take_profit=True, close_on_time_end=False,
+    )
+    above = PRICE * 1.006
+    thursday = FRIDAY - 1
+    bars = [
+        *_span(thursday, (18, 0), (18, 20), Intent.LONG, PRICE),
+        (FRIDAY, 9, 0, Intent.LONG, above),
+        *_span(FRIDAY, (10, 5), (10, 55), Intent.LONG, above),
+        *_span(FRIDAY, (18, 0), (18, 20), Intent.LONG, above),
+    ]
+
+    engine, executor = _run(settings, bars)
+    taken = [
+        (deal.exit_time.day, deal.exit_time.hour, deal.exit_time.minute)
+        for deal in executor.deals if deal.exit_reason == "take"
+    ]
+    assert taken == [(FRIDAY, 9, 0)], executor.deals
+    entered = [deal.entry_time for deal in executor.deals]
+    if engine.state.position is not None:
+        entered.append(engine.state.position.entry_time)
+    assert [(moment.day, moment.hour, moment.minute) for moment in entered] == [
+        (thursday, 18, 5), (FRIDAY, 18, 5),
+    ], executor.deals
+
+
 def test_a_take_right_after_the_morning_window_does_not_close_the_evening() -> None:
     """Ответ 25.12.2026: тейк вне окон — окну, которое только что кончилось.
 
