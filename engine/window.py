@@ -55,11 +55,21 @@
 
 Оба набора отметок пусты по умолчанию, и это в точности прототип: на пустом
 календаре стоит сверка, 127 сделок из 127.
+
+Третье: окна даты (решение 0075)
+--------------------------------
+Плановое время плюс дополнительное — `windows_of_day`: повторяющиеся
+и разовые этой даты, по порядку, пересекающиеся **и стыкующиеся** слиты
+в одно (иначе на стыке выход и вход — две комиссии впустую). Каждое
+слитое окно — обычный `TradingWindow` со строгими границами по закрытию
+свечи. Без дополнительного времени окно даты одно — плановое, и ответы
+`window_at` дословно те же, что у `TradingWindow.running_at`.
 """
 
 from __future__ import annotations
 
 import enum
+import functools
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -70,6 +80,7 @@ __all__ = [
     "NO_MARKS",
     "DayRule",
     "DayVerdict",
+    "ExtraWindow",
     "TradingWindow",
     "WindowDay",
     "minutes_of_day",
@@ -77,6 +88,12 @@ __all__ = [
     "is_trading_day",
     "day_verdict",
     "verdict_of_day",
+    "extra_windows_for",
+    "extra_windows_label",
+    "extra_windows_refusal",
+    "window_ahead",
+    "window_at",
+    "windows_of_day",
 ]
 
 #: Московское время: фиксированный UTC+3 (см. пояснение в шапке модуля).
@@ -519,14 +536,63 @@ class TradingWindow:
 
 
 @dataclass(frozen=True, slots=True)
+class ExtraWindow:
+    """Дополнительное время торговли сверх планового (решение 0075).
+
+    `day` задан — «один раз», только эта дата; `None` — «повторять по рабочим
+    дням», каждый торговый день календаря, прошлые тоже: прогон на истории
+    отвечает на тот же вопрос, что бой. Только внутри суток: начало раньше
+    конца, через полночь и «весь день» не бывает — у такого окна нет
+    однозначного слияния с плановым.
+    """
+
+    start: time
+    end: time
+    day: date | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("start", "end"):
+            value = getattr(self, name)
+            if not isinstance(value, time):
+                raise TypeError(
+                    f"граница дополнительного времени `{name}` — datetime.time, "
+                    f"получено {value!r}"
+                )
+            if value.tzinfo is not None:
+                raise ValueError(
+                    f"граница дополнительного времени `{name}` задана с часовым "
+                    f"поясом ({value!r}): это часы внутри московского дня"
+                )
+        if self.day is not None and (
+            not isinstance(self.day, date) or isinstance(self.day, datetime)
+        ):
+            raise TypeError(f"дата дополнительного времени — datetime.date, получено {self.day!r}")
+        if minutes_of_day(self.start) >= minutes_of_day(self.end):
+            raise ValueError(
+                f"дополнительное время {self.start:%H:%M}–{self.end:%H:%M}: начало "
+                "должно быть раньше конца, через полночь оно не задаётся"
+            )
+
+    @property
+    def label(self) -> str:
+        """Подпись для журнала: «18:00–19:00 по рабочим дням» или «… 28.12.2026»."""
+        span = f"{self.start:%H:%M}–{self.end:%H:%M}"
+        if self.day is None:
+            return f"{span} по рабочим дням"
+        return f"{span} {self.day:%d.%m.%Y}"
+
+
+@dataclass(frozen=True, slots=True)
 class WindowDay:
     """Одно торговое окно одного дня: дата открытия и границы, в которых оно шло.
 
-    Метка правила «первый убыток в окне — стоп» (`B-109`, решение 0072):
-    одинаковые метки — то же окно, входы закрыты; разные — счёт заново.
-    Границы входят в метку намеренно: окно, изменённое в настройках посреди
-    дня, — это **новое окно** (слова владельца счёта 16.11.2026), и узнаётся
-    оно без отдельного события «настройки сменились».
+    Метка обоих стопов — «первый убыток в окне» (`B-109`, решение 0072)
+    и «стоп после тейка» (решение 0075, п. 6): одинаковые метки — то же окно,
+    входы закрыты; разные — счёт заново. Границы входят в метку намеренно:
+    окно, изменённое в настройках посреди дня, — это **новое окно** (слова
+    владельца счёта 16.11.2026), и узнаётся оно без отдельного события
+    «настройки сменились». Они же различают утреннее и вечернее окно одной
+    даты: у слитого окна (`windows_of_day`) границы свои.
     """
 
     opened: date
@@ -538,3 +604,154 @@ class WindowDay:
         if self.window.whole_day:
             return f"дня {self.opened:%d.%m.%Y}"
         return f"окна {self.window.label}"
+
+
+def extra_windows_refusal(planned: TradingWindow, extra: tuple[ExtraWindow, ...]) -> str:
+    """Почему дополнительное время с этим плановым не сочетается. Пусто — сочетается.
+
+    Решение 0075, «Следствия»: дополнительное время — только при плановом
+    **внутри суток**. К плановому «весь день» прибавлять нечего, а у окна
+    через полночь нет однозначной даты, к которой приписать дополнительное
+    время, и нет однозначного слияния: часть его принадлежит вчерашнему окну.
+    """
+    if not extra:
+        return ""
+    if planned.whole_day:
+        why = (
+            f"плановое время сейчас «весь день» (начало {planned.start:%H:%M} равно "
+            "концу) — оно и так покрывает все часы, прибавлять к нему нечего"
+        )
+    elif planned.over_midnight:
+        why = (
+            f"плановое время сейчас {planned.label} — через полночь, и часть "
+            "дополнительного времени пришлось бы приписывать вчерашнему окну"
+        )
+    else:
+        return ""
+    return (
+        f"Дополнительное время ({extra_windows_label(extra)}) задаётся только "
+        f"при плановом времени внутри суток: {why}. Поставьте плановое время "
+        "с началом раньше конца или уберите дополнительное время"
+    )
+
+
+def extra_windows_for(
+    planned: TradingWindow, extra: tuple[ExtraWindow, ...]
+) -> tuple[ExtraWindow, ...]:
+    """Дополнительное время для перебора, двигающего только плановое (решение 0075).
+
+    Точка «весь день» покрывает все часы, и дополнительное время к ней
+    ничего не прибавляет — без него та же торговля, а с ним настройки
+    отвергаются (`extra_windows_refusal`). Поэтому у неё оно снимается,
+    у остальных точек — остаётся как в настройках. Окно через полночь
+    не снимается: там без него торговля **другая**, и отказ обязан прозвучать.
+    """
+    return () if planned.whole_day else extra
+
+
+def extra_windows_label(extra: tuple[ExtraWindow, ...]) -> str:
+    """Для журнала и снимка прогона: «нет» или перечисление по порядку записи."""
+    if not extra:
+        return "нет"
+    return ", ".join(window.label for window in extra)
+
+
+def windows_of_day(
+    day: date, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
+) -> tuple[TradingWindow, ...]:
+    """Окна даты: плановое, повторяющееся и разовое этой даты — по порядку, слитые.
+
+    Пересекающиеся **и стыкующиеся** окна сливаются в одно (решение 0075,
+    п. 4): 09:30–11:30 и 11:30–13:00 — это одно окно 09:30–13:00, и свеча,
+    закрывшаяся в 11:30, лежит строго внутри него. Порознь она не попала бы
+    ни в одно (границы строгие), и робот вышел бы и вошёл заново — две
+    комиссии впустую.
+
+    Торговый ли это день — здесь не решается: это `day_verdict`, и правило
+    одно. Повторяющееся время (`day is None`) прибавляется к каждой дате,
+    в том числе прошлой: прогон на истории отвечает на тот же вопрос, что бой.
+
+    :raises ValueError: дополнительное время при плановом «весь день»
+        или через полночь (`extra_windows_refusal`).
+    """
+    if not extra:
+        return (planned,)
+    refusal = extra_windows_refusal(planned, extra)
+    if refusal:
+        raise ValueError(refusal)
+    return _merged(day, planned, extra)
+
+
+@functools.lru_cache(maxsize=4096)
+def _merged(
+    day: date, planned: TradingWindow, extra: tuple[ExtraWindow, ...]
+) -> tuple[TradingWindow, ...]:
+    """Слияние окон даты. Кешируется: спрашивают на каждой свече, ответ — по дате.
+
+    Сортировка устойчивая, плановое стоит первым: при равном начале оно
+    остаётся основой слитого окна. Стык (`начало == конец предыдущего`)
+    сливается так же, как пересечение.
+    """
+    windows = sorted(
+        (
+            planned,
+            *(
+                TradingWindow(start=item.start, end=item.end)
+                for item in extra
+                if item.day is None or item.day == day
+            ),
+        ),
+        key=lambda window: minutes_of_day(window.start),
+    )
+    merged = [windows[0]]
+    for window in windows[1:]:
+        last = merged[-1]
+        if minutes_of_day(window.start) > minutes_of_day(last.end):
+            merged.append(window)
+        elif minutes_of_day(window.end) > minutes_of_day(last.end):
+            merged[-1] = TradingWindow(start=last.start, end=window.end)
+    return tuple(merged)
+
+
+def window_at(
+    at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
+) -> WindowDay | None:
+    """Какое окно идёт в этот момент — с учётом дополнительного времени. Вне окон — `None`.
+
+    Без дополнительного времени — дословно `TradingWindow.running_at`:
+    окно «весь день» и окно через полночь остаются как были, и проверка-образец
+    сходится без перезаписи. С ним — окно своей даты, строго внутри
+    по закрытию свечи (`TradingWindow.contains`).
+    """
+    if not extra:
+        return planned.running_at(at)
+    moment = in_moscow(at)
+    for window in windows_of_day(moment.date(), planned, extra):
+        if window.contains(moment):
+            return WindowDay(opened=moment.date(), window=window)
+    return None
+
+
+def window_ahead(
+    at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
+) -> WindowDay | None:
+    """Окно, которое идёт сейчас **или ещё откроется в ту же дату**. Нет такого — `None`.
+
+    Метка «стопа после тейка» (решение 0075, п. 6). Тейк, сработавший вне окна
+    (позиция осталась при снятом «закрывать в конце окна»), закрывает
+    **ближайшее** окно своей даты — так при одном окне правило дословно
+    прежнее «до конца даты»: до окна оно его и закрыло бы, после окна
+    закрывать в эту дату уже нечего. Окно через полночь вне своих часов
+    откроется в эту же дату — его и закрывает.
+    """
+    running = window_at(at, planned, extra)
+    if running is not None or planned.whole_day:
+        return running
+    moment = in_moscow(at)
+    if planned.over_midnight:
+        return WindowDay(opened=moment.date(), window=planned)
+    now = minutes_of_day(moment)
+    for window in windows_of_day(moment.date(), planned, extra):
+        if now < minutes_of_day(window.end):
+            return WindowDay(opened=moment.date(), window=window)
+    return None

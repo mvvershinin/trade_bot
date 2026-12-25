@@ -21,6 +21,7 @@ from datetime import date, time
 import pytest
 
 from app.settings_store import FORMAT_VERSION, SETTINGS_FILE_NAME, SettingsStore
+from engine.window import ExtraWindow
 from strategies import registry
 from ui.models import (
     FIELD_CAPTIONS,
@@ -111,6 +112,10 @@ DIFFERENT = Settings(
     calendar=(
         CalendarDay(day=date(2026, 6, 12), trading=False),
         CalendarDay(day=date(2026, 11, 7), trading=True),
+    ),
+    extra_windows=(
+        ExtraWindow(time(18, 0), time(19, 0)),
+        ExtraWindow(time(14, 0), time(15, 30), date(2026, 12, 28)),
     ),
 )
 
@@ -468,6 +473,65 @@ def test_the_file_is_no_wider_than_the_token_beside_it(store: SettingsStore) -> 
     assert store.path.stat().st_mode & 0o777 == 0o600
 
 
+# ------------------------------------------------ дополнительное время (0075)
+
+
+def test_an_old_file_without_extra_time_reads_with_the_same_planned_time(tmp_path) -> None:
+    """Старый файл без поля дополнительного времени читается без отказов.
+
+    Сломается чтение → у человека после обновления пропадают все настройки
+    или программа не запускается; сломается умолчание → робот торгует
+    в часы, которых владелец счёта не задавал.
+    """
+    # Файл владельца в нынешнем виде, но без нового поля — каким его
+    # оставила сборка до 25.12.2026.
+    old = OWNER_FILE_NOW.replace('    "extra_windows": [],\n', "")
+    assert old != OWNER_FILE_NOW, "образец уже без поля — проверка вакуумна"
+    (tmp_path / SETTINGS_FILE_NAME).write_text(old, encoding="utf-8")
+    loaded = SettingsStore(tmp_path).load()
+    assert loaded.troubles == (), loaded.troubles
+    assert loaded.values.extra_windows == ()
+    assert (loaded.values.window_start, loaded.values.window_end) == (time(10, 20), time(12, 0))
+    assert any(f"«{FIELD_CAPTIONS['extra_windows']}»" in note for note in loaded.notes), (
+        "новое поле взято умолчанием молча"
+    )
+
+
+def test_extra_time_survives_a_save_and_a_restart(store: SettingsStore) -> None:
+    """18:00–19:00 «по рабочим дням» и 14:00–15:30 на 28.12 переживают перезапуск.
+
+    Сломается → после перезапуска программы дополнительное время молча
+    исчезает, и робот в 18:00 не выходит, хотя в календаре его задали.
+    """
+    extra = (
+        ExtraWindow(time(18, 0), time(19, 0)),
+        ExtraWindow(time(14, 0), time(15, 30), date(2026, 12, 28)),
+    )
+    assert store.save(Settings(extra_windows=extra)) == ""
+    loaded = SettingsStore(store.path.parent).load()
+    assert loaded.troubles == ()
+    assert loaded.values.extra_windows == extra
+
+
+def test_one_bad_extra_time_record_refuses_the_field_aloud(store: SettingsStore) -> None:
+    """Запись «19:00–18:00» в файле отвергает поле со словами, прочее цело.
+
+    Сломается → программа падает при запуске на поправленном руками файле,
+    или негодная запись пропускается молча, и часть времени пропадает
+    без единой строки в журнале.
+    """
+    store.save(DIFFERENT)
+    payload = json.loads(store.path.read_text(encoding="utf-8"))
+    payload["settings"]["extra_windows"].append({"start": "19:00", "end": "18:00", "day": None})
+    store.path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    read = SettingsStore(store.path.parent).load()
+    assert read.values.extra_windows == ()
+    assert read.values.calendar == DIFFERENT.calendar, "из-за одной записи потерян весь файл"
+    said = [one for one in read.troubles if f"«{FIELD_CAPTIONS['extra_windows']}»" in one]
+    assert said and "раньше конца" in said[0], read.troubles
+
+
 def test_the_first_run_says_the_file_is_not_there_yet(store: SettingsStore) -> None:
     """Отсутствие файла — не отказ, но и не молчание: это первый запуск."""
     read = store.load()
@@ -606,9 +670,10 @@ def _migrated(text: str) -> str:
     что выставлены при чтении (решение 0063). Отступ предельной цены —
     процентом по умолчанию вместо шагов (решение 0067, `REPLACED_KEYS`).
     Пауза сверки позиции — старое умолчание 1,0 поднято до 30 (B-111,
-    `RAISED_DEFAULTS`). Поле, которого в файле владельца ещё нет, — «за
-    сколько дней предупреждать о конце срока токена» (B-121), — дописано
-    умолчанием на своём месте по алфавиту.
+    `RAISED_DEFAULTS`). Поля, которых в файле владельца ещё нет, — «за
+    сколько дней предупреждать о конце срока токена» (B-121) и
+    дополнительное время (решение 0075), — дописаны умолчанием на своём
+    месте по алфавиту.
     Строками, а не через `json`: проверка ниже сверяет файл знак в знак.
     """
     gone = ('"confirm_bars"', '"filter_enabled"', '"on_price_equals_average"',
@@ -623,6 +688,10 @@ def _migrated(text: str) -> str:
         .replace(
             '    "trailing_enabled": true,',
             '    "token_warn_days": 10,\n    "trailing_enabled": true,',
+        )
+        .replace(
+            '    "expiry_halt_days": 1,',
+            '    "expiry_halt_days": 1,\n    "extra_windows": [],',
         )
     )
 

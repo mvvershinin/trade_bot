@@ -43,6 +43,7 @@ from engine import (
     Engine,
     EngineSettings,
     EngineState,
+    ExtraWindow,
     Mode,
     OrderAction,
     PartialCandles,
@@ -300,6 +301,12 @@ def test_switching_the_mode_on_the_fly_writes_both_values() -> None:
 _SETTINGS_CHANGE_CASES: list[tuple[dict, str]] = [
     ({"mode": Mode.LONG_ONLY}, "Режим"),
     ({"window": TradingWindow(time(9, 0), time(9, 30))}, "Торговое окно"),
+    # Дополнительное время (решение 0075): строка обязана назвать часы
+    # и повторяемость — «изменено» без них не проверить.
+    (
+        {"extra_windows": (ExtraWindow(time(18, 0), time(19, 0)),)},
+        "Дополнительное время: нет → 18:00–19:00 по рабочим дням",
+    ),
     ({"close_on_time_end": False}, "конце окна"),
     ({"trade_in_weekend": True}, "выходные"),
     ({"volume": 3.0}, "Объём: 1 → 3"),
@@ -310,7 +317,7 @@ _SETTINGS_CHANGE_CASES: list[tuple[dict, str]] = [
     ({"trailing_start_percent": 0.6}, "порог включения"),
     ({"trailing_offset_percent": 0.3}, "Скользящий тейк, отступ, %: 0,2 → 0,3"),
     ({"trailing_step_percent": 0.1}, "Скользящий тейк, шаг подтяжки, %: 0,05 → 0,1"),
-    ({"stop_after_take_profit": False}, "Стоп на день после тейка: да → нет"),
+    ({"stop_after_take_profit": False}, "Стоп до конца окна после тейка: да → нет"),
     ({"stop_after_loss": True}, "Стоп до конца окна после первого убытка: нет → да"),
     # ⚠️ Поля в окне у порога нет намеренно, и строка тем важнее: включить
     # его может только тот, кто соберёт `EngineSettings` сам, — а он меняет

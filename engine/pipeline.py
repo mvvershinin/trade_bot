@@ -127,6 +127,7 @@ from engine.settings import EngineSettings, Mode, Reversal, TimeExitOrder
 from engine.take_profit import covers_commission, limit_beyond, target_profit
 from engine.window import (
     DayVerdict, WindowDay, day_verdict, in_moscow, minutes_of_day, verdict_of_day,
+    window_ahead, window_at, windows_of_day,
 )
 
 __all__ = [
@@ -670,7 +671,7 @@ def process_closed_candle(
 
     # ---- шаг 6: вне окна или нерабочий день --------------------------------
     steps.append(Step.WINDOW)
-    inside = settings.window.contains(closes_at)
+    inside = _window_at(closes_at, settings) is not None
     trading = _day_of(closes_at, settings).trading
     if not inside or not trading:
         cause, why, farewell = _why_outside(closes_at, settings)
@@ -760,10 +761,10 @@ def process_closed_candle(
         )
 
     # ---- шаг 9: «стоп после тейка» и другие закрытые дни — `_day_is_closed` --
-    # Здесь только СРАВНЕНИЕ: дата тейка против даты времени ЗАКРЫТИЯ текущей
-    # свечи, «начало + таймфрейм». Место шага в порядке значимо — он стоит
-    # после закрытия по сигналу и до открытия, то есть выйти из позиции в день
-    # тейка робот ещё может, а войти уже нет.
+    # Здесь только СРАВНЕНИЕ: окно тейка (0075, п. 6; до 25.12.2026 — дата)
+    # против окна времени ЗАКРЫТИЯ текущей свечи. Место шага в порядке
+    # значимо — он стоит после закрытия по сигналу и до открытия, то есть
+    # выйти из позиции в окне тейка робот ещё может, а войти уже нет.
     #
     # ⚠️ Саму дату выставляет разбор сделки, и пишет он ПУТЬ Б: время СДЕЛКИ,
     # то есть дата НАЧАЛА свечи исполнения. Сравнение здесь идёт с датой
@@ -1525,12 +1526,7 @@ def _closed(
         ),
     )
     if by_take:
-        # ⚠️ Путь Б записи даты «стопа после тейка»: дата берётся из ВРЕМЕНИ
-        # СДЕЛКИ, то есть из НАЧАЛА свечи исполнения, а сравнивается на шаге 9
-        # с датой ЗАКРЫТИЯ свечи. Пути не согласованы, и это воспроизводится
-        # как есть, а не чинится (PROTOTYPE.md §5): приведение их к одному виду
-        # даёт другой список сделок на окне через полночь.
-        state = replace(state, take_profit_date=in_moscow(fill.at).date())
+        state = _took_profit(state, fill.at, settings)
     entries: list[tuple[str, JournalEntry]] = [("", JournalEntry(
         at=fill.at,
         event=f"{position.side.label} закрыт",
@@ -1614,7 +1610,7 @@ def _counted_loss(
     if order.exit_reason not in _LOSS_COUNTS:
         return None
     decided = order.submitted_at if order.action is OrderAction.CLOSE else fill.at
-    mark = settings.window.running_at(decided)
+    mark = _window_at(decided, settings)
     if mark is None:
         return None
     points = (fill.price - position.entry_price) * position.side_sign * position.volume
@@ -1719,16 +1715,44 @@ def _day_after(state: EngineState, at: datetime, delta: float) -> DayMoney:
     return replace(day, realized=day.realized + delta)
 
 
+def _took_profit(state: EngineState, at: datetime, settings: EngineSettings) -> EngineState:
+    """Сделка по тейку: дата тейка и окно, которое он закрыл (решение 0075, п. 6).
+
+    ⚠️ Путь Б записи даты «стопа после тейка»: дата берётся из ВРЕМЕНИ
+    СДЕЛКИ, то есть из НАЧАЛА свечи исполнения, а сравнивается на шаге 9
+    с датой ЗАКРЫТИЯ свечи. Пути не согласованы, и это воспроизводится
+    как есть, а не чинится (PROTOTYPE.md §5).
+
+    Окно — то, что шло в момент сделки, или ближайшее в ту же дату
+    (`window_ahead`): при одном окне внутри суток это дословно прежнее
+    «до конца даты», и проверка-образец сходится без перезаписи. Окно
+    через полночь держит стоп до своего конца, а не до полуночи — так решено
+    в 0075, «Следствия».
+    """
+    return replace(
+        state,
+        take_profit_date=in_moscow(at).date(),
+        take_profit_window=window_ahead(at, settings.window, settings.extra_windows),
+    )
+
+
 def _stop_after_take_note(state: EngineState) -> str:
-    """Хвост строки про сработавший тейк: день закрыт для новых входов.
+    """Хвост строки про сработавший тейк: окно закрыто для новых входов.
 
     Пишется только при включённом «стопе после тейка» (`B-109`, попутно):
     при «ждать нового сигнала» и «первый убыток в окне — стоп» строка про
     чужое правило сбивала — владелец счёта читал её как запрет входов.
     """
+    mark = state.take_profit_window
+    if mark is None:
+        return (
+            f". Тейк {state.take_profit_date:%d.%m.%Y} — после последнего окна "
+            "этой даты; по правилу «стоп после тейка» новых входов в эту дату "
+            "больше не будет"
+        )
     return (
-        f". Сегодня ({state.take_profit_date:%d.%m.%Y}) тейк уже был — "
-        "по правилу «стоп после тейка» новых входов в эту дату больше не будет"
+        f". По правилу «стоп после тейка» новых входов до конца {mark.label} "
+        "больше не будет; следующее окно входит снова"
     )
 
 
@@ -2498,7 +2522,7 @@ def _step_close_by_signal(
         orders[-1].reason, key=orders[-1].order_id, intent=intent,
     )
     ahead = _loss_ahead(current, close, settings)
-    mark = settings.window.running_at(closes_at)
+    mark = _window_at(closes_at, settings)
     if ahead is not None and mark is not None:
         state = replace(state, losing_window=mark)
         writer.quiet(*_loss_ahead_words(current, close, *ahead, mark))
@@ -3380,8 +3404,18 @@ def _day_is_closed(
 def _closed_by_take(
     state: EngineState, _orders: list[OrderRequest], closes_at: datetime, settings: EngineSettings
 ) -> bool:
-    """«Стоп после тейка» — сегодня был тейк."""
-    return settings.stop_after_take_profit and state.take_profit_date == _date_of(closes_at)
+    """«Стоп после тейка» — тейк был в этом же окне (решение 0075, п. 6).
+
+    «Это же окно» — та же метка `WindowDay`, как у стопа по убытку: утренний
+    тейк вечернее окно не закрывает. Тейк, известный только датой (принят
+    из дня до запуска, времени сделки нет), закрывает всю дату — как до 0075:
+    угадывать, в каком окне он был, движку не из чего.
+    """
+    if not settings.stop_after_take_profit or state.take_profit_date is None:
+        return False
+    if state.take_profit_window is None:
+        return state.take_profit_date == _date_of(closes_at)
+    return state.take_profit_window == _window_at(closes_at, settings)
 
 
 def _closed_by_one_entry(
@@ -3410,7 +3444,7 @@ def _closed_by_loss(
     """
     return settings.stop_after_loss and (
         state.losing_window is not None
-        and state.losing_window == settings.window.running_at(closes_at)
+        and state.losing_window == _window_at(closes_at, settings)
     )
 
 
@@ -3423,6 +3457,16 @@ def _closed_after_unfilled(
     и выключенный «стоп после тейка» его не снимает.
     """
     return state.entries_closed_date == _date_of(closes_at)
+
+
+def _window_at(at: datetime, settings: EngineSettings) -> WindowDay | None:
+    """Окно, идущее в этот момент: плановое с дополнительным временем (0075).
+
+    Единственное место движка, где спрашивают про окно, — шаг 6, оба стопа
+    и разбор сделки выхода. Без дополнительного времени — дословно
+    `TradingWindow.running_at`.
+    """
+    return window_at(at, settings.window, settings.extra_windows)
 
 
 def _date_of(closes_at: datetime) -> date:
@@ -3524,6 +3568,9 @@ def _stop_after_take(state: EngineState) -> tuple[str, str, str]:
     и запретом не накрыты. Обещать в журнале обратное — значит объяснять
     владельцу счёта то, чего робот не делает.
     """
+    mark = state.take_profit_window
+    if mark is not None:
+        return _stop_after_take_in_window(state, mark)
     if state.position is not None:
         return (
             "stop-after-take-holding",
@@ -3538,6 +3585,29 @@ def _stop_after_take(state: EngineState) -> tuple[str, str, str]:
         "Сделок сегодня больше не будет",
         "Сработало правило «стоп после тейка»: сегодня тейк уже был, "
         "новых входов до конца календарной даты нет",
+    )
+
+
+def _stop_after_take_in_window(state: EngineState, mark: WindowDay) -> tuple[str, str, str]:
+    """Шаг 9: тейк в этом окне уже был — те же два текста, но про окно (0075, п. 6).
+
+    Тексты «сегодня» остаются тейку, известному только датой (принят из дня
+    до запуска): про него «до конца окна» было бы неправдой.
+    """
+    if state.position is not None:
+        return (
+            "stop-after-take-holding",
+            "Новых входов в этом окне больше не будет",
+            "Сработало правило «стоп после тейка»: в этом окне тейк уже был. "
+            f"Открытая позиция ({state.position.side.label.lower()}, объём "
+            f"{_volume(state.position.volume)}) при этом закрывается "
+            f"по обычным правилам — до конца {mark.label} сделка ещё возможна",
+        )
+    return (
+        "stop-after-take",
+        "Сделок в этом окне больше не будет",
+        "Сработало правило «стоп после тейка»: в этом окне тейк уже был, "
+        f"новых входов до конца {mark.label} нет. Следующее окно входит снова",
     )
 
 
@@ -3576,9 +3646,16 @@ def _why_outside(
     if not verdict.trading:
         return verdict.rule.value, verdict.why, None
     moment = in_moscow(closes_at)
+    windows = windows_of_day(moment.date(), settings.window, settings.extra_windows)
+    if len(windows) == 1:
+        said = f"торговое окно {windows[0].label} — это вне окна"
+    else:
+        said = (
+            f"окна этого дня {', '.join(window.label for window in windows)} — "
+            "это вне окон"
+        )
     return "window", (
-        f"Свеча закрылась в {moment:%H:%M}, торговое окно "
-        f"{settings.window.label} — это вне окна"
+        f"Свеча закрылась в {moment:%H:%M}, {said}"
     ), _before_day_off(verdict, moment, settings)
 
 
@@ -3602,11 +3679,16 @@ def _before_day_off(
 
     Окно «весь день» (начало равно концу) сюда не доходит вовсе: `contains`
     для него истинен всегда, и в ветку «вне окна» на торговом дне не попасть.
+
+    С дополнительным временем (решение 0075) «конец окна» — конец
+    **последнего** окна дня: между утренним и вечерним окном завтрашний
+    выходной поводом закрываться не служит, вечер ещё впереди.
     """
     window = settings.window
     if window.whole_day or window.over_midnight or not today.trading:
         return None
-    if minutes_of_day(moment) < minutes_of_day(window.end):
+    last = windows_of_day(today.day, window, settings.extra_windows)[-1]
+    if minutes_of_day(moment) < minutes_of_day(last.end):
         return None
     tomorrow = verdict_of_day(
         today.day + timedelta(days=1),

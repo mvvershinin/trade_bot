@@ -29,6 +29,8 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Protocol
 
+from engine.window import ExtraWindow
+
 # --------------------------------------------------------------------------
 # Перечисления. У каждого — русская подпись: она попадает и в окно, и в журнал.
 # --------------------------------------------------------------------------
@@ -336,7 +338,9 @@ class AfterTakeProfit(enum.Enum):
     @property
     def label(self) -> str:
         return {
-            AfterTakeProfit.STOP_FOR_THE_DAY: "Не входить до конца дня (как сейчас)",
+            # «До конца окна», а не дня: с дополнительным временем стоп
+            # держится до конца текущего окна (решение 0075 п. 6).
+            AfterTakeProfit.STOP_FOR_THE_DAY: "Не входить до конца окна (как сейчас)",
             AfterTakeProfit.WAIT_FOR_SIGNAL: "Ждать нового сигнала средней",
             AfterTakeProfit.WAIT_THEN_STOP_ON_LOSS: (
                 "Ждать нового сигнала, но первый убыток в окне — стоп до конца окна"
@@ -1611,6 +1615,15 @@ class Settings:
     #: Это факт про мир, а не настройка: он приходит из расписания брокера,
     #: не сохраняется в файл настроек и не снимается мышкой (решение 0038).
     calendar: tuple[CalendarDay, ...] = ()
+    #: Дополнительное время сверх планового (решение 0075): «один раз» — на
+    #: свою дату, «повторять по рабочим дням» (`day=None`) — каждый торговый
+    #: день календаря, прошлые тоже: проверка на истории отвечает на тот же
+    #: вопрос, что бой. Пересекающееся и стыкующееся с плановым сливается
+    #: в одно окно — решает движок (`engine.windows_of_day`). Пусто — торгуем
+    #: только в плановое время, как до 25.12.2026; старый файл без поля
+    #: читается этим умолчанием. Правится в окне календаря
+    #: (`ui/calendar_dialog.py`).
+    extra_windows: tuple[ExtraWindow, ...] = ()
     # Ожидания боевого исполнителя (`app/fact.py::LiveLimits`,
     # решение 0066, правило 16). Переводит их одна функция —
     # `app/convert.py::live_limits`; границы — `LIVE_LIMITS_BOUNDS`.
@@ -1705,14 +1718,15 @@ FIELD_CAPTIONS: dict[str, str] = {
     "trailing_start_pct": "Порог включения",
     "trailing_offset_pct": "Отступ",
     "trailing_step_pct": "Шаг подтяжки",
-    "window_start": "Начало окна",
-    "window_end": "Конец окна",
+    "window_start": "Плановое время, начало",
+    "window_end": "Плановое время, конец",
     "close_on_time_end": "В конце окна",
     "time_exit_order": "Заявка на выход по концу окна",
     "time_exit_limit_pct": "Отступ предельной цены",
     "time_exit_wait_bars": "Ждать исполнения",
     "reenter_after_disconnect": "Заходить заново при обрыве связи",
-    "calendar": "Календарь нерабочих дней",
+    "calendar": "Торговые дни",
+    "extra_windows": "Дополнительное время",
     "volume": "Объём сделки",
     "commission_per_side_rub": "Комиссия",
     "slippage_steps": "Проскальзывание, шагов цены",

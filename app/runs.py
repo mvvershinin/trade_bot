@@ -78,7 +78,7 @@ from typing import Any, Final, TextIO, TypeGuard
 from app import convert
 from app.invocation import how_to_fetch
 from backtest import HistoryRun
-from engine import EngineSettings
+from engine import EngineSettings, extra_windows_label
 from market import Candle as MarketCandle
 from market import (
     CandleStore,
@@ -252,8 +252,16 @@ def _block(title: str, values: object, titles: Mapping[str, str]) -> list[str]:
     lines = [title]
     for field in dataclasses.fields(values):
         name = titles.get(field.name, field.name)
-        lines.append(f"{_STEP}{name}: {_text(getattr(values, field.name))}")
+        render = _FIELD_TEXT.get(field.name, _text)
+        lines.append(f"{_STEP}{name}: {render(getattr(values, field.name))}")
     return lines
+
+
+#: Поля, у значения которых нет своей подписи и общее правило `_text`
+#: напечатало бы кортеж Питона. Пустое дополнительное время — «нет», а не «()».
+_FIELD_TEXT: Mapping[str, Callable[[Any], str]] = {
+    "extra_windows": extra_windows_label,
+}
 
 
 #: Подписи полей `engine.EngineSettings`. Единицы измерения стоят **в
@@ -263,6 +271,9 @@ def _block(title: str, values: object, titles: Mapping[str, str]) -> list[str]:
 _ENGINE_TITLES: Mapping[str, str] = {
     "mode": "Режим",
     "window": "Торговое окно",
+    # Дополнительное время (решение 0075) меняет сделки — в снимок обязано
+    # попасть. Перебор его не двигает: оно берётся из настроек как есть.
+    "extra_windows": "Дополнительное время",
     "close_on_time_end": "Закрывать в конце окна",
     "trade_in_weekend": "Торговля в выходные",
     "volume": "Объём, контрактов",
@@ -273,7 +284,7 @@ _ENGINE_TITLES: Mapping[str, str] = {
     "trailing_start_percent": "Скользящий тейк, порог включения, %",
     "trailing_offset_percent": "Скользящий тейк, отступ, %",
     "trailing_step_percent": "Скользящий тейк, шаг подтяжки, %",
-    "stop_after_take_profit": "Стоп на день после тейка",
+    "stop_after_take_profit": "Стоп до конца окна после тейка",
     "stop_after_loss": "Стоп до конца окна после первого убытка",
     # Порога нет в окне настроек (прямые слова владельца счёта 10.09.2026),
     # но в снимок прогона он обязан попасть: он меняет список сделок, и два

@@ -65,6 +65,8 @@ from engine import (
     TradingWindow,
     close_time,
     day_verdict,
+    extra_windows_label,
+    window_at,
 )
 from engine import Mode as EngineMode
 from engine import Side as EngineSide
@@ -474,6 +476,11 @@ _ENGINE_FROM_WINDOW: dict[str, Callable[[Settings, Mode], object]] = {
     "calendar": lambda values, _mode: DayMarks.of(
         (mark.day, mark.trading) for mark in values.calendar
     ),
+    # Дополнительное время (решение 0075): окно отдаёт готовые
+    # `engine.ExtraWindow`, здесь только перекладка в кортеж. Сочетание
+    # с плановым «весь день» или через полночь отвергает сам движок —
+    # словами, при «Применить».
+    "extra_windows": lambda values, _mode: tuple(values.extra_windows),
 }
 
 #: Поля движка, **которых в окне нет вовсе**. Берутся у прежних настроек,
@@ -1563,6 +1570,9 @@ _TOLD_BY_ENGINE: frozenset[str] = frozenset({
     # движок. Своей строки в окне у него нет намеренно — двух строк об одном
     # изменении быть не должно.
     "calendar",
+    # Дополнительное время (0075): строку «Дополнительное время: нет → …»
+    # пишет движок, по той же причине, что у календаря.
+    "extra_windows",
 })
 
 def _told_by_strategy() -> frozenset[str]:
@@ -2267,8 +2277,9 @@ def shades_of(
 ) -> tuple[Shade, ...]:
     """Затенить время, в которое робот молчал.
 
-    Вопрос «внутри ли окна» задаётся **самому движку** — `TradingWindow.contains`
-    и `is_trading_day`, — а не решается здесь заново. Граница окна считается
+    Вопрос «внутри ли окна» задаётся **самому движку** — `window_at` (плановое
+    время с дополнительным, все окна каждого дня, решение 0075) и
+    `day_verdict`, — а не решается здесь заново. Граница окна считается
     по времени закрытия свечи, неравенства строгие; вторая реализация того же
     правила разошлась бы с первой молча, и на графике была бы затенена
     не та половина (ARCHITECTURE.md §6).
@@ -2314,7 +2325,7 @@ def shades_of(
         # `whole_day` стоял выше и оставлял график полностью незатенённым —
         # включая выходные, про которые журнал в тот же момент писал
         # «торговля в выходные выключена».
-        inside = settings.window.contains(closes_at)
+        inside = window_at(closes_at, settings.window, settings.extra_windows) is not None
         verdict = day_verdict(
             closes_at,
             trade_in_weekend=settings.trade_in_weekend,
@@ -2868,9 +2879,11 @@ def no_trades_reason(mode: Mode, values: Settings, run: HistoryRun) -> str:
             f"{_NO_ENTRY_MODES[mode]}. Чтобы увидеть сделки, выберите режим "
             "с входами и прогоните ещё раз."
         )
+    extra = tuple(values.extra_windows)
+    also = f" и дополнительного времени {extra_windows_label(extra)}" if extra else ""
     return (
         "Сделок нет: на отрезке ни один вход не состоялся. "
         "Сигналов могло не быть вовсе, либо они пришлись вне торгового окна "
-        f"{values.window_start:%H:%M}–{values.window_end:%H:%M} МСК или "
+        f"{values.window_start:%H:%M}–{values.window_end:%H:%M} МСК{also} или "
         "были отсеяны фильтром — что именно, в журнале решений прогона."
     )

@@ -46,6 +46,7 @@ from backtest import Costs
 from engine import (
     DayMarks,
     EngineSettings,
+    ExtraWindow,
     Mode,
     PartialCandles,
     Reversal,
@@ -330,6 +331,7 @@ def test_a_setting_added_tomorrow_lands_in_the_snapshot_by_itself() -> None:
 _ANOTHER_ENGINE: dict[str, object] = {
     "mode": Mode.LONG_ONLY,
     "window": TradingWindow(time(9, 0), time(9, 30)),
+    "extra_windows": (ExtraWindow(time(18, 0), time(19, 0)),),
     "close_on_time_end": False,
     "trade_in_weekend": True,
     "volume": 2.0,

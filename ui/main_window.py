@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from engine import TradingWindow
 from ui import backend, window_layout
 from ui.account_bar import AccountBar
 from ui.background import busy_cursor
@@ -940,10 +941,10 @@ class MainWindow(QMainWindow):
         #: он отвлекает, а в меню его ищут и находят. Место оставлено на вырост:
         #: следующая настроечная штука ляжет четвёртым пунктом меню, а не
         #: четвёртой кнопкой панели.
-        self.calendar_action = QAction("Календарь нерабочих дней…", self)
+        self.calendar_action = QAction("Торговые дни и доп. время…", self)
         self.calendar_action.setToolTip(
-            "Дни, в которые робот не работает: ваши отметки и дни, названные "
-            "биржей."
+            "В какие дни робот торгует и дополнительное время на отдельные "
+            "даты: ваши отметки и дни, названные биржей."
         )
         self.calendar_action.triggered.connect(self.open_calendar)
 
@@ -1893,7 +1894,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def open_calendar(self) -> None:
-        """Календарь нерабочих дней. Отметки уезжают движку тем же путём.
+        """Торговые дни и доп. время. Отметки и время уезжают движку тем же путём.
 
         Своего пути до движка у календаря нет намеренно: отметки — часть
         настроек, и уходят они через `apply_settings`, как и всё остальное.
@@ -1905,12 +1906,20 @@ class MainWindow(QMainWindow):
         не сделана (`F-002`). Календарь показывает их видом, который проверен
         сторожами, но список пока пуст.
         """
-        dialog = CalendarDialog(self._settings.calendar, {}, self)
+        settings = self._settings
+        dialog = CalendarDialog(
+            settings.calendar, {}, self,
+            planned=TradingWindow(settings.window_start, settings.window_end),
+            extra=settings.extra_windows,
+        )
+        dialog.set_footer("Изменения вступят в силу после «Готово» — сразу, как и правка настроек.")
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                marks = dialog.marks()
-                if marks != self._settings.calendar:
-                    self._on_settings_changed(self._settings.replace(calendar=marks))
+                changed = settings.replace(
+                    calendar=dialog.marks(), extra_windows=dialog.extra_windows(),
+                )
+                if changed != settings:
+                    self._on_settings_changed(changed)
         finally:
             # Та же причина, что у окна настроек: с родителем-окном диалог
             # пережил бы закрытие и остался в памяти вместе с полями.

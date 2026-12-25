@@ -1,0 +1,199 @@
+/* Терминал — макеты оформления. Общие цвета и элементы управления.
+   Всё здесь переводится в QSS один к одному: сплошные заливки, скругления,
+   рамки, отступы. Ни теней, ни размытия, ни переходов. */
+
+:root {
+  /* палитра со скриншотов */
+  --outer: #0e0e10;        /* фон снаружи окон */
+  --sheet: #252429;        /* лист, панель, тело диалога */
+  --sheet-2: #2c2b31;      /* шапка таблицы, карточка на листе (производный) */
+  --sheet-hover: #323137;  /* наведение на строку и день (производный) */
+  --raised: #3b3a40;       /* циферблат, неактивная плашка, поле, разделитель */
+  --raised-2: #4b4a4f;     /* приглушённая кнопка */
+  --accent: #fe817f;       /* коралловый акцент */
+  --accent-ink: #ff7e7c;   /* текст акцента на тёмном */
+  --accent-ink-2: #f79395;
+  --accent-dim: #50272b;   /* выбранная плашка, выбранная строка */
+  --accent-dark: #662928;  /* тёмная акцентная кнопка */
+  --on-accent: #2a1213;    /* текст на коралловой заливке, 7,25:1 */
+  --on-accent-dark: #ffe2e1; /* текст на #662928, 9,0:1 */
+  --text: #fffeff;         /* 15,3:1 на листе */
+  --text-dim: #b8b5be;     /* 7,6:1 на листе, 5,6:1 на приподнятом */
+  --text-faint: #8f8c96;   /* 4,7:1 на листе — только на листе */
+  --title-bar: #1b1a1f;    /* заголовок окна */
+
+  /* смысловые цвета — не оформление, остаются зелёными и красными */
+  --chart: #19181d;
+  --chart-out: #151418;    /* вне торгового окна */
+  --chart-in: #1e1d23;     /* внутри окна */
+  --grid: #2a292f;
+  --bull: #26a69a;         /* свеча вверх — как сейчас */
+  --bear: #f2364a;         /* свеча вниз — малиновый, H354 S88 L58 */
+  --profit: #3ccf9a;
+  --loss: #ff4f60;         /* убыток текстом, 4,8:1 на листе */
+  --alarm: #b3122a;        /* тревожная плашка, белый текст 6,9:1 */
+  --ema: #64b5f6;
+  --exit: #b0bec5;
+  --reversal: #ce93d8;
+
+  --font: system-ui, "Segoe UI", "Noto Sans", sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--outer);
+  color: var(--text);
+  font: 13px/1.4 var(--font);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select { font: inherit; color: inherit; }
+
+/* ── страница макета (это не программа, а лист с макетами) ─────────── */
+.page { width: 1600px; margin: 0 auto; padding: 36px 48px 64px; }
+.page-head { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 24px;
+  padding-bottom: 22px; border-bottom: 1px solid var(--raised); margin-bottom: 34px; }
+.eyebrow { color: var(--text-faint); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+.page-head h1 { font-size: 30px; font-weight: 600; margin: 6px 0 8px; letter-spacing: -.01em; }
+.page-head h1 b { color: var(--accent-ink); font-weight: 600; }
+.page-head p { margin: 0; color: var(--text-dim); font-size: 15px; max-width: 980px; }
+.variant-nav { display: flex; gap: 6px; }
+.variant-nav a { color: var(--text-dim); text-decoration: none; padding: 7px 14px; border-radius: 6px;
+  background: var(--sheet); font-size: 14px; }
+.variant-nav a.on { background: var(--accent-dim); color: var(--accent-ink); }
+.variant-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.screen { display: grid; grid-template-columns: auto 1fr; gap: 36px; margin-bottom: 56px; align-items: start; }
+.screen.full { grid-template-columns: 1fr; }
+.screen-label { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+.screen-label .n { color: var(--accent-ink); font-weight: 600; font-size: 15px; }
+.screen-label .t { font-size: 17px; font-weight: 600; }
+.screen-label .s { color: var(--text-faint); font-size: 13px; }
+.notes { padding-top: 40px; color: var(--text-dim); font-size: 14px; max-width: 360px; }
+.notes h3 { color: var(--text); font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+.notes ul { margin: 0 0 18px; padding-left: 18px; }
+.notes li { margin-bottom: 6px; }
+.notes .qt { border-left: 2px solid var(--raised); padding-left: 12px; color: var(--text-faint); font-size: 13px; }
+.notes .qt b { color: var(--text-dim); font-weight: 600; }
+
+/* ── окно программы ──────────────────────────────────────────────── */
+.win { background: var(--sheet); border: 1px solid var(--raised); border-radius: 8px; overflow: hidden; }
+.win-title { height: 32px; background: var(--title-bar); display: flex; align-items: center;
+  padding: 0 6px 0 14px; color: var(--text-dim); font-size: 13px; gap: 8px; border-bottom: 1px solid #000; }
+.win-title .grow { flex: 1; }
+.win-title .wbtn { width: 28px; height: 24px; display: grid; place-items: center; border-radius: 4px; color: var(--text-dim); }
+.win-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--raised); background: var(--sheet); }
+.win-foot .left { margin-right: auto; display: flex; align-items: center; gap: 8px; color: var(--text-faint); }
+
+/* кнопки: QPushButton */
+.btn { background: var(--raised-2); color: var(--text); border: 1px solid transparent; border-radius: 6px;
+  padding: 6px 16px; min-height: 30px; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.btn:hover { background: #57565c; }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.btn.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.btn.primary:hover { background: #ff918f; }
+.btn.dark { background: var(--accent-dark); color: var(--on-accent-dark); }
+.btn.dark:hover { background: #73302f; }
+.btn.text { background: transparent; color: var(--accent-ink); font-weight: 600; padding: 6px 10px; }
+.btn.text:hover { background: var(--accent-dim); }
+.btn.quiet { background: transparent; color: var(--text-dim); }
+.btn.quiet:hover { background: var(--raised); color: var(--text); }
+.btn.sm { min-height: 24px; padding: 2px 10px; font-size: 12.5px; }
+.btn.icon { padding: 0; width: 30px; justify-content: center; }
+.btn svg { flex: none; }
+
+/* поле ввода: QLineEdit / QSpinBox / QComboBox */
+.field { background: var(--raised); color: var(--text); border: 1px solid transparent; border-radius: 6px;
+  min-height: 30px; padding: 4px 9px; display: inline-flex; align-items: center; gap: 6px; }
+.field:focus-within, .field.focus { border-color: var(--accent); }
+.field.off { background: var(--sheet-2); color: var(--text-faint); }
+.field input { background: none; border: 0; outline: 0; width: 100%; padding: 0; }
+.field .caret { margin-left: auto; color: var(--text-dim); font-size: 10px; }
+.timefield { width: 98px; }
+.timefield input { width: 46px; font-size: 14px; }
+.timefield .clock { margin-left: auto; color: var(--text-dim); display: grid; place-items: center;
+  width: 22px; height: 22px; border-radius: 4px; cursor: pointer; }
+.timefield .clock:hover { background: var(--raised-2); color: var(--accent-ink); }
+
+/* галочка: QCheckBox::indicator */
+.check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.check .box { width: 17px; height: 17px; border-radius: 4px; background: var(--raised); border: 1px solid #5a5960;
+  display: grid; place-items: center; }
+.check.on .box { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+
+/* вкладки: QTabBar */
+.tabs { display: flex; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--raised); background: var(--sheet); }
+.tab { padding: 9px 13px 8px; color: var(--text-dim); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+.tab.on { color: var(--text); border-bottom-color: var(--accent); }
+
+/* группа: QGroupBox */
+.group { border: 1px solid var(--raised); border-radius: 8px; padding: 18px 16px 8px; position: relative; margin-top: 10px; }
+.group > .gt { position: absolute; top: -10px; left: 12px; background: var(--sheet); padding: 0 6px; color: var(--text); font-weight: 600; }
+.form { display: grid; grid-template-columns: 212px 1fr; column-gap: 14px; row-gap: 4px; align-items: center; }
+.form .lbl { color: var(--text); padding: 6px 0; }
+.form .lbl.off { color: var(--text-faint); }
+.form .hint { grid-column: 1 / -1; color: var(--text-dim); font-size: 12.5px; margin: 0 0 10px; line-height: 1.45; }
+.form .hint.off { color: var(--text-faint); }
+.form .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dash { color: var(--text-faint); }
+
+/* сводка календаря на вкладке настроек */
+.summary { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px; }
+.chip { background: var(--sheet-2); border: 1px solid var(--raised); color: var(--text-dim); border-radius: 12px;
+  padding: 1px 10px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 5px; }
+.chip.acc { border-color: var(--accent-dim); background: var(--accent-dim); color: var(--accent-ink-2); }
+
+/* плашки ЧЧ : ММ — QLineEdit с валидатором, оформление QSS */
+.plaques { display: flex; align-items: center; justify-content: center; gap: 10px; }
+.plaques .colon { font-size: 34px; font-weight: 600; color: var(--text); line-height: 1; padding-bottom: 6px; }
+.plq { width: 84px; height: 66px; border-radius: 10px; border: 0; outline: 0; background: var(--raised); color: var(--text);
+  font-size: 40px; font-weight: 500; text-align: center; caret-color: var(--accent); padding: 0; }
+.plq.on { background: var(--accent-dim); color: var(--accent-ink); }
+.plq:focus-visible { box-shadow: none; outline: 2px solid var(--accent); outline-offset: 2px; }
+.plq.md { width: 64px; height: 58px; font-size: 34px; border-radius: 9px; }
+.plq.sm { width: 58px; height: 46px; font-size: 27px; border-radius: 8px; }
+.plq.bad { outline: 2px solid var(--loss); outline-offset: 2px; }
+.plq-cap { display: flex; justify-content: center; gap: 30px; color: var(--text-faint); font-size: 12px; margin-top: 6px; }
+.plq-cap span { width: 84px; text-align: center; }
+
+/* циферблат: QWidget + QPainter */
+.dial { display: block; margin: 0 auto; cursor: pointer; user-select: none; }
+.dial text { font-family: var(--font); pointer-events: none; }
+
+/* таблица: QTableView */
+.table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.table th { background: var(--sheet-2); color: var(--text-dim); font-weight: 400; padding: 5px 8px; text-align: center;
+  border-right: 1px solid var(--raised); border-bottom: 1px solid var(--raised); line-height: 1.25; }
+.table td { padding: 6px 8px; border-bottom: 1px solid #2e2d33; white-space: nowrap; }
+.table tr:nth-child(even) td { background: #29282e; }
+.table tr.sel td { background: #382226; } /* выделение строки: тёмный коралл, убыток на нём 4,6:1 */
+.table td.num { text-align: right; }
+.profit { color: var(--profit); }
+.loss { color: var(--loss); }
+
+.kbd-hint { color: var(--text-faint); font-size: 12.5px; text-align: center; }
+.icon-btn { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 6px; color: var(--text-dim); cursor: pointer; }
+.icon-btn:hover, .icon-btn.on { background: var(--raised); color: var(--accent-ink); }
+.icon-btn.on { background: var(--accent-dim); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--text-dim); font-size: 12.5px; align-items: center; }
+.legend i { display: inline-block; vertical-align: middle; margin-right: 6px; }
+.status-line { color: var(--text-dim); font-size: 13px; min-height: 20px; }
+.status-line b { color: var(--text); font-weight: 600; }
+.merge-note { display: flex; gap: 8px; align-items: flex-start; color: var(--accent-ink-2); font-size: 12.5px; line-height: 1.4; }
+.merge-note svg { flex: none; margin-top: 1px; }
+.list-row { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; padding: 6px 4px 6px 10px;
+  border-bottom: 1px solid #333238; }
+.list-row:last-child { border-bottom: 0; }
+.list-row .tm { font-size: 14px; font-weight: 600; }
+.list-row .ds { color: var(--text-dim); font-size: 12.5px; }
+.list-row .x { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 5px; color: var(--text-faint); cursor: pointer; }
+.list-row .x:hover { background: var(--accent-dim); color: var(--accent-ink); }
+.section-cap { color: var(--text-faint); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; margin: 0 0 6px; }
+
+/* выбор времени сбоку от циферблата (вариант C) */
+.tp.side { display: grid; grid-template-columns: auto 1fr; column-gap: 26px; row-gap: 12px; align-items: start; }
+.tp.side > .plaques { grid-column: 2; grid-row: 1; justify-content: flex-start; }
+.tp.side > .plq-cap { display: none !important; }
+.tp.side > .dial-holder { grid-column: 1; grid-row: 1 / span 4; margin-top: 0 !important; }
+.tp.side > .extra { grid-column: 2; }

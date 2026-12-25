@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QWidget
 
 import ui.main_window
 import ui.settings_dialog
+from engine.window import ExtraWindow
 from market import redact
 from ui.models import (
     AfterTakeProfit,
@@ -2234,11 +2235,15 @@ SAMPLE = Settings(
     live_trailing_spread_pct=0.25,
     log_directory="/tmp/терминал-логи",
     token_warn_days=21,
-    # ⚠️ Поля календаря в этом окне нет: его правят в своём окне, из меню
-    # «Настройки». Но пронести его через обмен окно обязано — иначе «Применить»
-    # стирало бы отметки, поставленные мышкой, и в журнале это выглядело бы
-    # как снятие календаря владельцем счёта.
+    # ⚠️ Полей календаря и дополнительного времени в этом окне нет: их правят
+    # в окне календаря. Но пронести их через обмен окно обязано — иначе
+    # «Применить» стирало бы отметки и время, поставленные мышкой, и в журнале
+    # это выглядело бы как их снятие владельцем счёта (решение 0075).
     calendar=(CalendarDay(day=date(2026, 6, 12), trading=False),),
+    extra_windows=(
+        ExtraWindow(time(18, 0), time(19, 0)),
+        ExtraWindow(time(14, 0), time(15, 30), date(2026, 12, 28)),
+    ),
 )
 
 

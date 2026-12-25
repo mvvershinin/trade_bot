@@ -158,12 +158,17 @@ from engine.window import (
     DayMarks,
     DayRule,
     DayVerdict,
+    ExtraWindow,
     TradingWindow,
     day_verdict,
+    extra_windows_for,
+    extra_windows_label,
     in_moscow,
     is_trading_day,
     minutes_of_day,
     verdict_of_day,
+    window_at,
+    windows_of_day,
 )
 
 __all__ = [
@@ -173,6 +178,12 @@ __all__ = [
     "in_moscow",
     "is_trading_day",
     "minutes_of_day",
+    # плановое и дополнительное время (решение 0075)
+    "ExtraWindow",
+    "extra_windows_for",
+    "extra_windows_label",
+    "window_at",
+    "windows_of_day",
     # календарь нерабочих дней (решение 0038)
     "DayMarks",
     "DayRule",

@@ -44,9 +44,10 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import fields
+from datetime import date
 from typing import cast
 
-from PySide6.QtCore import QEvent, QRect, QSignalBlocker, Qt, QTime, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QRegularExpressionValidator, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -68,13 +69,15 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QTabWidget,
-    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from engine import TradingWindow
+from engine.window import ExtraWindow, extra_windows_refusal
 from market import warmup_bars
 from ui.algorithm_dialog import AlgorithmDialog
+from ui.calendar_dialog import CalendarDialog
 from ui.confirm_changes import confirm_changes
 from ui.formatting import headline
 from ui.models import (
@@ -90,6 +93,7 @@ from ui.models import (
     AfterTakeProfit,
     AlgorithmOption,
     AverageKind,
+    CalendarDay,
     ContractNotice,
     MinuteBarLimit,
     MinutePriceOrder,
@@ -97,8 +101,9 @@ from ui.models import (
     Settings,
     TimeExitKind,
 )
+from ui.theme import Shades, resize_within_screen, shades
 from ui.theme import current as current_theme
-from ui.theme import resize_within_screen
+from ui.time_dial import TimeField, glyph
 from ui.wheel_guard import guard_wheel
 
 #: Что стоит в поле шага цены, пока биржа его не сообщила. Не «не задан»:
@@ -202,9 +207,10 @@ _TAB_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 #: не совпадают (`take_profit_pct` показывается полем `take_profit`). Пустая
 #: строка означает, что своего виджета у настройки нет вовсе, и таких две:
 #:
-#: * `calendar` правится в отдельном окне из меню «Настройки», а здесь только
-#:   переносится через обмен. На вкладке про него стоит строка-указатель —
-#:   она и названа третьим столбцом, иначе «поле есть, а найти негде»;
+#: * `calendar` правится в окне календаря (кнопка «Дни и доп. время…»
+#:   у планового времени и меню «Настройки»), а здесь переносится через обмен.
+#:   На вкладке его видно сводкой — она и названа третьим столбцом, иначе
+#:   «поле есть, а найти негде». Так же и `extra_windows` (решение 0075);
 #: * `ruble_per_point_source` — не поле ввода, а происхождение соседнего
 #:   числа; показывается строкой `point_note` под ним.
 #:
@@ -244,7 +250,10 @@ PLACEMENT: tuple[tuple[str, str, str], ...] = (
     ("time_exit_order", "Торговое окно", "time_exit_order"),
     ("time_exit_limit_pct", "Торговое окно", "time_exit_limit"),
     ("time_exit_wait_bars", "Торговое окно", "time_exit_wait_bars"),
-    ("calendar", "Торговое окно", "calendar_note"),
+    # Отметки дней правятся в окне календаря (кнопка «Дни и доп. время…»
+    # и меню «Настройки»); на вкладке их видно сводкой под плановым временем.
+    ("calendar", "Торговое окно", "calendar_summary"),
+    ("extra_windows", "Торговое окно", "calendar_summary"),
     ("volume", "Деньги", "volume"),
     # ПРЕДОХРАНИТЕЛЬ ВЫКЛЮЧЕН НА ЭТАПЕ (D-113)
     # ("volume_cap_enabled", "Деньги", "volume_cap_enabled"),
@@ -690,6 +699,57 @@ def _steps(count: float) -> str:
     return _agree(count, "шаг", "шага", "шагов")
 
 
+#: Сколько дат и повторяющихся окон сводка календаря называет поимённо —
+#: дальше «и ещё N»: сводка в две строки, а не список на полвкладки.
+SUMMARY_DATES = 4
+SUMMARY_REPEATS = 3
+
+
+def _dates(days: Sequence[date]) -> str:
+    """«11.12, 30.12 и ещё 3» — даты сводки."""
+    shown = ", ".join(f"{day:%d.%m}" for day in sorted(days)[:SUMMARY_DATES])
+    rest = len(days) - SUMMARY_DATES
+    return f"{shown} и ещё {rest}" if rest > 0 else shown
+
+
+def _summary_chips(
+    calendar: Sequence[CalendarDay], extra: Sequence[ExtraWindow],
+) -> tuple[list[str], list[str]]:
+    """Слова сводки календаря: дни — первой строкой, дополнительное время — второй.
+
+    «пн–пт» — обычное правило, как его применяет движок при выключенной
+    торговле в выходные (`ui/calendar_dialog.py::usual_day`); отметки —
+    отклонения от него.
+    """
+    days = ["✓ пн–пт"]
+    for caption, trading in (("снято вами", False), ("добавлено вами", True)):
+        chosen = [mark.day for mark in calendar if mark.trading is trading]
+        if chosen:
+            days.append(f"{caption}: {_dates(chosen)}")
+    repeats = [one for one in extra if one.day is None]
+    once = [one for one in extra if one.day is not None]
+    times = [f"↻ {one.label}" for one in repeats[:SUMMARY_REPEATS]]
+    if len(repeats) > SUMMARY_REPEATS:
+        times.append(f"↻ и ещё {len(repeats) - SUMMARY_REPEATS}")
+    if once:
+        times.append(f"＋ на даты: {len(once)}")
+    return days, times
+
+
+def _chip(text: str, look: Shades, *, accent: bool) -> QLabel:
+    """Плашка сводки: обычная — для дней, акцентная — для дополнительного времени."""
+    label = QLabel(text)
+    fill, ink, edge = (
+        (look.accent_soft, look.accent, look.accent_soft) if accent
+        else (look.hover, look.dim, look.raised)
+    )
+    label.setStyleSheet(
+        f"background: {fill.name()}; color: {ink.name()}; border: 1px solid {edge.name()};"
+        " border-radius: 11px; padding: 1px 9px;"
+    )
+    return label
+
+
 def _hint(text: str) -> QLabel:
     """Подсказка под полем: приглушённым цветом, с переносом строк.
 
@@ -891,6 +951,8 @@ class SettingsDialog(QDialog):
             # ПРЕДОХРАНИТЕЛЬ ВЫКЛЮЧЕН НА ЭТАПЕ (D-113)
             # self._sync_volume_cap()
             self._sync_guards()
+            # Плашки сводки календаря красятся оттенками палитры при сборке.
+            self._show_calendar_summary()
         super().changeEvent(event)
 
     # ------------------------------------------------------------------ поля
@@ -1122,16 +1184,38 @@ class SettingsDialog(QDialog):
         self.costs_note = _alert()
 
     def _build_time_fields(self) -> None:
-        """Торговое окно и календарь нерабочих дней.
+        """Плановое время, торговые дни и дополнительное время (решение 0075).
 
         Отдельно от полей объёма и предохранителей, а не одним куском:
         это разные вкладки окна, и общий строитель означал бы, что правка
         одной вкладки читается вперемешку с правкой другой.
         """
-        self.window_start = QTimeEdit()
-        self.window_start.setDisplayFormat("HH:mm")
-        self.window_end = QTimeEdit()
-        self.window_end.setDisplayFormat("HH:mm")
+        # «Начало окна» и «Конец окна» — одна строка «Плановое время».
+        # Ключи настроек прежние (`window_start`/`window_end`), меняется
+        # подпись. Поле печатается с клавиатуры, значок часов открывает
+        # циферблат (`ui/time_dial.py`).
+        self.window_start = TimeField("Плановое время — начало")
+        self.window_end = TimeField("Плановое время — конец")
+        for field in (self.window_start, self.window_end):
+            field.problem_changed.connect(self._sync_window_time)
+            field.time_changed.connect(self._show_calendar_summary)
+        self.window_time_note = _alert()
+        self.calendar_button = QPushButton("Дни и доп. время…")
+        self.calendar_button.setToolTip(
+            "Календарь: в какие дни торговать и дополнительное время на отдельные даты"
+        )
+        self.calendar_button.setIcon(glyph("calendar", shades(self.palette()).dim))
+        self.calendar_button.clicked.connect(self._open_calendar)
+        # Отметки дней и дополнительное время своих полей на вкладке не имеют:
+        # правятся в окне календаря, а здесь переносятся через обмен. Сводка —
+        # чтобы не открывать календарь ради проверки (макет A, экран 1).
+        self._calendar: tuple[CalendarDay, ...] = ()
+        self._extra_windows: tuple[ExtraWindow, ...] = ()
+        self.calendar_summary = QWidget()
+        self._summary_rows = QVBoxLayout(self.calendar_summary)
+        self._summary_rows.setContentsMargins(0, 0, 0, 0)
+        self._summary_rows.setSpacing(4)
+        self.extra_note = _alert()
 
         # ⚠️ Умолчание «включено» — то же, что у движка, и на нём стоит сверка
         # с прототипом. Снятая галочка убирает верхнюю границу времени жизни
@@ -1156,18 +1240,6 @@ class SettingsDialog(QDialog):
         # человек видит это и там, где шаг показан, и там, где он нужен.
         self.step_note = _alert()
 
-        # Календарь нерабочих дней своего поля здесь не имеет: его правят
-        # в отдельном окне из меню «Настройки». Но указатель на вкладке
-        # обязателен — настройка, которую негде найти, для владельца счёта
-        # не существует, а отметки в ней меняют список сделок и на истории.
-        self.calendar_note = _hint(
-            "Свои нерабочие дни — отпуск, выборы, дурное предчувствие — "
-            "отмечаются в отдельном окне: меню «Настройки» → «Календарь "
-            "нерабочих дней…». Отметки действуют и на истории, поэтому "
-            "проверка на истории отвечает на тот же вопрос, что и бой. "
-            "Дни, объявленные нерабочими самой биржей, сюда не попадают "
-            "никогда: это факт про мир, а не настройка."
-        )
 
     def _build_live_fields(self) -> None:
         """Числа боевого исполнителя: отступ цены, пять целых, пауза и список пауз.
@@ -1550,8 +1622,9 @@ class SettingsDialog(QDialog):
              "«В той же свече» быстрее, но цифр по нему пока нет: они появятся "
              "после проверки на истории."),
             ("После сработавшего тейка", self.after_take_profit,
-             "Что делать остаток дня, когда прибыль уже зафиксирована. «Не входить» — "
-             "как сейчас. «Ждать нового сигнала» — входить по следующему сигналу "
+             "Что делать до конца окна, когда прибыль уже зафиксирована. «Не входить» — "
+             "как сейчас, до конца текущего окна: следующее окно (дополнительное "
+             "время) начинается заново. «Ждать нового сигнала» — входить по следующему сигналу "
              "средней. «Ждать нового сигнала, но первый убыток — стоп» — то же, "
              "но первая в окне сделка, закрытая в убыток с учётом комиссии, "
              "запрещает новые входы до конца окна, а при перевороте «в той же "
@@ -1674,22 +1747,42 @@ class SettingsDialog(QDialog):
             layout.addRow(self.costs_note)
         return box
 
+    def _planned_row(self) -> QWidget:
+        """«с [09:30] по [11:30]  [Дни и доп. время…]» — одна строка формы."""
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(QLabel("с"))
+        layout.addWidget(self.window_start)
+        layout.addWidget(QLabel("по"))
+        layout.addWidget(self.window_end)
+        layout.addSpacing(10)
+        layout.addWidget(self.calendar_button)
+        layout.addStretch(1)
+        return row
+
     def _time_group(self) -> QGroupBox:
+        planned = self._planned_row()
         box = self._group("Время работы (московское)", [
-            ("Начало окна", self.window_start,
-             "С какого времени робот может открывать позиции. Время московское, "
-             "даже если компьютер стоит в другом поясе."),
-            ("Конец окна", self.window_end,
-             "До какого времени. Граница считается по времени закрытия свечи "
-             "и в окно не входит: свеча, закрывшаяся ровно в конце окна, "
-             "сигналом уже не считается."),
+            ("Плановое время", planned,
+             "С какого и до какого времени робот может открывать позиции "
+             "в обычный торговый день. Время московское, даже если компьютер "
+             "стоит в другом поясе. Граница считается по времени закрытия свечи "
+             "и в окно не входит: свеча, закрывшаяся ровно в конце, сигналом уже "
+             "не считается. Время печатается с клавиатуры («1800» — это 18:00), "
+             "значок часов открывает циферблат. В какие дни торговать "
+             "и дополнительное время на отдельные даты — в календаре, кнопка "
+             "«Дни и доп. время…»; отметки и время действуют и на истории."),
             ("В конце окна", self.close_on_time_end,
              "Галочка стоит — позиция закрывается по времени, что бы ни было "
-             "на графике. Галочка снята — держим до сигнала средней, тейка или "
-             "переворота, и позиция может остаться открытой на ночь и на "
-             "выходные. ⚠️ Все замеры проекта и сверка с вашим нынешним "
-             "роботом сделаны с поставленной галочкой. При заявке «с предельной "
-             "ценой» ниже галочка не действует: позиция закрывается всегда."),
+             "на графике. Дополнительное время — отдельное окно: позиция "
+             "закрывается в конце каждого окна, а не только последнего за день. "
+             "Пересекающиеся и стыкующиеся окна считаются одним. Галочка снята — "
+             "держим до сигнала средней, тейка или переворота, и позиция может "
+             "остаться открытой на ночь и на выходные. ⚠️ Все замеры проекта "
+             "и сверка с вашим нынешним роботом сделаны с поставленной галочкой. "
+             "При заявке «с предельной ценой» ниже галочка не действует: "
+             "позиция закрывается всегда."),
             ("Заявка на выход по концу окна", self.time_exit_order,
              "Какой заявкой робот закрывает позицию по концу окна и перед "
              "нерабочим днём. «По рынку» — по любой цене, сразу; так работает "
@@ -1734,7 +1827,15 @@ class SettingsDialog(QDialog):
             # и человек видит погасшие кнопки без причины (снимок 04.10).
             row = cast("tuple[int, object]", layout.getWidgetPosition(self.time_exit_order))
             layout.insertRow(row[0] + 1, self.time_exit_note)
-            layout.addRow(self.calendar_note)
+            # Под строкой планового времени — сводка календаря в столбце полей
+            # (макет A), отказ ввода времени и строка про несочетаемое.
+            # Подпись у сводки пустая: своей подписи поле не имеет.
+            layout.insertRow(1, QLabel(""), self.calendar_summary)
+            layout.insertRow(2, self.window_time_note)
+            layout.insertRow(3, self.extra_note)
+        # Подсказка строки — и самим полям времени: наведение на поле объясняет его.
+        for field in (self.window_start, self.window_end):
+            field.set_hint(planned.toolTip())
         return box
 
     def _live_group(self) -> QGroupBox:
@@ -2030,6 +2131,29 @@ class SettingsDialog(QDialog):
         self.unused_note.setVisible(bool(captions))
 
     @staticmethod
+    def _form_row(widget: QWidget) -> tuple[QFormLayout, QWidget] | None:
+        """Форма и строка, в которой стоит поле: само поле или строка вокруг него.
+
+        «Плановое время» — одна строка на два поля (решение 0075): отказ про
+        начало окна обязан встать под этой строкой и назвать её, а не
+        потеряться оттого, что поле лежит не прямо в форме.
+        """
+        holder: QWidget | None = widget
+        while holder is not None:
+            parent = holder.parentWidget()
+            form = parent.layout() if parent is not None else None
+            if isinstance(form, QFormLayout):
+                return form, holder
+            holder = parent
+        return None
+
+    def _row_caption(self, widget: QWidget) -> str:
+        """Подпись строки формы, в которой стоит поле, — и для составной строки."""
+        place = self._form_row(widget)
+        label = place[0].labelForField(place[1]) if place is not None else None
+        return label.text() if isinstance(label, QLabel) else ""
+
+    @staticmethod
     def _caption_of(widget: QWidget) -> str:
         """Подпись поля так, как её видит человек, — из строки формы."""
         parent = widget.parentWidget()
@@ -2070,17 +2194,22 @@ class SettingsDialog(QDialog):
         if found is not None:
             return found
         widget = self._widget_of(field)
-        parent = widget.parentWidget() if widget is not None else None
-        form = parent.layout() if parent is not None else None
-        if widget is None or not isinstance(form, QFormLayout):
+        place = self._form_row(widget) if widget is not None else None
+        if place is None:
             return None
+        form, holder = place
         # Строка поля ищется обходом, а не `getWidgetPosition`: у той в PySide6
         # объявлен возврат `object`, и распаковка его — подавление типов.
         row = next(
-            index for index in range(form.rowCount())
-            if (item := form.itemAt(index, QFormLayout.ItemRole.FieldRole)) is not None
-            and item.widget() is widget
+            (
+                index for index in range(form.rowCount())
+                if (item := form.itemAt(index, QFormLayout.ItemRole.FieldRole)) is not None
+                and item.widget() is holder
+            ),
+            None,
         )
+        if row is None:
+            return None
         label = _alert("") if kind == "refusal" else _hint("")
         label.setVisible(False)
         form.insertRow(row + 1, label)
@@ -2148,7 +2277,7 @@ class SettingsDialog(QDialog):
         self._refused = True
         self._applied = kept
         widget = self._widget_of(field) if field else None
-        caption = self._caption_of(widget) if widget is not None else ""
+        caption = self._row_caption(widget) if widget is not None else ""
         where = next((tab for name, tab, _attr in PLACEMENT if name == field), "")
         # Одной строкой — что поменять (B-101, владелец 13.11.2026: абзац
         # с кодом решения не прочитан). Почему — в подсказке, наведением.
@@ -2310,7 +2439,8 @@ class SettingsDialog(QDialog):
             self.trailing_start, self.trailing_offset, self.trailing_step,
             self.reenter_after_disconnect,
             # «Торговое окно»
-            self.window_start, self.window_end, self.close_on_time_end,
+            self.window_start, self.window_end, self.calendar_button,
+            self.close_on_time_end,
             self.time_exit_order, self.time_exit_limit,
             self.time_exit_wait_bars,
             # «Деньги»
@@ -2391,12 +2521,11 @@ class SettingsDialog(QDialog):
         self.ruble_per_point.setValue(settings.ruble_per_point)
         del blocker_point
         self._point_source = settings.ruble_per_point_source
-        # ⚠️ Календарь нерабочих дней в этом окне не показывается: его открывают
-        # из меню «Настройки» (`ui/calendar_dialog.py`). Но пронести его через
-        # обмен обязательно — `values()` собирает `Settings` целиком, и поле,
-        # здесь забытое, обнулялось бы при каждом «Применить». Ровно так жили
-        # «закрывать в конце окна» и фильтр против пилы.
+        # ⚠️ Отметки дней и доп. время правятся в окне календаря, но через обмен
+        # проносятся обязательно: забытое здесь обнулялось бы при каждом
+        # «Применить» — так жили «закрывать в конце окна» и фильтр против пилы.
         self._calendar = settings.calendar
+        self._extra_windows = settings.extra_windows
         self.slippage_steps.setValue(settings.slippage_steps)
         self.time_exit_limit.setValue(settings.time_exit_limit_pct)
         self.time_exit_wait_bars.setValue(settings.time_exit_wait_bars)
@@ -2406,8 +2535,10 @@ class SettingsDialog(QDialog):
             _pauses_text(settings.live_reconnect_pauses_sec)
         )
         self.log_directory.setText(settings.log_directory)
-        self.window_start.setTime(QTime(settings.window_start.hour, settings.window_start.minute))
-        self.window_end.setTime(QTime(settings.window_end.hour, settings.window_end.minute))
+        self.window_start.setTime(settings.window_start)
+        self.window_end.setTime(settings.window_end)
+        self._sync_window_time()
+        self._show_calendar_summary()
         self._show_volume_and_guards(settings)
         self._sync_take()
         self._sync_commission()
@@ -2523,8 +2654,8 @@ class SettingsDialog(QDialog):
             # Как стоит, и при неподвижной цели тоже: погашенная галочка
             # не читается, но выбор владельца счёта не теряется.
             reenter_after_disconnect=self.reenter_after_disconnect.isChecked(),
-            window_start=self.window_start.time().toPython(),
-            window_end=self.window_end.time().toPython(),
+            window_start=self.window_start.value(),
+            window_end=self.window_end.value(),
             close_on_time_end=self.close_on_time_end.isChecked(),
             time_exit_limit_pct=self.time_exit_limit.value(),
             time_exit_wait_bars=self.time_exit_wait_bars.value(),
@@ -2535,8 +2666,10 @@ class SettingsDialog(QDialog):
             # счёта тронул поле. Иначе окно продолжало бы утверждать
             # «подсказано биржей» под числом, которого биржа не называла.
             ruble_per_point_source=self._point_source,
-            # Календарь окно не правит, а переносит: правится он в своём окне.
+            # Календарь и доп. время окно не правит, а переносит: правятся
+            # они в окне календаря (см. `set_values`).
             calendar=self._calendar,
+            extra_windows=self._extra_windows,
             slippage_steps=self.slippage_steps.value(),
             live_reconnect_pauses_sec=_pauses_of(self.live_reconnect_pauses_sec.text()),
             log_directory=self.log_directory.text().strip(),
@@ -2779,7 +2912,10 @@ class SettingsDialog(QDialog):
         # Первая непройденная проверка — и запрет, и подсказка серой кнопки:
         # погасшая «ОК» без слова «почему» выглядит сломанной (находка
         # 04.10.2026 — причина стояла под полем, уехавшим под прокрутку).
-        reason = self.take_error() or self.costs_error() or self.live_error()
+        reason = (
+            self.take_error() or self.costs_error() or self.live_error()
+            or self.time_error()
+        )
         hint = f"Недоступно: {reason}" if reason else ""
         for standard in (
             QDialogButtonBox.StandardButton.Ok,
@@ -2908,6 +3044,74 @@ class SettingsDialog(QDialog):
         if not limit or self.price_step.value() > 0:
             return ""
         return f"{STEP_WAIT} — пока выход по концу окна идёт по рынку."
+
+    def time_error(self) -> str:
+        """Почему плановое время не принимается. Пусто — принимается.
+
+        Набранное «25:00» поле не подменяет прежним молча: кнопки гаснут,
+        причина — строкой под плановым временем и в подсказке серой кнопки.
+        """
+        for caption, field in (("начало", self.window_start), ("конец", self.window_end)):
+            if field.problem():
+                return f"плановое время, {caption}: {field.problem()}"
+        return ""
+
+    def _sync_window_time(self, *_: object) -> None:
+        """Строка под плановым временем и кнопки — по набранному в полях."""
+        trouble = self.time_error()
+        self.window_time_note.setText(f"⚠️ {trouble[:1].upper()}{trouble[1:]}." if trouble else "")
+        self.window_time_note.setVisible(bool(trouble))
+        self._sync_buttons()
+
+    def _planned_now(self) -> TradingWindow:
+        """Плановое время так, как оно стоит в полях сейчас, — для календаря."""
+        return TradingWindow(self.window_start.value(), self.window_end.value())
+
+    def _open_calendar(self) -> None:
+        """«Дни и доп. время…»: календарь правит отметки и время **этого окна**.
+
+        В силу правка вступает с «ОК» или «Применить» здесь, как любая другая:
+        второй путь до движка означал бы второе место, где меняются настройки.
+        """
+        dialog = CalendarDialog(
+            self._calendar, {}, self, planned=self._planned_now(), extra=self._extra_windows,
+        )
+        dialog.set_footer("Изменения вступят в силу после «ОК» или «Применить» в окне настроек.")
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._calendar = dialog.marks()
+                self._extra_windows = dialog.extra_windows()
+                self._show_calendar_summary()
+        finally:
+            dialog.deleteLater()
+
+    def _show_calendar_summary(self, *_: object) -> None:
+        """Сводка под плановым временем: что лежит в календаре, без его открытия."""
+        while self._summary_rows.count():
+            item = self._summary_rows.takeAt(0)
+            row = item.layout() if item is not None else None
+            while row is not None and row.count():
+                taken = row.takeAt(0)
+                gone = taken.widget() if taken is not None else None
+                if gone is not None:
+                    gone.hide()  # удаление отложено — до него плашка висела бы поверх
+                    gone.deleteLater()
+        days, extra = _summary_chips(self._calendar, self._extra_windows)
+        look = shades(self.palette())
+        for chips, accent in ((days, False), (extra, True)):
+            if not chips:
+                continue
+            line = QHBoxLayout()
+            line.setSpacing(6)
+            for text in chips:
+                line.addWidget(_chip(text, look, accent=accent))
+            line.addStretch(1)
+            self._summary_rows.addLayout(line)
+        # Сочетается ли доп. время с плановым — отвечает движок, этими же
+        # словами он откажет при «Применить» (решение 0075, «Следствия»).
+        refusal = extra_windows_refusal(self._planned_now(), self._extra_windows)
+        self.extra_note.setText(f"⚠️ {refusal}." if refusal else "")
+        self.extra_note.setVisible(bool(refusal))
 
     def _sync_window_close(self, *_: object) -> None:
         """Строки про выход по концу окна: форма заявки, её числа, галочка.

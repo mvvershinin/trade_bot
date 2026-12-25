@@ -60,7 +60,7 @@ from backtest.execution import Costs
 from backtest.history import Deal, deal_results, replay, summarise
 from backtest.overfitting import Shape
 from backtest.split import Period
-from engine import EngineSettings, Mode, Reversal, TradingWindow, in_moscow
+from engine import EngineSettings, Mode, Reversal, TradingWindow, extra_windows_for, in_moscow
 from strategies import MaReverseAlwaysSettings, registry
 
 if TYPE_CHECKING:
@@ -353,7 +353,12 @@ def _window_points(ground: Ground) -> tuple[Point, ...]:
     пятнадцати минутам, 55 минут не кратны получасу. Оно добавлено отдельной
     строкой, иначе таблица сравнивала бы варианты между собой, но не с тем,
     что стоит в программе сегодня.
+
+    Дополнительное время (решение 0075) перебор **не двигает**: оно берётся
+    из основы как есть и пишется в снимок. Точке «весь день» оно не нужно
+    и снимается (`extra_windows_for`).
     """
+    whole = TradingWindow(time(0, 0), time(0, 0))
     points = [
         Point(
             label=f"{start:%H:%M}–{_end_of(start, span):%H:%M}",
@@ -370,7 +375,10 @@ def _window_points(ground: Ground) -> tuple[Point, ...]:
     ]
     points.append(Point(
         label="весь торговый день",
-        engine=replace(ground.engine, window=TradingWindow(time(0, 0), time(0, 0))),
+        engine=replace(
+            ground.engine, window=whole,
+            extra_windows=extra_windows_for(whole, ground.engine.extra_windows),
+        ),
         strategy=ground.strategy,
     ))
     points.append(Point(
@@ -488,6 +496,7 @@ def full_cross(ground: Ground) -> tuple[Point, ...]:
             engine=replace(
                 ground.engine, window=window, take_profit=True, take_profit_percent=take,
                 reversal=reversal, stop_after_take_profit=stop, stop_after_loss=False,
+                extra_windows=extra_windows_for(window, ground.engine.extra_windows),
             ),
             strategy=replace(ground.strategy, period=period),
             axes=(("period", float(period)), ("take", take)),

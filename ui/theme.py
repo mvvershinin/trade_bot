@@ -319,3 +319,69 @@ def is_dark(palette: QPalette | None = None) -> bool:
 def current(palette: QPalette | None = None) -> Theme:
     """Тема под текущую системную. Вызывается при старте и при смене темы на ходу."""
     return DARK if is_dark(palette) else LIGHT
+
+
+def blend(first: QColor, second: QColor, share: float) -> QColor:
+    """Цвет между двумя: `share` второго, остальное — первого. Без прозрачности."""
+    keep = 1.0 - share
+    return QColor.fromRgbF(
+        first.redF() * keep + second.redF() * share,
+        first.greenF() * keep + second.greenF() * share,
+        first.blueF() * keep + second.blueF() * share,
+    )
+
+
+#: Доли, на которые оттенки оформления отходят от фона окна к тексту
+#: или к акценту. Числа, а не цвета: палитра меняется (решение 0075 п. 7),
+#: а соотношения остаются — поднятая плашка светлее листа в тёмной теме
+#: и темнее в светлой сама собой.
+RAISED_SHARE = 0.12
+HOVER_SHARE = 0.06
+EDGE_SHARE = 0.30
+DIM_SHARE = 0.72
+ACCENT_SOFT_SHARE = 0.28
+
+
+@dataclass(frozen=True, slots=True)
+class Shades:
+    """Оттенки оформления, выведенные из палитры окна, а не заданные числом.
+
+    Для своих рисованных виджетов — циферблата и месяца календаря
+    (`ui/time_dial.py`, `ui/calendar_dialog.py`). Акцент — роль `Highlight`:
+    новая палитра (решение 0075 п. 7) приедет установкой палитры
+    приложения, и эти виджеты подхватят её без единой правки.
+    """
+
+    sheet: QColor        # лист окна
+    raised: QColor       # плашка, циферблат, кольцо дня
+    hover: QColor        # день под мышью
+    edge: QColor         # рамка «сегодня»
+    text: QColor
+    dim: QColor          # приглушённый текст, дуга планового времени
+    faint: QColor        # «не торгуем», подписи
+    accent: QColor       # выбранное, дополнительное время
+    on_accent: QColor    # надпись на акценте
+    accent_soft: QColor  # выбранная плашка, метка «по рабочим дням»
+
+
+def shades(palette: QPalette) -> Shades:
+    """Оттенки под эту палитру. Зовётся при каждой отрисовке — смена темы на ходу."""
+    sheet = palette.color(QPalette.ColorRole.Window)
+    text = palette.color(QPalette.ColorRole.WindowText)
+    accent = palette.color(QPalette.ColorRole.Highlight)
+    # Текст-подсказка бывает полупрозрачным (системная светлая палитра):
+    # он накладывается на лист здесь же, чтобы рисовать сплошным цветом.
+    placeholder = palette.color(QPalette.ColorRole.PlaceholderText)
+    faint = blend(sheet, placeholder, placeholder.alphaF())
+    return Shades(
+        sheet=sheet,
+        raised=blend(sheet, text, RAISED_SHARE),
+        hover=blend(sheet, text, HOVER_SHARE),
+        edge=blend(sheet, text, EDGE_SHARE),
+        text=text,
+        dim=blend(sheet, text, DIM_SHARE),
+        faint=faint,
+        accent=accent,
+        on_accent=palette.color(QPalette.ColorRole.HighlightedText),
+        accent_soft=blend(sheet, accent, ACCENT_SOFT_SHARE),
+    )

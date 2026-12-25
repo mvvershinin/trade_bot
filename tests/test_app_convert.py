@@ -425,6 +425,8 @@ def test_every_engine_field_has_a_source() -> None:
         "price_step",
         # «Заходить заново при обрыве связи» (решение 0067, Р-10 п. 9).
         "hold_after_unfilled_level",
+        # Дополнительное время (решение 0075): окно отдаёт готовые окна.
+        "extra_windows",
     }
     from_the_previous = {
         "close_on_time_end", "trade_in_weekend", "partial_candles",

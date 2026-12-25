@@ -30,6 +30,7 @@ from app import convert
 from app.port import NO_GUARDS, HistoryPort, _Frame
 from backtest import BREATHE_EVERY, Deal, HistoryRun
 from engine import ExitReason, Side
+from engine.window import ExtraWindow
 from market import (
     MSK,
     Candle,
@@ -770,6 +771,9 @@ def _another_of_the_same_type(field: str, expected_value):
         return expected_value + 1
     if isinstance(expected_value, float):
         return expected_value + 0.25
+    if isinstance(expected_value, tuple) and field == "extra_windows":
+        # Дополнительное время (решение 0075): пусто → одно окно по рабочим дням.
+        return (ExtraWindow(time(18, 0), time(19, 0)),)
     if isinstance(expected_value, tuple):
         # Календарь нерабочих дней: пустой набор → один помеченный день.
         # Дата постоянная намеренно: «другое значение» обязано быть одним и тем

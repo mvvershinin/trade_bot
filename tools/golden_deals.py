@@ -142,6 +142,9 @@ FIXED_VALUES: dict[str, Any] = {
     "close_wait_bars": 3,
     "calendar": NO_MARKS,
     "exchange_days": NO_MARKS,
+    # Решение 0075: без дополнительного времени окно одно — плановое,
+    # и образец обязан сойтись без перезаписи.
+    "extra_windows": (),
     "time_exit_order": TimeExitOrder.LIMIT,
     # Решение 0067: предел выхода по концу окна — процент, умолчание владельца.
     "time_exit_limit_percent": 2.0,

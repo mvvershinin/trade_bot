@@ -177,7 +177,7 @@ KNOWN_RUFF_FINDINGS: Final[int] = 523
 #: подставка перестала быть «не исполнителем» для `mypy`: −8 в
 #: `tests/test_engine_runner.py`, −27 в `tests/test_engine_take_profit.py`.
 #: Ни одной находки не подавлено. Возврат предохранителей — к 154.
-KNOWN_MYPY_FINDINGS: Final[int] = 149
+KNOWN_MYPY_FINDINGS: Final[int] = 148
 
 
 def _tool_is_installed(module: str) -> bool:

@@ -1109,7 +1109,7 @@ def test_every_settings_menu_item_ends_with_an_ellipsis(window) -> None:
     """
     items = _items(window, "Настройки")
     assert items[:3] == [
-        "Параметры робота…", "Календарь нерабочих дней…", "Шаблоны настроек…",
+        "Параметры робота…", "Торговые дни и доп. время…", "Шаблоны настроек…",
     ]
     assert all(item.endswith("…") for item in items), (
         f"пункт меню «Настройки» без многоточия обещает действие, а не окно: {items}"

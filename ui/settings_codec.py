@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from datetime import date, time
 from typing import Final
 
+from engine.window import ExtraWindow
 from ui.models import (
     FIELD_CAPTIONS,
     LIVE_LIMITS_BOUNDS,
@@ -186,6 +187,67 @@ def _dump_calendar(value: object) -> object:
     }
 
 
+#: Ключи одной записи дополнительного времени в файле — ровно эти три.
+_EXTRA_KEYS: Final[frozenset[str]] = frozenset({"start", "end", "day"})
+_EXTRA_SAMPLE: Final[str] = '{"start": "18:00", "end": "19:00", "day": null}'
+
+
+def _as_extra_window(raw: object) -> ExtraWindow:
+    """Одна запись: `{"start": "18:00", "end": "19:00", "day": "2026-12-28" | null}`.
+
+    ⚠️ Ключи — ровно три, лишний или недостающий — отказ. Опечатка «dya»
+    вместо «day» иначе превратила бы время «только 28.12» в повторяющееся
+    каждый торговый день — робот вышел бы торговать там, где его не просили.
+    """
+    if not isinstance(raw, dict) or set(raw) != _EXTRA_KEYS:
+        raise BadValue(f"ожидалась запись вида {_EXTRA_SAMPLE}, а записано {shown(raw)}")
+    start, end = _as_time(raw["start"]), _as_time(raw["end"])
+    day: date | None = None
+    if raw["day"] is not None:
+        try:
+            day = date.fromisoformat(_as_str(raw["day"]))
+        except ValueError:
+            raise BadValue(
+                f"ожидалась дата вида 2026-12-28 или null, а записано {shown(raw['day'])}"
+            ) from None
+    try:
+        return ExtraWindow(start=start, end=end, day=day)
+    except ValueError as trouble:
+        raise BadValue(f"запись {shown(raw)} не годится: {trouble}") from None
+
+
+def _as_extra_windows(raw: object) -> tuple[ExtraWindow, ...]:
+    """Дополнительное время из файла (решение 0075): список записей по порядку.
+
+    ⚠️ Одна негодная запись отвергает **всё поле**, а не пропускается молча —
+    как у календаря: пропуск означал бы время, которое владелец счёта
+    добавил, а робот в него не вышел. Отказ виден строкой в журнале,
+    файл при этом цел.
+    """
+    if not isinstance(raw, list):
+        raise BadValue(f"ожидался список записей вида [{_EXTRA_SAMPLE}], а записано {shown(raw)}")
+    return tuple(_as_extra_window(item) for item in raw)
+
+
+def _clock_text(value: time) -> str:
+    """«18:00»; секунды — только если они есть, чтобы запись не теряла точность."""
+    return value.isoformat(timespec="minutes" if not value.second else "seconds")
+
+
+def _dump_extra_windows(value: object) -> object:
+    """Дополнительное время наружу списком записей, в порядке добавления."""
+    if not isinstance(value, tuple) or not all(isinstance(one, ExtraWindow) for one in value):
+        raise TypeError(f"поле объявлено дополнительным временем, а хранит {value!r}")
+    return [
+        {
+            "start": _clock_text(one.start),
+            "end": _clock_text(one.end),
+            "day": one.day.isoformat() if one.day is not None else None,
+        }
+        for one in value
+    ]
+
+
 def _as_whole_list(raw: object) -> tuple[int, ...]:
     """Список целых чисел из файла: `[1, 2, 5]` → `(1, 2, 5)`.
 
@@ -238,6 +300,7 @@ _CODECS: Final[dict[object, Codec]] = {
     time: Codec(dump=_dump_time, load=_as_time),
     float | None: Codec(dump=_as_is, load=_as_money),
     tuple[CalendarDay, ...]: Codec(dump=_dump_calendar, load=_as_calendar),
+    tuple[ExtraWindow, ...]: Codec(dump=_dump_extra_windows, load=_as_extra_windows),
     tuple[int, ...]: Codec(dump=_dump_whole_list, load=_as_whole_list),
 }
 
@@ -412,6 +475,10 @@ def _tuple_shown(value: tuple[object, ...]) -> str:
     """
     if value and all(isinstance(item, int) and not isinstance(item, bool) for item in value):
         return ", ".join(str(item) for item in value)
+    # Дополнительного времени — единицы записей, и «18:00–19:00 по рабочим
+    # дням» в строке журнала говорит больше, чем «1 шт.».
+    if value and all(isinstance(item, ExtraWindow) for item in value):
+        return ", ".join(item.label for item in value if isinstance(item, ExtraWindow))
     return f"{len(value)} шт."
 
 

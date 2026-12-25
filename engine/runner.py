@@ -776,10 +776,16 @@ class Engine:
             day = DayMoney(
                 date=record.day, opening=record.opening, realized=record.realized
             )
+        taken = _later(state.take_profit_date, record.take_profit_date)
         self._state = replace(
             state,
             day=day,
-            take_profit_date=_later(state.take_profit_date, record.take_profit_date),
+            take_profit_date=taken,
+            # Тейк новее того, что видел движок, известен только датой: окна,
+            # в котором он был, в значении нет — шаг 9 закроет всю дату (0075).
+            take_profit_window=(
+                state.take_profit_window if taken == state.take_profit_date else None
+            ),
             last_exit_date=_later(state.last_exit_date, record.last_exit_date),
             entries_closed_date=_later(
                 state.entries_closed_date, record.entries_closed_date

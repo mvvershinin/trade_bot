@@ -20,7 +20,8 @@
 (PROTOTYPE.md §1).
 
 ⚠️ Из трёх вариантов поведения после сработавшего тейка (ТЗ §4.4 В) здесь
-выражены **два**: `stop_after_take_profit` включён — «не входить до конца дня»,
+выражены **два**: `stop_after_take_profit` включён — «не входить до конца окна»
+(до 25.12.2026 — до конца даты; решение 0075, п. 6),
 выключен — «вход по обычным правилам, то есть по следующему сигналу средней».
 Третьего, «сразу восстановить позицию», в движке нет: у него нет однозначного
 прочтения — в какую сторону восстанавливать, на какой свече и по какой цене, —
@@ -41,7 +42,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from engine.take_profit import TakeProfit
-from engine.window import NO_MARKS, DayMarks, TradingWindow
+from engine.window import (
+    NO_MARKS,
+    DayMarks,
+    ExtraWindow,
+    TradingWindow,
+    extra_windows_label,
+    extra_windows_refusal,
+)
 
 __all__ = [
     "Mode",
@@ -258,7 +266,19 @@ class EngineSettings:
     """
 
     mode: Mode = Mode.OFF
+    #: Плановое время (до 25.12.2026 — «Торговое окно»; решение 0075, п. 1).
     window: TradingWindow = TradingWindow()
+    #: Дополнительное время сверх планового (решение 0075, п. 3): разовое
+    #: на дату и повторяющееся по рабочим дням, прошлым тоже. Окна даты
+    #: собирает `engine/window.py::windows_of_day`, пересекающиеся
+    #: и стыкующиеся сливаются. Допустимо только при плановом внутри суток.
+    #: Пусто — одно плановое окно, поведение прежнее.
+    #:
+    #: ⚠️ `repr=False` — по той же причине, что у `stop_after_loss`: строка
+    #: `settings …` проверки-образца печатает `repr`, и пустое поле переписало
+    #: бы образец без единой изменённой сделки. В журнал изменений и в снимок
+    #: прогона поле попадает таблицей `_CHANGE_ROWS` и обходом полей.
+    extra_windows: tuple[ExtraWindow, ...] = field(default=(), repr=False)
     close_on_time_end: bool = True
     trade_in_weekend: bool = False
     volume: float = 1.0
@@ -519,6 +539,7 @@ class EngineSettings:
         """
         self._check_enum_fields()
         self._check_calendar_fields()
+        self._check_extra_windows()
         self._check_bool_fields()
         self._check_volume()
         self._check_percent_fields()
@@ -553,6 +574,26 @@ class EngineSettings:
                 raise TypeError(
                     f"настройка `{name}` — engine.DayMarks, получено {value!r}"
                 )
+
+    def _check_extra_windows(self) -> None:
+        """Дополнительное время: кортеж `ExtraWindow` и плановое внутри суток.
+
+        Список вместо кортежа без этой проверки прошёл бы здесь и упал бы
+        только на первой свече: окна даты кешируются, ключ обязан быть
+        хешируемым. Сочетание с плановым «весь день» или через полночь —
+        отказ словами (решение 0075, «Следствия»): «Применить» обязано сказать,
+        что не так, а не торговать по догадке.
+        """
+        value = self.extra_windows
+        if not isinstance(value, tuple) or not all(
+            isinstance(item, ExtraWindow) for item in value
+        ):
+            raise TypeError(
+                f"дополнительное время — кортеж engine.ExtraWindow, получено {value!r}"
+            )
+        refusal = extra_windows_refusal(self.window, value)
+        if refusal:
+            raise ValueError(refusal)
 
     def _check_bool_fields(self) -> None:
         """Тип семи булевых полей — и только тип."""
@@ -945,6 +986,7 @@ def _label(
 _CHANGE_ROWS: tuple[tuple[str, str, bool, Callable[[Any], str]], ...] = (
     ("mode", "Режим", True, _label),
     ("window", "Торговое окно", False, _label),
+    ("extra_windows", "Дополнительное время", False, extra_windows_label),
     ("close_on_time_end", "Закрывать в конце окна", False, _yes_no),
     ("trade_in_weekend", "Торговля в выходные", False, _yes_no),
     ("volume", "Объём", False, _volume),
@@ -956,7 +998,7 @@ _CHANGE_ROWS: tuple[tuple[str, str, bool, Callable[[Any], str]], ...] = (
     ("trailing_offset_percent", "Скользящий тейк, отступ, %", False, _percent),
     ("trailing_step_percent", "Скользящий тейк, шаг подтяжки, %", False, _percent),
     ("commission_per_side", "Комиссия за контракт на сторону", False, _money),
-    ("stop_after_take_profit", "Стоп на день после тейка", False, _yes_no),
+    ("stop_after_take_profit", "Стоп до конца окна после тейка", False, _yes_no),
     ("stop_after_loss", "Стоп до конца окна после первого убытка", False, _yes_no),
     # ⚠️ Поля в окне у этого порога нет намеренно (прямые слова владельца
     # счёта 10.09.2026), и строка тем важнее: включить его может только тот,

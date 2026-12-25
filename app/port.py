@@ -8150,9 +8150,21 @@ def _numbers_repaired(values: Settings, mode: Mode) -> tuple[Settings, EngineSet
             reasons.append(str(error))
         except convert.SettingsRefused:
             continue  # зависит от соседнего поля — не этот случай
+    repaired = dataclasses.replace(values, **fixed)
+    if repaired.extra_windows:
+        # Сочетание, а не поле (решение 0075): плановое «весь день» или через
+        # полночь вместе с дополнительным временем. Поодиночке оба годны,
+        # и цикл выше подменить нечего — без этой ветки программа с таким
+        # файлом не запускалась бы. Снимается дополнительное время: плановое
+        # остаётся тем, что выбрал владелец счёта.
+        try:
+            _engine_of(repaired, mode)
+        except (ValueError, TypeError) as error:
+            fixed["extra_windows"] = ()
+            reasons.append(str(error))
+            repaired = dataclasses.replace(values, **fixed)
     if not fixed:
         raise ValueError("настройки из файла не собрать, и подменить нечего")
-    repaired = dataclasses.replace(values, **fixed)
     return repaired, _engine_of(repaired, mode), (
         "В файле настроек числа, которых робот не принимает: "
         + "; ".join(reasons)
