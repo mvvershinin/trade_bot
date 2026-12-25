@@ -58,6 +58,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPaintEvent,
+    QPalette,
     QPen,
     QPixmap,
 )
@@ -949,6 +950,17 @@ class CalendarDialog(QDialog):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(20, 16, 20, 14)
         layout.addLayout(head)
+        # Просьба владельца 25.12.2026: выбрал дату щелчком и не понял, как
+        # добавить время, — догадался только про «＋». Щелчок по дню
+        # переключает торговлю, а дату для времени выбирает «＋»: сказать
+        # это крупно над месяцем, а не в подписи под легендой.
+        plus_hint = QLabel("Нажмите ＋ в углу дня для добавления времени торгов")
+        plus_hint.setForegroundRole(QPalette.ColorRole.Highlight)
+        bold = plus_hint.font()
+        bold.setBold(True)
+        plus_hint.setFont(bold)
+        plus_hint.setWordWrap(True)
+        layout.addWidget(plus_hint)
         layout.addWidget(self.calendar, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.note)
         self.legend = QGridLayout()
