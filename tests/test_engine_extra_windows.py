@@ -58,13 +58,22 @@ def _span(day: int, start: tuple[int, int], end: tuple[int, int], intent: Intent
     ]
 
 
+def _entries(engine: Engine, executor: NextOpenExecutor) -> list[tuple[int, int]]:
+    """Часы и минуты всех входов: закрытых сделок и позиции, открытой в конце."""
+    times = [deal.entry_time for deal in executor.deals]
+    if engine.state.position is not None:
+        times.append(engine.state.position.entry_time)
+    return [(moment.hour, moment.minute) for moment in times]
+
+
 def test_extra_time_every_working_day_trades_in_the_evening_and_leaves_at_its_end() -> None:
     """Случай 1: 18:00–19:00 «по рабочим дням» — вход в 18:05, выход по концу окна в 19:00.
 
     Сломается проводка окон даты (движок смотрит только плановое) → владелец
     счёта добавил вечер, а прогон на истории и бой вечером молчат.
-    Сломается выход по концу **каждого** окна → позиция с вечера остаётся
-    на ночь. Контроль — те же свечи без дополнительного времени: сделок нет.
+    Сломается выход по концу окна дополнительного времени → позиция с вечера
+    остаётся на ночь. Контроль — те же свечи без дополнительного времени:
+    сделок нет. Выход по концу окна, за которым есть ещё одно, — тест ниже.
     """
     bars = _span(19, (17, 50), (19, 0), Intent.LONG)
 
@@ -77,6 +86,28 @@ def test_extra_time_every_working_day_trades_in_the_evening_and_leaves_at_its_en
     control, without = _run(PLAIN, bars)
     assert without.deals == [], without.deals
     assert control.state.position is None
+
+
+def test_a_morning_position_leaves_at_the_end_of_the_morning_window_not_in_the_evening() -> None:
+    """Выход по концу **каждого** окна: утренняя позиция закрыта в 11:00, хотя вечер впереди.
+
+    Решение 0075, п. 5. Сломается (выход только по концу последнего окна
+    дня) → позиция, открытая утром, держится все часы между окнами, когда
+    робот не торгует, и закрывается только в 19:00: владелец счёта выбрал
+    «закрывать в конце окна», а несёт риск весь день. Вечер — новый вход
+    в 18:05, а не продолжение утренней позиции.
+    """
+    bars = [
+        *_span(19, (10, 0), (11, 0), Intent.LONG),
+        *_span(19, (17, 50), (19, 0), Intent.LONG),
+    ]
+
+    _engine, executor = _run(PLAIN.replace(extra_windows=(EVENING,)), bars)
+    moves = [
+        (deal.entry_time.hour, deal.exit_time.hour, deal.exit_time.minute, deal.exit_reason)
+        for deal in executor.deals
+    ]
+    assert moves == [(10, 11, 0, "window_end"), (18, 19, 0, "window_end")], executor.deals
 
 
 def test_touching_windows_merge_and_there_is_no_exit_at_the_seam() -> None:
@@ -121,8 +152,10 @@ def test_a_take_in_the_morning_does_not_close_the_evening_window() -> None:
     engine, executor = _run(settings, bars)
     morning = [deal for deal in executor.deals if deal.entry_time.hour == 10]
     assert [deal.exit_reason for deal in morning] == ["take"], executor.deals
-    evening = [deal for deal in executor.deals if deal.entry_time.hour == 18]
-    assert evening or engine.state.position is not None, "вечером входа нет"
+    # Входы — и закрытые сделки, и открытая позиция: позиция, взятая утром
+    # после тейка, доживает до вечера открытой, и «позиция есть» не отличило бы
+    # её от вечернего входа (мутация «стоп не держит» проходила, 25.12.2026).
+    assert _entries(engine, executor) == [(10, 10), (18, 5)], executor.deals
 
 
 def test_a_loss_in_the_morning_does_not_close_the_evening_window() -> None:
@@ -145,8 +178,7 @@ def test_a_loss_in_the_morning_does_not_close_the_evening_window() -> None:
     morning = [deal for deal in executor.deals if deal.entry_time.hour == 10]
     assert [deal.exit_reason for deal in morning] == ["signal"], executor.deals
     assert morning[0].exit_price < morning[0].entry_price, "выход не в убыток"
-    evening = [deal for deal in executor.deals if deal.entry_time.hour == 18]
-    assert evening or engine.state.position is not None, "вечером входа нет"
+    assert _entries(engine, executor) == [(10, 10), (18, 5)], executor.deals
 
 
 def test_one_time_extra_time_does_not_repeat_the_next_day() -> None:
