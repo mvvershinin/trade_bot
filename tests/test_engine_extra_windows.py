@@ -12,10 +12,22 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from datetime import date, time
+from datetime import date, datetime, time
+
+import pytest
 
 from backtest import Costs
-from engine import Engine, EngineSettings, ExtraWindow, Mode, Reversal, TradingWindow
+from engine import (
+    MSK,
+    DayMarks,
+    DayRecord,
+    Engine,
+    EngineSettings,
+    ExtraWindow,
+    Mode,
+    Reversal,
+    TradingWindow,
+)
 from strategies import Intent
 from tests.engine_helpers import NextOpenExecutor, ScriptedStrategy, candle, decision
 
@@ -32,10 +44,19 @@ PLAIN = EngineSettings(
 Bar = tuple[int, int, int, Intent, float]
 
 
-def _run(settings: EngineSettings, bars: Sequence[Bar], *, month: int = 6):
-    """Прогнать свечи сценария через движок и модель исполнения прогона."""
+def _run(
+    settings: EngineSettings, bars: Sequence[Bar], *, month: int = 6,
+    day_before: DayRecord | None = None,
+):
+    """Прогнать свечи сценария через движок и модель исполнения прогона.
+
+    `day_before` — день до запуска (`Engine.on_day`), принятый до первой свечи,
+    как после перезапуска программы посреди дня.
+    """
     strategy = ScriptedStrategy([decision(intent, close=price) for *_at, intent, price in bars])
     engine = Engine(strategy, settings)
+    if day_before is not None:
+        engine.on_day(day_before, at=datetime(2026, month, bars[0][0], 15, 0, tzinfo=MSK))
     executor = NextOpenExecutor(costs=Costs(commission_per_side=17.0))
 
     async def scenario() -> None:
@@ -196,3 +217,167 @@ def test_one_time_extra_time_does_not_repeat_the_next_day() -> None:
     engine, executor = _run(once, bars, month=12)
     assert [deal.entry_time.day for deal in executor.deals] == [28], executor.deals
     assert engine.state.position is None
+
+
+#: Пятница 19.06.2026, суббота 20.06.2026, вторник 23.06.2026.
+FRIDAY, SATURDAY, TUESDAY = 19, 20, 23
+
+
+def test_one_time_extra_time_on_a_saturday_makes_it_trading_until_removed() -> None:
+    """Ответ 25.12.2026: разовое время делает день торговым, пока оно есть.
+
+    Сломается правило дня (останется «отметку ставит окно») → разовое
+    18:00–19:00 на субботу без отметки календаря молчит: владелец счёта
+    добавил время, а робот в субботу не выходит. Удалили время — суббота
+    снова выходной: тех же свечей без него — ни одной сделки, хотя отметок
+    календаря нет ни в одном прогоне.
+    """
+    once = ExtraWindow(time(18, 0), time(19, 0), date(2026, 6, SATURDAY))
+    bars = _span(SATURDAY, (17, 55), (19, 0), Intent.LONG)
+
+    engine, executor = _run(PLAIN.replace(extra_windows=(once,)), bars)
+    assert _entries(engine, executor) == [(18, 5)], executor.deals
+    assert [deal.exit_reason for deal in executor.deals] == ["window_end"], executor.deals
+
+    removed, without = _run(PLAIN, bars)
+    assert _entries(removed, without) == [], without.deals
+
+
+def test_one_time_extra_time_on_a_day_the_owner_took_off_trades() -> None:
+    """Решение 0075, п. 3: разовое время на снятый владельцем вторник — вторник торгует.
+
+    Сломается порядок правил (разовое время ниже «вы пометили день
+    нерабочим») → владелец счёта снял вторник, потом добавил на него вечер,
+    а робот молчит. Контроль — тот же снятый вторник без разового времени:
+    сделок нет, отметка владельца в силе.
+    """
+    off = DayMarks.of({date(2026, 6, TUESDAY): False})
+    once = ExtraWindow(time(18, 0), time(19, 0), date(2026, 6, TUESDAY))
+    bars = _span(TUESDAY, (17, 55), (19, 0), Intent.LONG)
+
+    engine, executor = _run(PLAIN.replace(calendar=off, extra_windows=(once,)), bars)
+    assert _entries(engine, executor) == [(18, 5)], executor.deals
+
+    control, without = _run(PLAIN.replace(calendar=off), bars)
+    assert _entries(control, without) == [], without.deals
+
+
+def test_a_take_right_after_the_morning_window_does_not_close_the_evening() -> None:
+    """Ответ 25.12.2026: тейк вне окон — окну, которое только что кончилось.
+
+    Находка `/risk` №3: тейк исполнился в 11:30:02, пока снимался тейк для
+    выхода по концу утра. Здесь тот же момент — тейк в свече, открывшейся
+    ровно в конце утреннего окна (позиция осталась: «закрывать в конце окна»
+    снято). Сломается (тейк отнесён к следующему окну) → вечер, который
+    владелец счёта добавил, после утреннего тейка молчит, хотя он сказал
+    «следующее окно начинается заново».
+    """
+    settings = PLAIN.replace(
+        extra_windows=(EVENING,), take_profit=True, take_profit_percent=0.5,
+        stop_after_take_profit=True, close_on_time_end=False,
+    )
+    above = PRICE * 1.006
+    bars = [
+        *_span(FRIDAY, (10, 5), (10, 55), Intent.LONG, PRICE),
+        (FRIDAY, 11, 0, Intent.LONG, above),
+        *_span(FRIDAY, (18, 0), (18, 20), Intent.LONG, above),
+    ]
+
+    engine, executor = _run(settings, bars)
+    taken = [deal for deal in executor.deals if deal.exit_reason == "take"]
+    assert [(deal.exit_time.hour, deal.exit_time.minute) for deal in taken] == [(11, 0)], (
+        executor.deals
+    )
+    assert _entries(engine, executor) == [(10, 10), (18, 5)], executor.deals
+
+
+def test_a_take_in_the_first_evening_candle_closes_the_evening() -> None:
+    """Тейк в свече, открывшейся ровно в начале вечера, — тейк вечернего окна.
+
+    Позиция с утра осталась («закрывать в конце окна» снято), тейк исполнился
+    в 18:00–18:05: эта свеча закрывается уже в окне 18:00–19:00. Сломается
+    (момент начала окна отнесён к кончившемуся утру) → после тейка робот
+    в тот же вечер входит снова, хотя «стоп после тейка» включён.
+    """
+    settings = PLAIN.replace(
+        extra_windows=(EVENING,), take_profit=True, take_profit_percent=0.5,
+        stop_after_take_profit=True, close_on_time_end=False,
+    )
+    above = PRICE * 1.006
+    bars = [
+        *_span(FRIDAY, (10, 5), (11, 0), Intent.LONG, PRICE),
+        *_span(FRIDAY, (18, 0), (18, 20), Intent.LONG, above),
+    ]
+
+    engine, executor = _run(settings, bars)
+    taken = [deal for deal in executor.deals if deal.exit_reason == "take"]
+    assert [(deal.exit_time.hour, deal.exit_time.minute) for deal in taken] == [(18, 0)], (
+        executor.deals
+    )
+    assert _entries(engine, executor) == [(10, 10)], executor.deals
+
+
+def test_the_same_extra_time_in_another_order_is_not_a_change() -> None:
+    """`/review` №7: то же дополнительное время в другом порядке — не изменение.
+
+    Окно календаря собирает список в своём порядке. Сломается упорядочение
+    → «Готово» без единой правки пишет в журнал «Настройки изменены»,
+    и владелец счёта ищет, что поменялось.
+    """
+    once = ExtraWindow(time(18, 0), time(19, 0), date(2026, 12, 28))
+    daily = ExtraWindow(time(13, 0), time(14, 0))
+    before = PLAIN.replace(extra_windows=(once, daily))
+    after = PLAIN.replace(extra_windows=(daily, once))
+
+    assert after.changes_from(before) == []
+
+
+@pytest.mark.parametrize(
+    ("taken_at", "entries"),
+    [
+        (datetime(2026, 6, FRIDAY, 10, 40, tzinfo=MSK), [(18, 5)]),
+        (None, []),
+    ],
+    ids=["moment-known", "old-record-date-only"],
+)
+def test_a_restart_after_a_morning_take_still_trades_in_the_evening(
+    taken_at: datetime | None, entries: list[tuple[int, int]],
+) -> None:
+    """`/review` №1, `/risk` №4: перезапуск в 15:00 после тейка в 10:40 — вечер входит.
+
+    Сломается проводка момента тейка из базы (останется одна дата) →
+    владелец счёта перезапустил программу днём, и добавленный вечер молчит
+    до завтра, хотя без перезапуска робот вечером вошёл бы. Старая запись
+    без момента — прежнее поведение: тейк закрывает всю дату.
+    """
+    settings = PLAIN.replace(
+        extra_windows=(EVENING,), take_profit=True, take_profit_percent=0.5,
+        stop_after_take_profit=True,
+    )
+    day = date(2026, 6, FRIDAY)
+    record = DayRecord(day=day, take_profit_date=day, take_profit_at=taken_at)
+    bars = _span(FRIDAY, (18, 0), (18, 20), Intent.LONG)
+
+    engine, executor = _run(settings, bars, day_before=record)
+    assert _entries(engine, executor) == entries, executor.deals
+
+
+def test_a_window_ending_after_23_is_refused_with_words() -> None:
+    """Ответ 25.12.2026: конец окна — не позже 23:00 МСК; 23:30 не принимается.
+
+    Сломается проверка → «Применить» принимает окно до 23:30, свечи после
+    его конца в тот день нет, выход по концу окна не случается, и позиция
+    молча ночует, в пятницу — на выходные. Ровно 23:00 принимается: это
+    граница, названная владельцем счёта.
+    """
+    late = ExtraWindow(time(22, 0), time(23, 30))
+    with pytest.raises(ValueError, match=r"дополнительное время 22:00–23:30.*позже 23:00"):
+        PLAIN.replace(extra_windows=(late,))
+    with pytest.raises(ValueError, match=r"плановое время 18:00–23:30"):
+        PLAIN.replace(window=TradingWindow(time(18, 0), time(23, 30)))
+
+    edge = PLAIN.replace(
+        window=TradingWindow(time(9, 30), time(23, 0)),
+        extra_windows=(ExtraWindow(time(22, 0), time(23, 0)),),
+    )
+    assert edge.window.end == time(23, 0)

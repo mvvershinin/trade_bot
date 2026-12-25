@@ -342,6 +342,7 @@ def test_the_order_of_the_day_rules_is_the_one_from_the_document() -> None:
 
     assert [rule for rule, _, _ in _DAY_RULES] == [
         DayRule.EXCHANGE_CLOSED,
+        DayRule.EXTRA_ONCE,
         DayRule.OWNER_OFF,
         DayRule.OWNER_ON,
         DayRule.EXCHANGE_OPEN,
@@ -349,7 +350,7 @@ def test_the_order_of_the_day_rules_is_the_one_from_the_document() -> None:
         DayRule.ORDINARY,
     ]
     assert [trading for _, trading, _ in _DAY_RULES] == [
-        False, False, True, True, False, True
+        False, True, False, True, True, False, True
     ]
 
 

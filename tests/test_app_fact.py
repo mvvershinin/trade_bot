@@ -36,6 +36,7 @@ TRADING = TradingDay(
     last_exit_date=date(2026, 6, 18),
     foreign=("FAKE-EXEC-7", "FAKE-EXEC-9"),
     entries_closed_date=date(2026, 6, 17),
+    take_profit_at=datetime(2026, 6, 19, 10, 40, tzinfo=MSK),
 )
 
 
@@ -56,6 +57,7 @@ def test_every_field_of_the_day_reaches_the_engine() -> None:
         unknown_commissions=2,
         foreign=("FAKE-EXEC-7", "FAKE-EXEC-9"),
         entries_closed_date=date(2026, 6, 17),
+        take_profit_at=datetime(2026, 6, 19, 10, 40, tzinfo=MSK),
     )
     defaults = DayRecord(day=record.day)
     missed = [

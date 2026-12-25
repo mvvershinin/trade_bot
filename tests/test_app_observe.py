@@ -84,7 +84,7 @@ def settings() -> EngineSettings:
     """
     return EngineSettings(
         mode=Mode.REVERSE,
-        window=TradingWindow(start=time(0, 0), end=time(23, 59)),
+        window=TradingWindow(start=time(0, 0), end=time(23, 0)),
         take_profit_percent=0.5,
         commission_per_side=14.0,
     )

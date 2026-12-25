@@ -2331,6 +2331,7 @@ def shades_of(
             trade_in_weekend=settings.trade_in_weekend,
             calendar=settings.calendar,
             exchange=settings.exchange_days,
+            extra_windows=settings.extra_windows,
         )
         if not inside or not verdict.trading:
             # Решение — по закрытию (выше), отметка на оси — по открытию.

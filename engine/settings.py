@@ -39,6 +39,7 @@ import enum
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import date, time
 from typing import Any
 
 from engine.take_profit import TakeProfit
@@ -49,6 +50,7 @@ from engine.window import (
     TradingWindow,
     extra_windows_label,
     extra_windows_refusal,
+    minutes_of_day,
 )
 
 __all__ = [
@@ -59,7 +61,48 @@ __all__ = [
     "EngineSettings",
     "MAX_CLOSE_WAIT_BARS",
     "MAX_GUARD_PERCENT",
+    "LATEST_WINDOW_END",
+    "late_window_refusal",
 ]
+
+
+#: Позже этого времени не кончается ни плановое время внутри суток, ни
+#: дополнительное. **Слово владельца счёта 25.12.2026, а не регламент биржи**
+#: (по регламенту вечерняя сессия идёт до 23:50). Причина — находка `/risk`:
+#: у окна, кончающегося в конце вечерней сессии или позже, нет свечи «после
+#: конца окна», выход по концу окна не случается, и позиция молча ночует,
+#: в пятницу — на выходные; а выход «исполнить целиком или снять» в 23:50
+#: биржа отклонит. Плановое «весь день» и через полночь — прежние режимы,
+#: граница их не касается.
+LATEST_WINDOW_END = time(23, 0)
+
+
+def late_window_refusal(planned: TradingWindow, extra: tuple[ExtraWindow, ...]) -> str:
+    """Почему окно кончается слишком поздно. Пусто — не позже `LATEST_WINDOW_END`.
+
+    Отдельной функцией, а не только проверкой настроек: окну календаря
+    полезно сказать это при «Добавить», а не только при «Применить»,
+    и сказать теми же словами.
+    """
+    latest = minutes_of_day(LATEST_WINDOW_END)
+    late = [
+        f"дополнительное время {window.label}"
+        for window in extra
+        if minutes_of_day(window.end) > latest
+    ]
+    if not planned.whole_day and not planned.over_midnight and (
+        minutes_of_day(planned.end) > latest
+    ):
+        late.insert(0, f"плановое время {planned.label}")
+    if not late:
+        return ""
+    return (
+        f"Окно кончается позже {LATEST_WINDOW_END:%H:%M} МСК: {', '.join(late)}. "
+        f"Конец окна — не позже {LATEST_WINDOW_END:%H:%M}: у окна, кончающегося "
+        "в конце вечерней сессии или позже, нет свечи после конца окна — выход "
+        "по концу окна не случится, и позиция останется на ночь, в пятницу — "
+        f"на выходные. Поставьте конец не позже {LATEST_WINDOW_END:%H:%M}"
+    )
 
 
 #: Верхняя граница ожидания выхода — в свечах. Обоснование, а не вкус:
@@ -540,6 +583,8 @@ class EngineSettings:
         self._check_enum_fields()
         self._check_calendar_fields()
         self._check_extra_windows()
+        self._order_extra_windows()
+        self._check_window_ends()
         self._check_bool_fields()
         self._check_volume()
         self._check_percent_fields()
@@ -592,6 +637,23 @@ class EngineSettings:
                 f"дополнительное время — кортеж engine.ExtraWindow, получено {value!r}"
             )
         refusal = extra_windows_refusal(self.window, value)
+        if refusal:
+            raise ValueError(refusal)
+
+    def _order_extra_windows(self) -> None:
+        """Дополнительное время — по порядку и без повторов, как `DayMarks`.
+
+        Повторяющееся первым, затем разовое по дате, внутри — по часам.
+        Без этого одно и то же время, собранное окном в другом порядке,
+        не равнялось бы прежнему, и «Готово» без правок писало бы в журнал
+        «Настройки изменены» (`/review` №7).
+        """
+        ordered = tuple(sorted(dict.fromkeys(self.extra_windows), key=_extra_order))
+        object.__setattr__(self, "extra_windows", ordered)
+
+    def _check_window_ends(self) -> None:
+        """Конец окна — не позже 23:00 МСК (`LATEST_WINDOW_END`, слово владельца 25.12.2026)."""
+        refusal = late_window_refusal(self.window, self.extra_windows)
         if refusal:
             raise ValueError(refusal)
 
@@ -957,6 +1019,11 @@ def _volume(value: float) -> str:
     if float(value).is_integer():
         return str(int(value))
     return f"{value:g}".replace(".", ",")
+
+
+def _extra_order(window: ExtraWindow) -> tuple[bool, date, time, time]:
+    """Ключ порядка дополнительного времени: повторяющееся, затем разовое по дате."""
+    return (window.day is not None, window.day or date.min, window.start, window.end)
 
 
 def _step(value: float) -> str:

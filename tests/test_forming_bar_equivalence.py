@@ -215,7 +215,7 @@ def drive(loop):
 
 BASE = EngineSettings(
     mode=Mode.REVERSE,
-    window=TradingWindow(start=time(0, 0), end=time(23, 59)),
+    window=TradingWindow(start=time(0, 0), end=time(23, 0)),
     take_profit_percent=0.5,
     # Без «стопа после тейка», иначе первый же тейк кончает день и сделок
     # на сверку остаётся три-четыре. Сам стоп — отдельным случаем ниже.

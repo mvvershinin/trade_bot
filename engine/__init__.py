@@ -138,12 +138,14 @@ from engine.ports import (
 )
 from engine.runner import Engine
 from engine.settings import (
+    LATEST_WINDOW_END,
     MAX_CLOSE_WAIT_BARS,
     EngineSettings,
     Mode,
     PartialCandles,
     Reversal,
     TimeExitOrder,
+    late_window_refusal,
 )
 from engine.take_profit import (
     TakeProfit,
@@ -192,7 +194,9 @@ __all__ = [
     "verdict_of_day",
     # настройки
     "EngineSettings",
+    "LATEST_WINDOW_END",
     "MAX_CLOSE_WAIT_BARS",
+    "late_window_refusal",
     "Mode",
     "Reversal",
     "PartialCandles",

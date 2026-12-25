@@ -192,6 +192,47 @@ def test_a_hand_edited_file_with_extra_time_beside_an_odd_planned_time_still_ope
     )
 
 
+def test_a_file_whose_planned_time_ends_after_23_opens_with_the_default_pair(
+    loop, database,
+) -> None:
+    """Ответ владельца 25.12.2026: конец окна — не позже 23:00. Старый файл с 19:05–23:50.
+
+    Сборки до 25.12 такое плановое время принимали, и файл с ним может
+    лежать у человека. Сломается подмена парой (подменят только конец) →
+    окно 19:05–11:30, через полночь: робот торгует ночью, а человек этого
+    не выбирал. Сломается ветка подмены вовсе → программа не открывается.
+    Должно быть: окно открыто, плановое — умолчание обеими границами,
+    и в журнале сказано, какое время из файла не принято и почему.
+    """
+    defaults = Settings()
+    chosen = Settings(instrument=SYMBOL, window_start=time(19, 5), window_end=time(23, 50))
+
+    async def go() -> _Heard:
+        worker = MarketWorker(database)
+        await worker.open()
+        port = HistoryPort(worker, values=chosen, days=0, sanitize=redact)
+        heard = _Heard(port)
+        try:
+            port.refresh("запуск программы")
+            await port.wait()
+            port.request_settings()
+        finally:
+            await port.aclose()
+            await worker.close()
+        return heard
+
+    heard = loop.run_until_complete(go())
+
+    echoed = heard.settings[-1]
+    assert (echoed.window_start, echoed.window_end) == (
+        defaults.window_start, defaults.window_end
+    ), "плановое время подменено половиной — получилось окно, которого не выбирали"
+    said = heard.rows("Настройки не приняты")
+    assert said, "плановое время из файла подменено молча"
+    assert "плановое время 19:05–23:50" in said[0].reason, said[0].reason
+    assert "позже 23:00" in said[0].reason, said[0].reason
+
+
 # ---------------------------------------------------------------- D-091
 
 

@@ -1535,7 +1535,10 @@ def _closed(
             f"Вход {_price(position.entry_price)}, "
             f"выход {_price(fill.price)}, объём {_volume(position.volume)}. "
             f"Результат {_points(points)} пунктов{_commission(fill)}"
-            + (_stop_after_take_note(state) if by_take and settings.stop_after_take_profit else "")
+            + (
+                _stop_after_take_note(state, fill.at)
+                if by_take and settings.stop_after_take_profit else ""
+            )
         ),
         level=JournalLevel.TRADE,
     ))]
@@ -1723,11 +1726,13 @@ def _took_profit(state: EngineState, at: datetime, settings: EngineSettings) -> 
     с датой ЗАКРЫТИЯ свечи. Пути не согласованы, и это воспроизводится
     как есть, а не чинится (PROTOTYPE.md §5).
 
-    Окно — то, что шло в момент сделки, или ближайшее в ту же дату
-    (`window_ahead`): при одном окне внутри суток это дословно прежнее
-    «до конца даты», и проверка-образец сходится без перезаписи. Окно
-    через полночь держит стоп до своего конца, а не до полуночи — так решено
-    в 0075, «Следствия».
+    Окно — то, что шло в момент сделки; вне окон — только что кончившееся
+    этой датой, а нет такого — следующее (`window_ahead`, ответ владельца
+    счёта 25.12.2026): тейк в 11:30:02, пока снимался тейк для выхода
+    по концу утра, вечер не закрывает. При одном окне внутри суток это
+    дословно прежнее «до конца даты», и проверка-образец сходится без
+    перезаписи. Окно через полночь держит стоп до своего конца, а не
+    до полуночи — так решено в 0075, «Следствия».
     """
     return replace(
         state,
@@ -1736,19 +1741,27 @@ def _took_profit(state: EngineState, at: datetime, settings: EngineSettings) -> 
     )
 
 
-def _stop_after_take_note(state: EngineState) -> str:
+def _stop_after_take_note(state: EngineState, at: datetime) -> str:
     """Хвост строки про сработавший тейк: окно закрыто для новых входов.
 
     Пишется только при включённом «стопе после тейка» (`B-109`, попутно):
     при «ждать нового сигнала» и «первый убыток в окне — стоп» строка про
     чужое правило сбивала — владелец счёта читал её как запрет входов.
+
+    Тейк после конца окна относится к кончившемуся окну (`window_ahead`),
+    и «до конца окна входов не будет» про окно, кончившееся час назад,
+    читалось бы как запрет на остаток дня — поэтому у него своя фраза.
     """
     mark = state.take_profit_window
     if mark is None:
         return (
-            f". Тейк {state.take_profit_date:%d.%m.%Y} — после последнего окна "
-            "этой даты; по правилу «стоп после тейка» новых входов в эту дату "
-            "больше не будет"
+            f". Тейк {state.take_profit_date:%d.%m.%Y}; по правилу «стоп после "
+            "тейка» новых входов в эту дату больше не будет"
+        )
+    if mark.ended_by(at):
+        return (
+            f". Тейк — после конца {mark.label}: по правилу «стоп после тейка» "
+            "он относится к этому окну, следующее окно входит снова"
         )
     return (
         f". По правилу «стоп после тейка» новых входов до конца {mark.label} "
@@ -3407,9 +3420,9 @@ def _closed_by_take(
     """«Стоп после тейка» — тейк был в этом же окне (решение 0075, п. 6).
 
     «Это же окно» — та же метка `WindowDay`, как у стопа по убытку: утренний
-    тейк вечернее окно не закрывает. Тейк, известный только датой (принят
-    из дня до запуска, времени сделки нет), закрывает всю дату — как до 0075:
-    угадывать, в каком окне он был, движку не из чего.
+    тейк вечернее окно не закрывает. Тейк, известный только датой (день
+    до запуска из старой записи, момента сделки нет), закрывает всю дату —
+    как до 0075: угадывать, в каком окне он был, движку не из чего.
     """
     if not settings.stop_after_take_profit or state.take_profit_date is None:
         return False
@@ -3623,6 +3636,7 @@ def _day_of(closes_at: datetime, settings: EngineSettings) -> DayVerdict:
         trade_in_weekend=settings.trade_in_weekend,
         calendar=settings.calendar,
         exchange=settings.exchange_days,
+        extra_windows=settings.extra_windows,
     )
 
 
@@ -3695,6 +3709,7 @@ def _before_day_off(
         trade_in_weekend=settings.trade_in_weekend,
         calendar=settings.calendar,
         exchange=settings.exchange_days,
+        extra_windows=settings.extra_windows,
     )
     return None if tomorrow.trading else tomorrow
 

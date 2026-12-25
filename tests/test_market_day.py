@@ -137,6 +137,7 @@ MORNING = TradingDay(
     unknown_commissions=1,
     take_profit_date=DAY,
     last_exit_date=DAY,
+    take_profit_at=msk(2026, 10, 28, 10, 0),
 )
 
 
@@ -464,6 +465,7 @@ def test_the_simulation_day_comes_from_its_trade_journal(tmp_path: pathlib.Path)
         account=ACCOUNT, day=DAY, opening=MORNING.opening,
         gross=30.0, commission=2.0, unknown_commissions=2,
         take_profit_date=DAY, last_exit_date=DAY,
+        take_profit_at=msk(2026, 10, 28, 10, 0),
     )
     assert before == expected
     assert after == expected

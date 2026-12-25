@@ -387,6 +387,7 @@ DAY_FIELDS: Final[Mapping[str, Callable[[TradingDay], object]]] = {
     "unknown_commissions": lambda day: day.unknown_commissions,
     "foreign": lambda day: day.foreign,
     "entries_closed_date": lambda day: day.entries_closed_date,
+    "take_profit_at": lambda day: day.take_profit_at,
 }
 
 #: Поля `TradingDay`, которых движок не получает, — с причиной.

@@ -42,15 +42,18 @@
 содержание решения 0038:
 
 1. биржа сказала «не работает» — нет, и отметка «торгуем» этого не отменяет;
-2. владелец счёта пометил «не торгуем» — нет;
-3. владелец счёта пометил «торгуем» — да, хоть это и суббота;
-4. биржа сказала «рабочий день» — да, хоть это и суббота (перенос);
-5. суббота или воскресенье при выключенной торговле в выходные — нет;
-6. остальное — да.
+2. на эту дату есть разовое дополнительное время — да, пока оно есть, даже
+   на снятый владельцем день (решение 0075, ответ 25.12.2026);
+3. владелец счёта пометил «не торгуем» — нет;
+4. владелец счёта пометил «торгуем» — да, хоть это и суббота;
+5. биржа сказала «рабочий день» — да, хоть это и суббота (перенос);
+6. суббота или воскресенье при выключенной торговле в выходные — нет;
+7. остальное — да.
 
 Отсюда главное свойство, которое легко потерять перестановкой двух строк:
 **биржа только запрещает.** Заставить торговать может владелец счёта отметкой
-или обычное правило будней, но не она. Порядок сверяется тестом с документом
+или разовым временем на дату, или обычное правило будней, но не она.
+Порядок сверяется тестом с документом
 (`.docs/plans/F-002-calendar-of-non-working-days.md`).
 
 Оба набора отметок пусты по умолчанию, и это в точности прототип: на пустом
@@ -256,6 +259,7 @@ class DayRule(enum.Enum):
     """
 
     EXCHANGE_CLOSED = "exchange_closed"
+    EXTRA_ONCE = "extra_once"
     OWNER_OFF = "owner_off"
     OWNER_ON = "owner_on"
     EXCHANGE_OPEN = "exchange_open"
@@ -284,6 +288,10 @@ class _Day:
     #: Что сказала биржа. `None` — не знаем, и это НЕ «закрыто»
     #: (`broker/schedule.py`, решение 2).
     exchange: bool | None
+    #: Разовое дополнительное время этой даты (решение 0075). Повторяющееся
+    #: сюда не входит: оно действует только в торговые дни и само день
+    #: торговым не делает.
+    once: tuple[ExtraWindow, ...] = ()
 
     @property
     def named(self) -> str:
@@ -299,6 +307,11 @@ class _Day:
 def _exchange_closed(day: _Day) -> str | None:
     if day.exchange is not False:
         return None
+    if day.once:
+        return (
+            f"{day.named}: биржа в этот день не работает. Разовое время "
+            f"{_spans(day.once)} не действует — заявку принимать некому"
+        )
     if day.owner is True:
         # Решение 0038, следствие 3: расхождение объясняется словами.
         # Молчаливое подчинение бирже читается как поломка программы.
@@ -308,6 +321,32 @@ def _exchange_closed(day: _Day) -> str | None:
             "некому"
         )
     return f"{day.named}: биржа в этот день не работает"
+
+
+def _extra_once(day: _Day) -> str | None:
+    """Разовое время делает день торговым, пока оно есть (ответ владельца 25.12.2026).
+
+    Правило, а не отметка календаря: удалили время — день снова такой,
+    каким был, без второго действия владельца счёта. Стоит выше его отметки
+    «не торгуем» (0075, п. 3: добавленное на снятый день делает его торговым)
+    и ниже закрытой биржи — та сильнее всех.
+    """
+    if not day.once:
+        return None
+    added = f"на этот день добавлено разовое время {_spans(day.once)}"
+    if day.owner is False:
+        return (
+            f"{day.named}: вы снимали этот день с торговли, но {added} — "
+            "пока оно есть, день торговый"
+        )
+    if day.weekend:
+        return f"{day.named}: обычно выходной, но {added} — пока оно есть, день торговый"
+    return f"{day.named}: {added}"
+
+
+def _spans(windows: tuple[ExtraWindow, ...]) -> str:
+    """«18:00–19:00, 20:00–21:00» — часы разового времени для фраз про день."""
+    return ", ".join(f"{window.start:%H:%M}–{window.end:%H:%M}" for window in windows)
 
 
 def _owner_off(day: _Day) -> str | None:
@@ -359,9 +398,10 @@ def _ordinary(day: _Day) -> str | None:
 #: (`.docs/plans/F-002-calendar-of-non-working-days.md`), потому что он и есть
 #: содержание решения 0038: биржа запрещает сильнее всех и **только
 #: запрещает**, заставить торговать она не может — заставляет либо владелец
-#: счёта отметкой, либо обычное правило будней.
+#: счёта отметкой или разовым временем на дату, либо обычное правило будней.
 _DAY_RULES: tuple[tuple[DayRule, bool, Callable[[_Day], str | None]], ...] = (
     (DayRule.EXCHANGE_CLOSED, False, _exchange_closed),
+    (DayRule.EXTRA_ONCE, True, _extra_once),
     (DayRule.OWNER_OFF, False, _owner_off),
     (DayRule.OWNER_ON, True, _owner_on),
     (DayRule.EXCHANGE_OPEN, True, _exchange_open),
@@ -376,6 +416,7 @@ def verdict_of_day(
     trade_in_weekend: bool,
     calendar: DayMarks = NO_MARKS,
     exchange: DayMarks = NO_MARKS,
+    extra_windows: tuple[ExtraWindow, ...] = (),
 ) -> DayVerdict:
     """Решение про календарный день: торгуем ли, по какому правилу и почему.
 
@@ -383,6 +424,10 @@ def verdict_of_day(
     :param exchange: что сказала биржа. **Только запрещает**: «рабочий день»
         отсюда отменяет выходной по календарю, но не отменяет отметку
         владельца счёта «не торгуем» (решение 0038, следствие 4).
+    :param extra_windows: дополнительное время из настроек целиком
+        (`EngineSettings.extra_windows`). Читается только разовое этой даты:
+        оно делает день торговым, пока есть (решение 0075). Пусто
+        по умолчанию — вызовы без него отвечают как до 0075.
 
     Оба набора пусты по умолчанию — и это ровно поведение прототипа:
     суббота с воскресеньем при выключенной торговле в выходные, все прочие
@@ -398,6 +443,7 @@ def verdict_of_day(
         trade_in_weekend=trade_in_weekend,
         owner=calendar.answer(day),
         exchange=exchange.answer(day),
+        once=tuple(window for window in extra_windows if window.day == day),
     )
     for rule, trading, speak in _DAY_RULES:
         why = speak(context)
@@ -414,6 +460,7 @@ def day_verdict(
     trade_in_weekend: bool,
     calendar: DayMarks = NO_MARKS,
     exchange: DayMarks = NO_MARKS,
+    extra_windows: tuple[ExtraWindow, ...] = (),
 ) -> DayVerdict:
     """То же, но от свечи. День берётся от времени ЗАКРЫТИЯ, приведённого к МСК.
 
@@ -427,6 +474,7 @@ def day_verdict(
         trade_in_weekend=trade_in_weekend,
         calendar=calendar,
         exchange=exchange,
+        extra_windows=extra_windows,
     )
 
 
@@ -436,6 +484,7 @@ def is_trading_day(
     trade_in_weekend: bool,
     calendar: DayMarks = NO_MARKS,
     exchange: DayMarks = NO_MARKS,
+    extra_windows: tuple[ExtraWindow, ...] = (),
 ) -> bool:
     """Торговый ли день у свечи. День берётся от времени ЗАКРЫТИЯ, в МСК.
 
@@ -455,6 +504,7 @@ def is_trading_day(
         trade_in_weekend=trade_in_weekend,
         calendar=calendar,
         exchange=exchange,
+        extra_windows=extra_windows,
     ).trading
 
 
@@ -605,6 +655,22 @@ class WindowDay:
             return f"дня {self.opened:%d.%m.%Y}"
         return f"окна {self.window.label}"
 
+    def ended_by(self, at: datetime) -> bool:
+        """Окно этой метки к моменту `at` уже кончилось.
+
+        Нужно фразам журнала про тейк вне окон (`window_ahead`): метка
+        кончившегося окна — правда, но «новых входов до конца окна не будет»
+        про окно, которое кончилось час назад, читалось бы как запрет
+        на остаток дня. Окно «весь день» и через полночь здесь не кончаются:
+        вне своих часов метка у них — окно, которое ещё откроется.
+        """
+        if self.window.whole_day or self.window.over_midnight:
+            return False
+        moment = in_moscow(at)
+        if moment.date() != self.opened:
+            return moment.date() > self.opened
+        return minutes_of_day(moment) >= minutes_of_day(self.window.end)
+
 
 def extra_windows_refusal(planned: TradingWindow, extra: tuple[ExtraWindow, ...]) -> str:
     """Почему дополнительное время с этим плановым не сочетается. Пусто — сочетается.
@@ -735,14 +801,28 @@ def window_at(
 def window_ahead(
     at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
 ) -> WindowDay | None:
-    """Окно, которое идёт сейчас **или ещё откроется в ту же дату**. Нет такого — `None`.
+    """Окно, которому принадлежит момент сделки по тейку: метка «стопа после тейка».
 
-    Метка «стопа после тейка» (решение 0075, п. 6). Тейк, сработавший вне окна
-    (позиция осталась при снятом «закрывать в конце окна»), закрывает
-    **ближайшее** окно своей даты — так при одном окне правило дословно
-    прежнее «до конца даты»: до окна оно его и закрыло бы, после окна
-    закрывать в эту дату уже нечего. Окно через полночь вне своих часов
-    откроется в эту же дату — его и закрывает.
+    Решение 0075, п. 6, и ответ владельца счёта 25.12.2026. По порядку:
+
+    1. окно идёт — оно;
+    2. момент — ровно минута начала окна этой даты — оно: сделка внутри
+       первой свечи окна, которая закроется уже в окне (границы строгие
+       по закрытию, `TradingWindow.contains`). Без этого тейк в 18:00:30
+       при окне 18:00–19:00 отнёсся бы к утреннему окну, и вечер после
+       тейка входил бы снова;
+    3. окно этой даты, которое **только что кончилось**, — последнее
+       с концом не позже момента. Тейк в 11:30:02, пока снимался тейк
+       для выхода по концу утреннего окна, закрывает утро, а не вечер:
+       «следующее окно начинается заново»;
+    4. иначе — первое окно даты, ещё не открывшееся.
+
+    При одном окне внутри суток это дословно прежнее «до конца даты»: тейк
+    до окна закрывает это окно, после окна — окно, которое уже кончилось,
+    то есть в эту дату не закрывает ничего лишнего. Проверка-образец
+    сходится без перезаписи. Окно через полночь вне своих часов — окно,
+    которое откроется в эту же дату, как и было; окно «весь день» идёт всегда.
+    `None` здесь не бывает: окна даты не пусты.
     """
     running = window_at(at, planned, extra)
     if running is not None or planned.whole_day:
@@ -751,7 +831,13 @@ def window_ahead(
     if planned.over_midnight:
         return WindowDay(opened=moment.date(), window=planned)
     now = minutes_of_day(moment)
-    for window in windows_of_day(moment.date(), planned, extra):
-        if now < minutes_of_day(window.end):
-            return WindowDay(opened=moment.date(), window=window)
-    return None
+    windows = windows_of_day(moment.date(), planned, extra)
+    opening = [window for window in windows if minutes_of_day(window.start) == now]
+    ended = [window for window in windows if minutes_of_day(window.end) <= now]
+    if opening:
+        chosen = opening[0]
+    elif ended:
+        chosen = ended[-1]
+    else:
+        chosen = windows[0]
+    return WindowDay(opened=moment.date(), window=chosen)

@@ -142,7 +142,7 @@ from engine.ports import (
     Refusal,
 )
 from engine.settings import EngineSettings
-from engine.window import in_moscow
+from engine.window import WindowDay, in_moscow, window_ahead
 
 __all__ = ["Engine"]
 
@@ -781,11 +781,7 @@ class Engine:
             state,
             day=day,
             take_profit_date=taken,
-            # Тейк новее того, что видел движок, известен только датой: окна,
-            # в котором он был, в значении нет — шаг 9 закроет всю дату (0075).
-            take_profit_window=(
-                state.take_profit_window if taken == state.take_profit_date else None
-            ),
+            take_profit_window=self._take_window(record, taken),
             last_exit_date=_later(state.last_exit_date, record.last_exit_date),
             entries_closed_date=_later(
                 state.entries_closed_date, record.entries_closed_date
@@ -794,10 +790,32 @@ class Engine:
         entry = JournalEntry(
             at=moment,
             event="День до запуска принят",
-            reason=self._day_words(record, stale),
+            reason=self._day_words(record, stale, moment),
         )
         self._publish((entry,))
         return (entry,)
+
+    def _take_window(self, record: DayRecord, taken: date | None) -> WindowDay | None:
+        """Окно, которое закрыл тейк, после приёма дня до запуска (решение 0075, п. 6).
+
+        Своё окно движка остаётся, если своя дата тейка не старше пришедшей
+        и окно известно: значение, собранное до сделки этой сессии, её тейк
+        не отменяет. Иначе окно — по моменту сделки тейка из значения, тем же
+        правилом, что у сделки в сессии (`window_ahead`): утренний тейк
+        до перезапуска вечер не закрывает (`/review` №1, `/risk` №4). Момента
+        нет (запись старше поля) — `None`, и шаг 9 закрывает всю дату, как
+        до 0075.
+        """
+        state = self._state
+        if taken == state.take_profit_date and (
+            state.take_profit_window is not None or taken != record.take_profit_date
+        ):
+            return state.take_profit_window
+        if record.take_profit_at is None:
+            return None
+        return window_ahead(
+            record.take_profit_at, self._settings.window, self._settings.extra_windows
+        )
 
     def adopt_position(
         self, held: tuple[Side, float, float], *, at: datetime
@@ -820,7 +838,28 @@ class Engine:
         self._publish((entry,))
         return (entry,)
 
-    def _day_words(self, record: DayRecord, stale: bool) -> str:
+    def _take_words(self, record: DayRecord, moment: datetime) -> str:
+        """Тейк дня до запуска словами: какое окно он закрыл (решение 0075, п. 6)."""
+        at = record.take_profit_at
+        took = "тейк в этот день уже был" + (
+            "" if at is None else f" ({in_moscow(at):%H:%M})"
+        )
+        if not self._settings.stop_after_take_profit:
+            return f"{took}; правило «стоп после тейка» выключено, входы разрешены"
+        mark = self._state.take_profit_window
+        if mark is None or self._state.take_profit_date != record.day:
+            return f"{took} — по правилу «стоп после тейка» новых входов в эту дату не будет"
+        if mark.ended_by(moment):
+            return (
+                f"{took} — по правилу «стоп после тейка» это стоп {mark.label}, "
+                "а оно уже кончилось: следующее окно входит снова"
+            )
+        return (
+            f"{took} — по правилу «стоп после тейка» новых входов до конца "
+            f"{mark.label} не будет; следующее окно входит снова"
+        )
+
+    def _day_words(self, record: DayRecord, stale: bool, moment: datetime) -> str:
         """Что принято о прожитом дне и что из этого следует — словами."""
         parts = [
             f"{record.day:%d.%m.%Y} до запуска: результат дня "
@@ -838,13 +877,7 @@ class Engine:
                 "снимок после запуска"
             )
         if record.take_profit_date == record.day:
-            parts.append(
-                "тейк в этот день уже был — по правилу «стоп после тейка» новых "
-                "входов в эту дату не будет"
-                if self._settings.stop_after_take_profit
-                else "тейк в этот день уже был; правило «стоп после тейка» "
-                "выключено, входы разрешены"
-            )
+            parts.append(self._take_words(record, moment))
         else:
             parts.append("тейка в этот день не было")
         if record.last_exit_date == record.day:

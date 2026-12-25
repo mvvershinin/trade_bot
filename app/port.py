@@ -8128,6 +8128,22 @@ def _engine_startup(
         ), more) if part)
 
 
+#: Поля файла, которые проверяются и подменяются только вместе. Плановое
+#: время — пара: подмена одной половины дала бы окно, которого владелец
+#: счёта не выбирал. Файл с 19:05–23:50 (конец позже 23:00, ответ 25.12.2026)
+#: при подмене одного конца стал бы 19:05–11:30 — окном через полночь,
+#: и робот торговал бы ночью.
+_REPAIRED_TOGETHER: Final[tuple[tuple[str, ...], ...]] = (("window_start", "window_end"),)
+
+
+def _repair_units(values: Settings) -> tuple[tuple[str, ...], ...]:
+    """Поля файла единицами подмены: пары из `_REPAIRED_TOGETHER`, остальные поодиночке."""
+    grouped = {name for unit in _REPAIRED_TOGETHER for name in unit}
+    return _REPAIRED_TOGETHER + tuple(
+        (item.name,) for item in dataclasses.fields(values) if item.name not in grouped
+    )
+
+
 def _numbers_repaired(values: Settings, mode: Mode) -> tuple[Settings, EngineSettings, str]:
     """Поля файла, которых движок не принимает, — в умолчание, вслух.
 
@@ -8139,14 +8155,14 @@ def _numbers_repaired(values: Settings, mode: Mode) -> tuple[Settings, EngineSet
     defaults = Settings()
     fixed: dict[str, Any] = {}
     reasons: list[str] = []
-    for item in dataclasses.fields(values):
-        value = getattr(values, item.name)
-        if value == getattr(defaults, item.name):
+    for unit in _repair_units(values):
+        given = {name: getattr(values, name) for name in unit}
+        if all(value == getattr(defaults, name) for name, value in given.items()):
             continue
         try:
-            _engine_of(defaults.replace(**{item.name: value}), mode)
+            _engine_of(defaults.replace(**given), mode)
         except (ValueError, TypeError) as error:
-            fixed[item.name] = getattr(defaults, item.name)
+            fixed.update({name: getattr(defaults, name) for name in unit})
             reasons.append(str(error))
         except convert.SettingsRefused:
             continue  # зависит от соседнего поля — не этот случай

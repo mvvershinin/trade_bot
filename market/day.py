@@ -186,6 +186,10 @@ class TradingDay:
         результат дня неполон.
     :param entries_closed_date: дата последней команды не позже `day`, которой
         движок закрыл день для входов (`entries_closed_date` ниже).
+    :param take_profit_at: момент того же последнего выхода по тейку, в МСК.
+        По нему движок узнаёт окно, которое закрыл тейк (решение 0075, п. 6):
+        утренний тейк до перезапуска вечер не закрывает. `None` — тейка
+        не было или день собран без моментов.
     """
 
     account: str | None
@@ -198,6 +202,7 @@ class TradingDay:
     last_exit_date: date | None
     foreign: tuple[str, ...] = ()
     entries_closed_date: date | None = None
+    take_profit_at: datetime | None = None
 
     @property
     def realized(self) -> float:
@@ -220,16 +225,17 @@ def day_of(
     """
     gross = commission = 0.0
     unknown = 0
-    took: date | None = None
+    took: datetime | None = None
     left: date | None = None
     for event in events:
-        when = ensure_msk(event.at).date()
+        moment = ensure_msk(event.at)
+        when = moment.date()
         if when > day:
             continue
         if event.exit:
             left = when if left is None else max(left, when)
         if event.take:
-            took = when if took is None else max(took, when)
+            took = moment if took is None else max(took, moment)
         if when != day:
             continue
         gross += event.gross
@@ -244,9 +250,10 @@ def day_of(
         gross=gross,
         commission=commission,
         unknown_commissions=unknown,
-        take_profit_date=took,
+        take_profit_date=None if took is None else took.date(),
         last_exit_date=left,
         foreign=foreign,
+        take_profit_at=took,
     )
 
 
