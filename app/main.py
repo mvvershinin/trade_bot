@@ -460,7 +460,15 @@ _DARK_DISABLED_ROLES: tuple[tuple[str, str], ...] = (
 #: "QAbstractItemView")`): при любой таблице стилей приложения поле таблицы
 #: перестаёт наследовать палитру таблицы и берёт общую — строки легли бы
 #: на цвет полей ввода (снимок 25.12.2026).
+#:
+#: ⚠️ Подсказка (`QToolTip`) — тоже здесь: при любой таблице стилей приложения
+#: Qt рисует подсказки своим бледно-жёлтым фоном, а не `ToolTipBase` палитры.
+#: Светлый текст на нём не читался (снимок владельца 25.12.2026 21:06).
+#: Фон темнее полей: у подсказок тревожных строк текст красный (свой стиль
+#: строки), и на #3b3a40 он давал 3,5:1, на #19181d — 5,5:1.
 _DARK_SHEET = (
+    "QToolTip { background-color: #19181d; color: #fffeff; border: 1px solid #4b4a4f;"
+    " padding: 3px; }"
     "QPushButton:default:enabled:!flat { background-color: #fe817f; color: #2a1213; }"
     "QToolBar QToolButton:checked:enabled { background-color: #50272b; color: #ff7e7c; }"
     "QAbstractItemView { background-color: #252429; alternate-background-color: #29282e;"
