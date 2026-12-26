@@ -142,10 +142,12 @@ SQLite, никакого сервера. Резервная копия = коп�
 
 from __future__ import annotations
 
+import logging
 import pathlib
+import re
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
@@ -153,6 +155,7 @@ from itertools import groupby
 from types import TracebackType
 from typing import Any
 
+from market.account_trades import AccountTrade
 from market.aggregate import build_bars
 from market.candles import MINUTE, MSK, Candle, Timeframe, ensure_msk, floor_to_minute
 from market.commands import (
@@ -213,7 +216,12 @@ from market.synthetic import (
     refuse_synthetic_in_working_base,
 )
 
-__all__ = ["Source", "Coverage", "ContractRow", "WriteStats", "CandleStore", "SCHEMA_VERSION"]
+__all__ = [
+    "Source", "Coverage", "ContractRow", "WriteStats", "CandleStore", "SCHEMA_VERSION",
+    "StoreRefused", "backups_of",
+]
+
+log = logging.getLogger(__name__)
 
 #: Версия схемы. Меняется, когда меняется **смысл** записанного, а не только
 #: набор колонок.
@@ -310,6 +318,26 @@ __all__ = ["Source", "Coverage", "ContractRow", "WriteStats", "CandleStore", "SC
 #: ⚠️ Следующая сборка, которая сама подаёт заявки, обязана задать этот
 #: вопрос заново: откат **на неё** с базы, где журнал держит больше, чем
 #: она читает, — уже случай 5 → 6.
+#:
+#: 7 без подъёма (25.12.2026, F-004, решение 0076). В базе поселились сделки
+#: счёта у брокера (`account_trade`, `market.account_trades`). Вывод тот же,
+#: что 11.10.2026: таблица новая, смысл прежних строк не меняется, а сборка
+#: 0.3.x на такой базе не теряет ни предохранителя, ни строки — сделок счёта
+#: она не читает вовсе, итог и первый убыток дня считает по `broker_execution`,
+#: куда эти строки не пишутся (0072). Поднятая версия отняла бы откат
+#: на 0.3.x, ничего не защитив.
+#:
+#: 7 без подъёма (26.12.2026, F-004). У сделки счёта — ГО на момент сделки
+#: (`_LATE_COLUMNS`). Вывод тот же: 0.3.x этой таблицы не знает и ничего
+#: не теряет. Копия базы всё равно снимается — перед `ADD COLUMN`
+#: к выпущенной таблице (`_guard_the_upgrade`). В базе владельца от сборки
+#: того же дня остались колонка `account_trade.contract_amount` и таблица
+#: `order_commission`: программа их не читает и не пишет, база с ними
+#: открывается без копии (`_guard_the_upgrade` смотрит только недостающее).
+#:
+#: ⚠️ **Перед любым подъёмом рядом с базой ложится её копия** (решение 0076
+#: п. 6, `CandleStore._copy_before_upgrade`): замена файлов программы новой
+#: версией не должна стоить журналов, если миграция пошла не так.
 SCHEMA_VERSION = 7
 
 #: Начиная с этой версии ключ `ts` — гарантированно начало минуты. База
@@ -717,6 +745,54 @@ CREATE TABLE IF NOT EXISTS account_opening (
     account=_COMMAND_ACCOUNT_COLUMN,
 )
 
+#: Колонки сделки счёта — в порядке записи и чтения (`AccountTrade`).
+#: Текст здесь чужой — ответ брокера — и идёт через чистку (`_clean`),
+#: как весь остальной текст базы. Сторона не чистится, а проверяется:
+#: `CHECK` в таблице и `CommandSide` на чтении.
+_ACCOUNT_TRADE_COLUMNS: tuple[str, ...] = (
+    "account", "trade_num", "order_num", "ticker", "class_code",
+    "side", "volume", "price", "at", "go",
+)
+_ACCOUNT_TRADE_TEXT_COLUMNS: tuple[str, ...] = ("account", "ticker", "class_code")
+
+#: ГО сделки счёта на момент сделки (26.12.2026, ответ владельца счёта:
+#: «цена 220 125, а платили около 22 тысяч»). Дописано к выпущенной таблице —
+#: одним определением на два места (`_LATE_COLUMNS`), как счёт команды.
+#: Пусто — неизвестно (`market.account_trades.AccountTrade.go`).
+_TRADE_GO_COLUMN = "go REAL CHECK (go >= 0)"
+
+#: Сделки счёта у брокера (`market.account_trades`, решение 0076): **все**,
+#: робота тоже. Отделение сделок робота — при чтении, сверкой с исполнениями.
+#:
+#: ⚠️ Отдельная таблица, а не `broker_execution`: оттуда читают итог дня
+#: и первый убыток дня (0072), и чужая сделка, легшая туда, сдвинула бы
+#: деньги дня робота. Номер схемы не поднят — шапка `SCHEMA_VERSION`.
+#:
+#: Ключ — счёт и номер сделки биржи: повтор той же сделки второй строки
+#: не даёт (`record_account_trades`, `ON CONFLICT DO NOTHING`). Время —
+#: секунды эпохи, как у `broker_execution.at` (`_to_ts`).
+_ACCOUNT_TRADE_TABLE = """
+CREATE TABLE IF NOT EXISTS account_trade (
+    account    TEXT    NOT NULL,
+    trade_num  INTEGER NOT NULL,
+    order_num  INTEGER,
+    ticker     TEXT    NOT NULL,
+    class_code TEXT,
+    side       TEXT    NOT NULL CHECK (side IN ({sides})),
+    volume     INTEGER NOT NULL CHECK (volume >= 1),
+    price      REAL    NOT NULL,
+    at         INTEGER NOT NULL,
+    {go},
+    PRIMARY KEY (account, trade_num)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS account_trade_by_time
+    ON account_trade (account, at);
+""".format(
+    sides=_sql_values(_COMMAND_SIDE_VALUES),
+    go=_TRADE_GO_COLUMN,
+)
+
 
 #: Колонки, дописанные к уже выпущенной таблице: таблица, колонка, определение.
 #: Определение — то же, по которому новую таблицу заводит `_SCHEMA`, одной
@@ -729,9 +805,12 @@ CREATE TABLE IF NOT EXISTS account_opening (
 #: * счёт команды (28.10.2026, `D-176`) — журнал команд шага 1 уже стоит
 #:   в базе владельца; строки прежней сборки получают пустой счёт и роняют
 #:   чтение (`BrokerCommand`), а не уходят в сверку чужим счётом.
+#: * ГО сделки счёта (26.12.2026) — `account_trade` уже стоит в базе
+#:   владельца (205 строк); строки прежней сборки получают пустое ГО.
 _LATE_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("journal_order", "phase", _ORDER_PHASE_COLUMN),
     ("broker_command", "account", _COMMAND_ACCOUNT_COLUMN),
+    ("account_trade", "go", _TRADE_GO_COLUMN),
 )
 
 def _session_table(name: str) -> str:
@@ -942,6 +1021,8 @@ CREATE TABLE IF NOT EXISTS contract (
 
 {broker_tables}
 
+{account_trade_table}
+
 -- Сторожа журнала вынесены в `_GUARDS` (ниже по файлу) и **пересоздаются
 -- при каждом открытии базы**: тело сторожа принадлежит коду, а не файлу.
 -- `CREATE TRIGGER IF NOT EXISTS` здесь стоял бы напрасно — обезвреженный
@@ -955,6 +1036,7 @@ CREATE TABLE IF NOT EXISTS contract (
     order_phase=_ORDER_PHASE_COLUMN,
     trade_identity=", ".join(_TRADE_IDENTITY),
     broker_tables=_BROKER_TABLES,
+    account_trade_table=_ACCOUNT_TRADE_TABLE,
 )
 
 
@@ -1581,6 +1663,25 @@ def _execution_of(row: tuple[Any, ...]) -> BrokerExecution:
     )
 
 
+def _account_trade_of(row: tuple[Any, ...]) -> AccountTrade:
+    """Собрать сделку счёта из строки в порядке `_ACCOUNT_TRADE_COLUMNS`."""
+    named = dict(zip(_ACCOUNT_TRADE_COLUMNS, row, strict=True))
+    order_num = named["order_num"]
+    class_code = named["class_code"]
+    return AccountTrade(
+        trade_num=int(named["trade_num"]),
+        order_num=None if order_num is None else int(order_num),
+        ticker=str(named["ticker"]),
+        side=CommandSide(str(named["side"])),
+        volume=int(named["volume"]),
+        price=float(named["price"]),
+        at=_from_ts(int(named["at"])),
+        account=str(named["account"]),
+        class_code=None if class_code is None else str(class_code),
+        go=_maybe_number(named["go"]),
+    )
+
+
 #: Колонки прогона для чтения — в том же порядке, которого ждёт `_session_of`.
 #: Собирается из `_SESSION_COLUMNS`, а не пишется отдельной строкой: два
 #: списка одних и тех же колонок разошлись бы молча.
@@ -1636,6 +1737,113 @@ def _journal_filter(
         where.append(f"{column} < ?")
         args.append(_to_ts(until))
     return where, args
+
+
+# -- копия перед подъёмом схемы и отказ открыть базу (решение 0076 п. 6) -----
+
+
+class StoreRefused(RuntimeError):
+    """База не открыта, и данные в ней не тронуты. Текст — для человека.
+
+    Говорит, что случилось, где файл и что делать: `app/main.py` показывает
+    его окном как есть. Наследник `RuntimeError`, потому что прежний отказ
+    «база новее программы» был им, и ловящие его места остаются верными.
+    """
+
+
+#: Сколько копий базы, сделанных перед подъёмом схемы, лежит рядом с ней.
+#: Две, а не одна: копия последнего подъёма бывает уже копией базы, которую
+#: этот подъём и испортил бы, — тогда нужна предыдущая.
+_KEPT_BACKUPS = 2
+
+
+@dataclass(frozen=True, slots=True)
+class _Backup:
+    """Копия базы рядом с ней: файл, схема, с которой её сняли, и порядок."""
+
+    path: pathlib.Path
+    version: int
+    order: tuple[str, int]
+
+
+def _backup_pattern(db: pathlib.Path) -> re.Pattern[str]:
+    """Имя копии: `candles.backup-v6-20261225-143005.sqlite3`.
+
+    Прежняя схема и момент МСК; при совпадении секунды — `-2`, `-3`. Чужой
+    файл рядом с базой (свою копию человек называет как угодно) этому
+    образцу не подходит и чисткой копий не удаляется.
+    """
+    return re.compile(
+        re.escape(db.stem) + r"\.backup-v(\d+)-(\d{8}-\d{6})(?:-(\d+))?"
+        + re.escape(db.suffix) + r"\Z"
+    )
+
+
+def _backups(db: pathlib.Path) -> list[_Backup]:
+    """Копии этой базы рядом с ней, новые первыми."""
+    pattern = _backup_pattern(db)
+    try:
+        names = [path for path in db.parent.iterdir() if path.is_file()]
+    except OSError:
+        return []
+    found = [
+        _Backup(path, int(match[1]), (match[2], int(match[3] or 1)))
+        for path in names
+        if (match := pattern.match(path.name))
+    ]
+    return sorted(found, key=lambda backup: backup.order, reverse=True)
+
+
+def backups_of(db: pathlib.Path | str) -> tuple[pathlib.Path, ...]:
+    """Копии базы, сделанные перед подъёмом схемы, новые первыми."""
+    return tuple(backup.path for backup in _backups(pathlib.Path(db)))
+
+
+def _backup_target(db: pathlib.Path, version: int, moment: datetime) -> pathlib.Path:
+    """Свободное имя под копию базы схемы `version`, снятую в `moment`."""
+    base = f"{db.stem}.backup-v{version}-{ensure_msk(moment):%Y%m%d-%H%M%S}"
+    target = db.with_name(base + db.suffix)
+    taken = 1
+    while target.exists():
+        taken += 1
+        target = db.with_name(f"{base}-{taken}{db.suffix}")
+    return target
+
+
+def _drop_old_backups(db: pathlib.Path, kept: pathlib.Path) -> None:
+    """Оставить рядом с базой `_KEPT_BACKUPS` копий: только что снятую и новейшие.
+
+    Только что снятая не удаляется ни при каком порядке имён: часы машины,
+    переведённые назад, дали бы ей самый старый момент, и чистка снесла бы
+    ровно ту копию, ради которой всё делалось. Неудача удаления — строка
+    в лог, а не отказ: данные целы, лишний файл занимает место, и только.
+    """
+    others = [backup for backup in _backups(db) if backup.path != kept]
+    for old in others[_KEPT_BACKUPS - 1:]:
+        try:
+            old.path.unlink()
+        except OSError as error:
+            log.warning("старая копия базы %s не удалена: %s", old.path, error)
+
+
+def _newer_refusal(db: pathlib.Path, version: int) -> StoreRefused:
+    """Отказ «база от более новой версии программы» — с тем, что делать."""
+    fitting = [backup for backup in _backups(db) if backup.version <= SCHEMA_VERSION]
+    if fitting:
+        back = (
+            "Или верните копию, сделанную до обновления: закройте программу, "
+            f"переложите {db.name} в другую папку (в нём журналы новой версии) "
+            f"и переименуйте {fitting[0].path.name} в {db.name}."
+        )
+    else:
+        back = "Копии базы, сделанной до обновления, рядом с ней нет."
+    return StoreRefused(
+        f"База {db} создана более новой версией программы (схема {version}, "
+        f"а эта версия понимает схему не новее {SCHEMA_VERSION}). Открывать её "
+        "нельзя: старый код перезапишет то, чего не понимает. Данные в базе "
+        "не тронуты.\nЧто делать: запустите ту версию программы, которой база "
+        f"создана. {back}"
+    )
 
 
 class CandleStore:
@@ -1721,6 +1929,13 @@ class CandleStore:
             # флага неявный DELETE **не поднимает** `BEFORE DELETE`: строка
             # журнала подменяется молча. Проверено пробой в обе стороны.
             self._db.execute("PRAGMA recursive_triggers = ON")
+            #: Копия базы, снятая этим открытием перед подъёмом схемы. `None` —
+            #: норма: подъёма не было или база была пустой.
+            self.backup: pathlib.Path | None = None
+            # ⚠️ До `_SCHEMA`, а не после: отказ «база новее» не дописывает
+            # в чужую схему ни таблицы, а копия снимается с базы, какой её
+            # оставила прежняя сборка, без таблиц этой.
+            self._guard_the_upgrade()
             self._db.executescript(_SCHEMA)
             # ⚠️ Миграции идут **до** установки сторожей, а не после. Пересборка
             # таблицы прогонов (3 → 4) сносит вместе со старой таблицей и её
@@ -1728,6 +1943,7 @@ class CandleStore:
             # осталась бы открытой без охраны до следующего запуска.
             taken_down = self._check_version()
             self._add_late_columns()
+            self._forget_broker_zero_margins()
             #: Сторожа, чьё тело в базе разошлось с телом в коде и было заменено
             #: при открытии. Пусто — норма. Не пусто означает, что базу правили
             #: мимо программы: сторожа вернули, данные — нет.
@@ -1798,21 +2014,104 @@ class CandleStore:
             self._db.execute(body)
         return tuple(replaced)
 
+    def _guard_the_upgrade(self) -> None:
+        """Пустить базу к миграциям: новее программы — отказ, старше — сперва копия.
+
+        Свежая пустая база (таблиц нет) копии не требует: терять в ней нечего.
+
+        Копия снимается и без подъёма номера, если выпущенной таблице недостаёт
+        колонки из `_LATE_COLUMNS` (26.12.2026, сумма и ГО сделок счёта):
+        `ADD COLUMN` строк не трогает, но правка схемы базы владельца без копии
+        против решения 0076 п. 6, а номер не поднят по п. 5 — откат на 0.3.x.
+        """
+        version = int(self._db.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
+            raise _newer_refusal(self.path, version)
+        if str(self.path) == ":memory:":
+            return
+        if version == SCHEMA_VERSION:
+            missing = self._missing_late_columns()
+            if missing:
+                self.backup = self._copy_before_upgrade(
+                    version, what=f"новые колонки {', '.join(missing)}"
+                )
+            return
+        tables = self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1"
+        ).fetchone()
+        if tables is not None:
+            self.backup = self._copy_before_upgrade(version)
+
+    def _missing_late_columns(self) -> list[str]:
+        """Колонки `_LATE_COLUMNS`, которых нет у **существующей** таблицы: `таблица.колонка`.
+
+        Таблицы нет вовсе — не в счёт: её заведёт `_SCHEMA` сразу с колонкой.
+        """
+        missing: list[str] = []
+        for table, column, _ in _LATE_COLUMNS:
+            present = {
+                str(row[1]) for row in self._db.execute(f"PRAGMA table_info({table})")
+            }
+            if present and column not in present:
+                missing.append(f"{table}.{column}")
+        return missing
+
+    def _copy_before_upgrade(self, version: int, *, what: str = "") -> pathlib.Path:
+        """Снять копию базы рядом с ней. Не вышло — отказ, и миграции не будет.
+
+        Прежние данные важнее новой схемы: миграция без копии, упавшая
+        на середине, оставила бы человеку после обновления пустые журналы
+        и нечего вернуть.
+
+        `VACUUM INTO`, а не `Connection.backup`: тот же согласованный снимок,
+        но одним оператором на уже открытом соединении. Второе соединение
+        держало бы ещё один дескриптор файла (на Windows он мешает переложить
+        файлы после отказа) и обходило бы единственный вход в базу, через
+        который её открытие проверяется подменой соединения.
+
+        :raises StoreRefused: копия не легла — нет места, нет прав на папку.
+            Недописанный файл копии убирается.
+        """
+        change = what or f"схема {version} → {SCHEMA_VERSION}"
+        target: pathlib.Path | None = None
+        try:
+            target = _backup_target(self.path, version, datetime.now(MSK))
+            self._db.execute("VACUUM INTO ?", (str(target),))
+        except (sqlite3.Error, OSError) as error:
+            if target is not None:
+                with suppress(OSError):
+                    target.unlink(missing_ok=True)
+            # Нет места, нет прав — `OperationalError` и `OSError`; прочее
+            # от SQLite при чтении всей базы подряд — повреждённый файл.
+            disk = isinstance(error, sqlite3.OperationalError | OSError)
+            todo = (
+                "освободите место на диске и проверьте, что в папку "
+                f"{self.path.parent} можно писать, затем запустите программу снова."
+                if disk else
+                "база, похоже, повреждена: верните копию, снятую перед прошлым "
+                "обновлением, или резервную копию папки с данными."
+            )
+            raise StoreRefused(
+                f"Перед обновлением базы {self.path} ({change}) не удалось сделать её копию"
+                f"{'' if target is None else f' {target.name}'}: {error}. "
+                f"Обновление не сделано, данные в базе не тронуты.\nЧто делать: {todo}"
+            ) from error
+        log.info("перед обновлением базы (%s) снята копия: %s", change, target)
+        _drop_old_backups(self.path, target)
+        return target
+
     def _check_version(self) -> dict[str, str]:
         """Довести схему базы до текущей. Возвращает сторожей, снятых миграцией.
 
         Снятые сторожа (имя → тело из файла) идут в `_install_guards`: без
         них подмена, сделанная до обновления программы, исчезала бы вместе
         с пересборкой таблицы и в `replaced_guards` не попадала.
+
+        База новее программы сюда не доходит: её отвергает `_guard_the_upgrade`
+        раньше, чем `_SCHEMA` что-либо в ней заведёт.
         """
         version = int(self._db.execute("PRAGMA user_version").fetchone()[0])
-        if version > SCHEMA_VERSION:
-            raise RuntimeError(
-                f"база {self.path} создана более новой версией программы "
-                f"(схема {version} против {SCHEMA_VERSION}). Открывать её нельзя: "
-                "старый код перезапишет то, чего не понимает"
-            )
-        if version == SCHEMA_VERSION:
+        if version >= SCHEMA_VERSION:
             return {}
         # Миграции идут цепочкой, каждая от своей отметки. Раньше здесь стояло
         # безусловное «сделать всё»: пока версия была одна, это совпадало
@@ -1876,6 +2175,17 @@ class CandleStore:
             }
             if column not in present:
                 self._db.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+
+    def _forget_broker_zero_margins(self) -> None:
+        """Стереть ГО 0 у сделок счёта: это ноль брокера, а не ГО (F-004, 26.12.2026).
+
+        Сборка того же дня писала поле `go` списка сделок, а живьём оно 0
+        у всех 205 сделок. Ноль, оставленный в базе, стоял бы в «Сделках»
+        как «0 ₽» и по правилу «первое значение навсегда» не пускал бы
+        настоящее ГО. Своё ГО программа пишет только больше нуля, поэтому
+        стирание идемпотентно; номер схемы не трогается (шапка `SCHEMA_VERSION`).
+        """
+        self._db.execute("UPDATE account_trade SET go = NULL WHERE go = 0")
 
     def _drop_provisional_minutes(self) -> int:
         """Снять минуты догрузки у брокера: в них оборот, а не контракты.
@@ -4012,6 +4322,37 @@ class CandleStore:
             )
         )
 
+    def robot_fills(
+        self, start: datetime, end: datetime, *, account: str
+    ) -> tuple[tuple[BrokerExecution, BrokerCommand], ...]:
+        """Исполнения робота за `[start, end)` на счёте `account` — с их командами создания.
+
+        Для отделения сделок робота от сделок счёта «С биржи» (решение 0076,
+        `app.account_trades.split_by_robot`). Исполнение без команды или
+        по команде другого счёта сюда не входит: это не робот этого счёта.
+        Порядок — по времени исполнения.
+        """
+        if start.tzinfo is None or end.tzinfo is None:
+            raise ValueError("период исполнений без часового пояса")
+        command_columns = ", ".join(f"c.{name}" for name in _COMMAND_COLUMNS)
+        rows = self._db.execute(
+            "SELECT " + ", ".join(f"e.{name}" for name in _EXECUTION_COLUMNS)
+            + f", c.id, {command_columns} "
+            "FROM broker_execution AS e "
+            "JOIN broker_command AS c ON c.client_order_id = e.client_order_id "
+            "WHERE c.account = ? AND c.action = ? AND e.at >= ? AND e.at < ? "
+            "ORDER BY e.at, e.id",
+            (
+                self._clean(account), CommandAction.CREATE.value,
+                _to_ts(start), _to_ts(end),
+            ),
+        )
+        width = len(_EXECUTION_COLUMNS)
+        return tuple(
+            (_execution_of(row[:width]), _command_of(row[width:]).command)
+            for row in rows
+        )
+
     def order_fill_times(self) -> tuple[OrderFillTimes, ...]:
         """Подача и исполнения заявок движка по журналу команд — строка на имя в прогоне.
 
@@ -4036,6 +4377,114 @@ class CandleStore:
                 (CommandAction.CREATE.value,),
             )
         )
+
+    # -- сделки счёта у брокера (`market.account_trades`, решение 0076) ------
+
+    def record_account_trades(self, trades: Sequence[AccountTrade]) -> int:
+        """Записать сделки счёта. Возврат — сколько легло новых.
+
+        Сделка, уже лежащая под тем же счётом и номером, второй строки
+        не даёт: догрузка по страницам с последней сохранённой сделки
+        повторяет её на стыке каждый раз. Повтор внутри одной пачки — так же.
+        В `broker_execution` ничего не пишется (0072).
+
+        У лежащей строки дописывается только ГО, и только в пустое
+        (26.12.2026): первая запись могла лечь до того, как программа узнала
+        ГО на контракт, а перечитывание стыка приносит его следующим заходом.
+        Прочие поля лежащей строки не переписываются, пустота не стирает
+        записанное.
+
+        Возврат — после фиксации; сбой записи — исключение наружу.
+        """
+        rows = [self._account_trade_values(trade) for trade in trades]
+        if not rows:
+            return 0
+        names = ", ".join(_ACCOUNT_TRADE_COLUMNS)
+        marks = ", ".join("?" * len(_ACCOUNT_TRADE_COLUMNS))
+        count = "SELECT COUNT(*) FROM account_trade"
+        with self._transaction():
+            (before,) = self._db.execute(count).fetchone()
+            self._db.executemany(
+                f"INSERT INTO account_trade ({names}) VALUES ({marks}) "
+                "ON CONFLICT (account, trade_num) DO UPDATE SET "
+                # Первое значение ГО — навсегда: ГО на момент сделки (владелец
+                # 26.12.2026: «ГО на сейчас или на момент подачи заявки?»).
+                # Повторное чтение только дописывает пустое.
+                "go = COALESCE(go, excluded.go)",
+                rows,
+            )
+            (after,) = self._db.execute(count).fetchone()
+        return int(after) - int(before)
+
+    def _account_trade_values(self, trade: AccountTrade) -> tuple[object, ...]:
+        """Сделка по колонкам, в порядке `_ACCOUNT_TRADE_COLUMNS`; текст чищен."""
+        values: dict[str, object] = {
+            "account": trade.account,
+            "trade_num": int(trade.trade_num),
+            "order_num": None if trade.order_num is None else int(trade.order_num),
+            "ticker": trade.ticker,
+            "class_code": trade.class_code,
+            "side": CommandSide(trade.side).value,
+            "volume": int(trade.volume),
+            "price": float(trade.price),
+            "at": _to_ts(trade.at),
+            "go": _maybe_number(trade.go),
+        }
+        for name in _ACCOUNT_TRADE_TEXT_COLUMNS:
+            if values[name] is not None:
+                values[name] = self._clean(str(values[name]))
+        return tuple(values[name] for name in _ACCOUNT_TRADE_COLUMNS)
+
+    def account_trades(
+        self, start: datetime, end: datetime, *, account: str
+    ) -> tuple[AccountTrade, ...]:
+        """Сделки счёта за `[start, end)` по времени сделки, по возрастанию.
+
+        Граница полуоткрыта, как у прочих периодов базы: соседние запросы
+        стыкуются без пересечения и без пропуска сделки на стыке. При равном
+        времени — по номеру сделки биржи.
+        """
+        return tuple(
+            _account_trade_of(row)
+            for row in self._db.execute(
+                "SELECT " + ", ".join(_ACCOUNT_TRADE_COLUMNS) + " FROM account_trade "
+                "WHERE account = ? AND at >= ? AND at < ? ORDER BY at, trade_num",
+                (self._clean(account), _to_ts(start), _to_ts(end)),
+            )
+        )
+
+    def latest_account_trade_at(self, account: str) -> datetime | None:
+        """Время последней сохранённой сделки счёта; `None` — сделок нет."""
+        (latest,) = self._db.execute(
+            "SELECT MAX(at) FROM account_trade WHERE account = ?",
+            (self._clean(account),),
+        ).fetchone()
+        return None if latest is None else _from_ts(int(latest))
+
+    def latest_trade_account(self) -> str | None:
+        """Счёт самой поздней сохранённой сделки счёта; `None` — сделок нет.
+
+        Окну без связи (F-004): сделки счёта лежат в базе с прошлых подключений,
+        и показывать их можно сразу после запуска, не дожидаясь, пока брокер
+        назовёт счёт.
+        """
+        row = self._db.execute(
+            "SELECT account FROM account_trade ORDER BY at DESC, trade_num DESC LIMIT 1"
+        ).fetchone()
+        return None if row is None else str(row[0])
+
+    def first_live_at(self) -> datetime | None:
+        """Начало первого боевого прогона (`origin = 'live'`); `None` — боя не было.
+
+        С этого момента грузятся сделки счёта в первый раз (решение 0076 п. 4).
+        Боевой прогон не удаляется ничем (сторож `journal_session_evidence_is_kept`),
+        поэтому ответ со временем не сдвигается вперёд.
+        """
+        (first,) = self._db.execute(
+            "SELECT MIN(started_at) FROM journal_session WHERE origin = ?",
+            (RunOrigin.LIVE.value,),
+        ).fetchone()
+        return None if first is None else _from_ts(int(first))
 
     # -- день счёта (`market.day`, решение 0066 Р7) -------------------------
 

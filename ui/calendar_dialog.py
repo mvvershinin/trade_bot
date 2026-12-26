@@ -30,6 +30,12 @@
 а не отметка: окно отметок не ставит, удалили время — день снова такой,
 каким был. Щелчок по такому дню ничего не переключает и говорит почему.
 
+Плановое и повторяющееся время можно **убрать на один день** (0075 п. 10,
+просьба владельца 25.12.2026): кнопка «Убрать на этот день» у строки
+в карточке. Убранная строка остаётся в карточке зачёркнутой, с кнопкой
+«Вернуть». Убрано всё время даты — день не торговый: так отвечает движок
+(`DayRule.ALL_SKIPPED`), окно только рисует.
+
 Конец окна внутри клиринга — предупреждение строкой под полями
 (`ui/clearing.py`), а не отказ: задать такое время можно.
 
@@ -85,7 +91,7 @@ from engine import (
     verdict_of_day,
     windows_of_day,
 )
-from engine.window import ExtraWindow, extra_windows_refusal
+from engine.window import ExtraWindow, SkippedWindow, WorkingHours, extra_windows_refusal
 from ui.clearing import clearing_warning
 from ui.formatting import to_msk
 from ui.models import WEEKDAYS, CalendarDay
@@ -126,8 +132,10 @@ PLUS_SIZE = 20
 CORNER_GAP = 3
 
 #: Время, которое стоит в полях «Добавить время», пока человек его не сменил.
-#: Пример из просьбы владельца счёта; ничего не значит, пока не нажата кнопка.
-DEFAULT_EXTRA = (time(18, 0), time(19, 0))
+#: Пример из просьбы владельца счёта (18:00–19:00) с концом до вечернего
+#: клиринга: с 19:00 каждое открытие календаря начиналось с оранжевого
+#: предупреждения про время, которого человек не вводил.
+DEFAULT_EXTRA = (time(18, 0), time(18, 45))
 
 #: Правило слияния словами — когда добавляемое время ни с чем не сливается.
 MERGE_RULE = (
@@ -503,9 +511,12 @@ class CalendarDialog(QDialog):
         exchange: Mapping[date, bool] | None = None,
         parent: QWidget | None = None,
         *,
-        planned: TradingWindow | None = None,
-        extra: Iterable[ExtraWindow] = (),
+        hours: WorkingHours | None = None,
     ) -> None:
+        """`hours` — плановое, дополнительное и убранное время из настроек.
+
+        `None` — плановое по умолчанию, без дополнительного и убранного.
+        """
         super().__init__(parent)
         self.setWindowTitle("Торговые дни и дополнительное время")
         self.setModal(True)
@@ -514,8 +525,12 @@ class CalendarDialog(QDialog):
         self._marks: dict[date, bool] = {mark.day: mark.trading for mark in marks}
         #: Что сказала биржа. Только чтение: мышкой не снимается.
         self._exchange: dict[date, bool] = dict(exchange or {})
-        self._planned = planned if planned is not None else TradingWindow()
-        self._extra: list[ExtraWindow] = list(dict.fromkeys(extra))
+        given = hours if hours is not None else WorkingHours(TradingWindow())
+        self._planned = given.planned
+        self._extra: list[ExtraWindow] = list(dict.fromkeys(given.extra))
+        #: Время, убранное на даты (0075 п. 10). Отметка, а не удаление:
+        #: «Вернуть» снимает её, и время снова действует в эту дату.
+        self._skipped: list[SkippedWindow] = list(dict.fromkeys(given.skipped))
         self._today = msk_today()
         self._chosen = self._today
         self._build()
@@ -537,6 +552,10 @@ class CalendarDialog(QDialog):
     def extra_windows(self) -> tuple[ExtraWindow, ...]:
         """Дополнительное время: сначала повторяющееся, потом разовое по датам."""
         return tuple(sorted(self._extra, key=_extra_order))
+
+    def skipped_windows(self) -> tuple[SkippedWindow, ...]:
+        """Время, убранное на даты, — по датам и часам."""
+        return tuple(sorted(self._skipped, key=lambda one: (one.day, *one.span)))
 
     def set_exchange(self, days: Mapping[date, bool]) -> None:
         """Дни, названные биржей. Приходят снаружи и мышкой не меняются.
@@ -569,15 +588,21 @@ class CalendarDialog(QDialog):
         """Торгуем ли в день — ответ движка с отметками, днями биржи и всем доп. временем.
 
         Время передаётся целиком: разовое на дату делает день торговым, пока
-        оно есть, — правило движка (`DayRule.EXTRA_ONCE`), а не отметка окна.
+        оно есть, — правило движка (`DayRule.EXTRA_ONCE`), а не отметка окна;
+        убранное всё время делает день неторговым (`DayRule.ALL_SKIPPED`).
         """
         return verdict_of_day(
             day,
             trade_in_weekend=_TRADE_IN_WEEKEND,
             calendar=DayMarks.of(self._marks),
             exchange=DayMarks.of(self._exchange),
-            extra_windows=tuple(self._extra),
+            hours=WorkingHours(self._planned, tuple(self._extra), tuple(self._skipped)),
         )
+
+    def _gone(self, day: date, start: time, end: time) -> SkippedWindow | None:
+        """Отметка «убрано» у этих часов на эту дату. Нет — `None`."""
+        wanted = SkippedWindow(day, start, end)
+        return wanted if wanted in self._skipped else None
 
     def _refusal(self, extra: tuple[ExtraWindow, ...]) -> str:
         """Почему движок не примет это доп. время с плановым. Пусто — примет.
@@ -601,18 +626,21 @@ class CalendarDialog(QDialog):
         exchange = self._exchange.get(day)
         spans: list[tuple[int, int, bool]] = []
         if verdict.trading:
-            start = self._planned.start.hour * 60 + self._planned.start.minute
-            end = self._planned.end.hour * 60 + self._planned.end.minute
-            length = (end - start) % MINUTES_IN_DAY or MINUTES_IN_DAY
-            spans.append((start, length, False))
+            planned = self._planned
+            if self._gone(day, planned.start, planned.end) is None:
+                start = planned.start.hour * 60 + planned.start.minute
+                end = planned.end.hour * 60 + planned.end.minute
+                length = (end - start) % MINUTES_IN_DAY or MINUTES_IN_DAY
+                spans.append((start, length, False))
             for one in self._windows_on(day):
+                if one.day is None and self._gone(day, one.start, one.end) is not None:
+                    continue
                 begin = one.start.hour * 60 + one.start.minute
                 spans.append((begin, one.end.hour * 60 + one.end.minute - begin, True))
-        tip = (
-            f"{verdict.why}. Щелчок этого не меняет — сначала удалите это время."
-            if verdict.rule is DayRule.EXTRA_ONCE
-            else _tip(verdict.trading, mine=day in self._marks, exchange=exchange)
-        )
+        if verdict.rule in _RULE_TIPS:
+            tip = _RULE_TIPS[verdict.rule].format(why=verdict.why)
+        else:
+            tip = _tip(verdict.trading, mine=day in self._marks, exchange=exchange)
         return DayLook(trading=verdict.trading, exchange=exchange, spans=tuple(spans), tip=tip)
 
     # ------------------------------------------------------------ поведение
@@ -645,6 +673,16 @@ class CalendarDialog(QDialog):
             self._say(
                 f"{verdict.why}. Щелчок этого не меняет: чтобы не торговать в этот "
                 "день, удалите это время в списке «Всё дополнительное время»."
+            )
+            return
+        if verdict.rule is DayRule.ALL_SKIPPED and day not in self._marks:
+            # День и так не торговый — отметка «не торгуем» ничего бы не дала,
+            # а после «Вернуть» молча держала бы день снятым. Дата выбирается,
+            # чтобы кнопки «Вернуть» оказались перед глазами.
+            self.select(day)
+            self._say(
+                f"{verdict.why}. Щелчок этого не меняет: чтобы торговать в этот день, "
+                "нажмите «Вернуть» у времени в карточке справа."
             )
             return
         if day in self._marks:
@@ -711,10 +749,65 @@ class CalendarDialog(QDialog):
             return
         day = window.day
         was = day is not None and self.verdict(day).trading
+        bare_before = self._bare_days()
         self._extra.remove(window)
+        if day is None and (window.start, window.end) != (self._planned.start, self._planned.end):
+            # Отметки «убрано» у удалённого времени больше не к чему относиться:
+            # оставленные, они молча сработали бы на время, добавленное потом.
+            span = (window.start, window.end)
+            self._skipped = [one for one in self._skipped if one.span != span]
         said = f"Удалено {window.label}."
         if day is not None and was and not self.verdict(day).trading:
             said += f" День {day:%d.%m.%Y} снова не торговый — торговым его делало это время."
+        emptied = sorted(one for one in self._bare_days() - bare_before if one != day)
+        if emptied:
+            said += (
+                f" На {', '.join(f'{one:%d.%m.%Y}' for one in emptied)} времени не осталось — "
+                "там остальное время убрано, и день не торговый."
+            )
+        self._say(said)
+        self._refresh()
+
+    def _bare_days(self) -> set[date]:
+        """Даты, с которых убрано всё время, — ответ движка (`DayRule.ALL_SKIPPED`)."""
+        return {
+            one.day for one in self._skipped
+            if self.verdict(one.day).rule is DayRule.ALL_SKIPPED
+        }
+
+    def _skip(self, start: time, end: time) -> None:
+        """«Убрать на этот день»: плановое или повторяющееся время — только с выбранной даты.
+
+        Остальные дни не трогаются: время со всех дней удаляет «Удалить».
+        Не осталось времени — день не торговый (правило движка), и это
+        сказано строкой под месяцем.
+        """
+        day = self._chosen
+        gone = SkippedWindow(day, start, end)
+        if gone in self._skipped:
+            return
+        self._skipped.append(gone)
+        said = (
+            f"{TradingWindow(start, end).label} убрано на {day:%d.%m.%Y}, "
+            "на другие дни не влияет."
+        )
+        if self.verdict(day).rule is DayRule.ALL_SKIPPED:
+            said += (
+                " Времени в этот день не осталось — день не торговый: робот в него "
+                "не войдёт, открытая позиция закроется накануне по концу окна."
+            )
+        self._say(said)
+        self._refresh()
+
+    def _restore(self, gone: SkippedWindow) -> None:
+        """«Вернуть»: убранное на дату время снова действует в эту дату."""
+        if gone not in self._skipped:
+            return
+        was = self.verdict(gone.day).trading
+        self._skipped.remove(gone)
+        said = f"{TradingWindow(gone.start, gone.end).label} снова действует {gone.day:%d.%m.%Y}."
+        if not was and self.verdict(gone.day).trading:
+            said += " День снова торговый."
         self._say(said)
         self._refresh()
 
@@ -766,7 +859,18 @@ class CalendarDialog(QDialog):
         Зовётся только с набором, который движок примет (`_refusal` пуст):
         иначе `windows_of_day` откажет, и отказ показан строкой окна.
         """
-        return tuple(one.label for one in windows_of_day(day, self._planned, extra))
+        return tuple(
+            one.label
+            for one in windows_of_day(day, self._planned, extra, skipped=tuple(self._skipped))
+        )
+
+    def _spans_on(self, day: date) -> set[tuple[time, time]]:
+        """Часы, действующие в эту дату до слияния: убранные сюда не входят."""
+        spans = {(self._planned.start, self._planned.end)}
+        spans.update((one.start, one.end) for one in self._windows_on(day) if one.day is None)
+        spans -= {one.span for one in self._skipped if one.day == day}
+        spans.update((one.start, one.end) for one in self._windows_on(day) if one.day == day)
+        return spans
 
     def _day_note(self) -> str:
         """«Робот торгует так: 09:30–13:00» — если время этого дня слилось."""
@@ -774,7 +878,7 @@ class CalendarDialog(QDialog):
         if self._refusal(tuple(self._extra)):
             return ""
         answer = self._labels(day, tuple(self._extra))
-        if len(answer) == 1 + len(self._windows_on(day)):
+        if len(answer) == len(self._spans_on(day)):
             return ""
         return (
             f"Робот торгует так: {', '.join(answer)} — пересекающееся и стыкующееся "
@@ -790,9 +894,7 @@ class CalendarDialog(QDialog):
         if len(after) > len(before):
             return MERGE_RULE
         if after == before:
-            spans = {(one.start, one.end) for one in self._windows_on(self._chosen)}
-            spans.add((self._planned.start, self._planned.end))
-            if (candidate.start, candidate.end) in spans:
+            if (candidate.start, candidate.end) in self._spans_on(self._chosen):
                 return "Такое время в этот день уже есть — добавлять нечего."
             return (
                 f"Это время уже покрыто временем этого дня ({', '.join(after)}) — "
@@ -815,7 +917,9 @@ class CalendarDialog(QDialog):
             extra = (*extra, candidate)
         if self._refusal(extra):
             return ""
-        return clearing_warning(windows_of_day(self._chosen, self._planned, extra))
+        return clearing_warning(
+            windows_of_day(self._chosen, self._planned, extra, skipped=tuple(self._skipped))
+        )
 
     @override
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -1060,20 +1164,14 @@ class CalendarDialog(QDialog):
         _repolish(self.day_state)
         self.day_state.setToolTip(verdict.why)
         _clear(self.day_rows)
-        if verdict.trading:
-            self.day_rows.addWidget(self._row(self._planned.label, "plan", "плановое"))
-        else:
+        if not verdict.trading:
             self.day_rows.addWidget(_wrapped(
                 f"Не торгуем. {verdict.why}. "
                 + ("" if closed else "Добавленное «один раз» сделает день торговым, "
                    "пока это время есть.")
             ))
-        for one in self._windows_on(day):
-            if one.day is None and verdict.trading:
-                self.day_rows.addWidget(self._row(_span(one), "repeat", "↻ по рабочим дням"))
-            elif one.day is not None:
-                kind = f"только {day:%d.%m}" + ("" if verdict.trading else " · не действует")
-                self.day_rows.addWidget(self._row(_span(one), "once", kind, one))
+        for row in self._time_rows(day, trading=verdict.trading):
+            self.day_rows.addWidget(row)
         note = self._day_note() if verdict.trading else ""
         if note:
             self.day_rows.addWidget(_wrapped(note, kind="accent"))
@@ -1094,30 +1192,88 @@ class CalendarDialog(QDialog):
                 "↻ каждый торговый день" if one.day is None
                 else f"{short_day(one.day)} · один раз"
             )
-            self.all_rows.addWidget(self._row(_span(one), "list", said, one))
+            self.all_rows.addWidget(self._row(_span(one), "list", said, self._drop_action(one)))
 
-    def _row(self, span: str, kind: str, said: str, window: ExtraWindow | None = None) -> QWidget:
-        """Строка времени: «09:30–11:30  [плановое]  ×»."""
+    def _time_rows(self, day: date, *, trading: bool) -> list[QWidget]:
+        """Строки «Время в этот день»: плановое, повторяющееся, разовое (0075 п. 10).
+
+        У планового и повторяющегося — «Убрать на этот день»; у повторяющегося
+        рядом «Удалить» — со всех дней. Убранное остаётся строкой, зачёркнутым,
+        с «Вернуть» — и в неторговый день тоже: иначе день, с которого убрано
+        всё время, вернуть было бы негде.
+        """
+        rows: list[QWidget] = []
+        dated = [one for one in self._windows_on(day) if one.day is not None]
+        steady = [(self._planned.label, self._planned.start, self._planned.end, None)] + [
+            (_span(one), one.start, one.end, one)
+            for one in self._windows_on(day) if one.day is None
+        ]
+        for span, start, end, repeating in steady:
+            gone = self._gone(day, start, end)
+            if gone is not None:
+                rows.append(self._row(
+                    span, "skipped", f"убрано на {day:%d.%m}", self._restore_action(gone),
+                    struck=True,
+                ))
+            elif trading and repeating is None:
+                rows.append(self._row(span, "plan", "плановое", self._skip_action(start, end)))
+            elif trading and repeating is not None:
+                rows.append(self._row(
+                    span, "repeat", "↻ каждый день",
+                    self._skip_action(start, end), self._drop_action(repeating),
+                ))
+        for one in dated:
+            kind = f"только {day:%d.%m}" + ("" if trading else " · не действует")
+            rows.append(self._row(_span(one), "once", kind, self._drop_action(one)))
+        return rows
+
+    def _drop_action(self, window: ExtraWindow) -> _Action:
+        """«Удалить» — время целиком, со всех дней, если оно повторяющееся."""
+        return ("drop", "Удалить", f"Удалить {window.label}", lambda: self._drop(window))
+
+    def _skip_action(self, start: time, end: time) -> _Action:
+        """«Убрать на этот день» — только с выбранной даты."""
+        said = f"Убрать {TradingWindow(start, end).label} на {self._chosen:%d.%m.%Y}"
+        return ("skip", "Убрать на этот день", said, lambda: self._skip(start, end))
+
+    def _restore_action(self, gone: SkippedWindow) -> _Action:
+        """«Вернуть» — убранное время снова действует в эту дату."""
+        said = f"Вернуть {TradingWindow(gone.start, gone.end).label} на {gone.day:%d.%m.%Y}"
+        return ("restore", "Вернуть", said, lambda: self._restore(gone))
+
+    @staticmethod
+    def _row(span: str, kind: str, said: str, *actions: _Action, struck: bool = False) -> QWidget:
+        """Строка времени: «09:30–11:30  [плановое]  [Убрать на этот день]».
+
+        `struck` — время убрано на эту дату: зачёркнуто и приглушено.
+        """
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(8, 3, 2, 3)
         time_label = QLabel(span)
         bold = QFont(time_label.font())
         bold.setBold(True)
+        bold.setStrikeOut(struck)
         time_label.setFont(bold)
+        if struck:
+            time_label.setProperty("kind", "dim")
         chip = QLabel(said)
         chip.setProperty("kind", kind)
         layout.addWidget(time_label)
         layout.addWidget(chip)
+        # Кнопки — словом, в рамке и сразу за меткой, а не «×» у правого края:
+        # значок без рамки на тёмном фоне не находился, а край карточки его
+        # обрезал (владелец счёта 25.12.2026 не нашёл, как убрать время).
+        for name, text, tip, slot in actions:
+            button = QPushButton(text)
+            button.setObjectName(name)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setAutoDefault(False)
+            button.setToolTip(tip)
+            button.setAccessibleName(tip)
+            button.clicked.connect(slot)
+            layout.addWidget(button)
         layout.addStretch(1)
-        if window is not None:
-            drop = QToolButton()
-            drop.setText("×")
-            drop.setAutoRaise(True)
-            drop.setToolTip(f"Удалить {window.label}")
-            drop.setAccessibleName(f"Удалить {window.label}")
-            drop.clicked.connect(lambda: self._drop(window))
-            layout.addWidget(drop)
         return row
 
     def _say(self, text: str, *, alarming: bool = False) -> None:
@@ -1162,6 +1318,18 @@ class CalendarDialog(QDialog):
 
 
 # ---------------------------------------------------------------- помощники
+
+
+#: Кнопка строки времени: имя для таблицы стилей, надпись, подсказка
+#: (она же имя для экранного диктора) и что сделать по нажатию.
+_Action = tuple[str, str, str, Callable[[], None]]
+
+#: Подсказка у дня, который торговым или неторговым сделало время, а не отметка:
+#: щелчок по нему отметку не ставит, и подсказка говорит, что делать вместо.
+_RULE_TIPS: dict[DayRule, str] = {
+    DayRule.EXTRA_ONCE: "{why}. Щелчок этого не меняет — сначала удалите это время.",
+    DayRule.ALL_SKIPPED: "{why}.",
+}
 
 
 def _extra_order(window: ExtraWindow) -> tuple[bool, date, int]:
@@ -1278,6 +1446,17 @@ def _sheet(look: Shades, good: QColor, danger: QColor, warning: QColor) -> str:
         " border-radius: 6px; padding: 6px 16px; }"
         "QPushButton#once:disabled, QPushButton#repeat:disabled {"
         f" background: {look.raised.name()}; color: {look.faint.name()}; }}"
+        f"QPushButton#drop {{ color: {danger.name()}; border: 1px solid {danger.name()};"
+        " border-radius: 6px; padding: 2px 10px; background: transparent; }"
+        f"QPushButton#drop:hover {{ background: {blend(look.sheet, danger, 0.25).name()}; }}"
+        f"QPushButton#skip {{ color: {look.text.name()}; border: 1px solid {look.dim.name()};"
+        " border-radius: 6px; padding: 2px 10px; background: transparent; }"
+        f"QPushButton#skip:hover {{ background: {look.raised.name()}; }}"
+        f"QPushButton#restore {{ color: {good.name()}; border: 1px solid {good.name()};"
+        " border-radius: 6px; padding: 2px 10px; background: transparent; }"
+        f"QPushButton#restore:hover {{ background: {blend(look.sheet, good, 0.25).name()}; }}"
+        f"QLabel[kind='skipped'] {{ color: {look.faint.name()}; border: 1px dashed"
+        f" {look.raised.name()}; border-radius: 9px; padding: 1px 8px; }}"
         f"QLabel#problem {{ color: {danger.name()}; font-weight: bold; }}"
         f"QLabel[kind='warning'] {{ color: {warning.name()}; }}"
     )

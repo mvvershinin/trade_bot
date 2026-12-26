@@ -358,6 +358,34 @@ def test_the_view_menu_folds_and_unfolds_and_follows_the_desk(window, qapp) -> N
     assert window.desk.is_folded, "флажок не свернул окно"
 
 
+def test_the_legend_button_opens_the_legend_again_after_its_cross(window, qapp) -> None:
+    """«Что на графике» открывает легенду; закрыли крестиком — кнопка открывает снова.
+
+    Сломается — легенду не открыть до перезапуска: кнопка осталась нажатой
+    и следующим нажатием «закрывает» уже закрытое окно, или окно открывается
+    пустой рамкой (Qt, закрывая подокно, закрывает и его содержимое).
+    Окно — внутри области, а не за её краем (владелец счёта 22.12.2026).
+    """
+    button = window.status_panel.legend_button
+    legend = window.desk_area.legend_window
+    assert not legend.isVisible(), "легенда открыта при запуске"
+
+    button.click()
+    _settle(qapp)
+    assert legend.isVisible() and window.chart.legend.isVisible(), "кнопка не открыла легенду"
+    assert _area(window).contains(legend.geometry()), "окно легенды вылезло за область"
+
+    legend.close()  # то же, что крестик в шапке
+    _settle(qapp)
+    assert not legend.isVisible()
+
+    button.click()
+    _settle(qapp)
+    assert legend.isVisible() and window.chart.legend.isVisible(), (
+        "после крестика кнопка не открывает легенду снова"
+    )
+
+
 def test_the_default_layout_fills_the_area_again(window, qapp) -> None:
     _set_normal(window, qapp, PLACE)
     window.desk.fold()

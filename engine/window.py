@@ -45,6 +45,9 @@
 2. на эту дату есть разовое дополнительное время — да, пока оно есть, даже
    на снятый владельцем день (решение 0075, ответ 25.12.2026);
 3. владелец счёта пометил «не торгуем» — нет;
+3а. на эту дату владелец счёта убрал всё время — плановое и повторяющееся,
+   а разового нет — нет: день без единого окна торговым не бывает
+   (решение 0075, п. 10);
 4. владелец счёта пометил «торгуем» — да, хоть это и суббота;
 5. биржа сказала «рабочий день» — да, хоть это и суббота (перенос);
 6. суббота или воскресенье при выключенной торговле в выходные — нет;
@@ -67,6 +70,11 @@
 слитое окно — обычный `TradingWindow` со строгими границами по закрытию
 свечи. Без дополнительного времени окно даты одно — плановое, и ответы
 `window_at` дословно те же, что у `TradingWindow.running_at`.
+
+Плановое или повторяющееся время можно **убрать на одну дату**
+(`SkippedWindow`, решение 0075, п. 10): оно снимается с этой даты **до**
+слияния, по совпадению начала и конца. Не осталось ни одного окна — день
+не торговый, и решает это то же правило дня (`DayRule.ALL_SKIPPED`).
 """
 
 from __future__ import annotations
@@ -84,8 +92,10 @@ __all__ = [
     "DayRule",
     "DayVerdict",
     "ExtraWindow",
+    "SkippedWindow",
     "TradingWindow",
     "WindowDay",
+    "WorkingHours",
     "minutes_of_day",
     "in_moscow",
     "is_trading_day",
@@ -94,6 +104,7 @@ __all__ = [
     "extra_windows_for",
     "extra_windows_label",
     "extra_windows_refusal",
+    "skipped_windows_label",
     "window_ahead",
     "window_at",
     "windows_of_day",
@@ -261,6 +272,7 @@ class DayRule(enum.Enum):
     EXCHANGE_CLOSED = "exchange_closed"
     EXTRA_ONCE = "extra_once"
     OWNER_OFF = "owner_off"
+    ALL_SKIPPED = "all_skipped"
     OWNER_ON = "owner_on"
     EXCHANGE_OPEN = "exchange_open"
     WEEKEND = "weekend"
@@ -292,6 +304,9 @@ class _Day:
     #: сюда не входит: оно действует только в торговые дни и само день
     #: торговым не делает.
     once: tuple[ExtraWindow, ...] = ()
+    #: На эту дату владелец счёта убрал всё время, и окон у даты не осталось
+    #: (`SkippedWindow`, решение 0075, п. 10). Считает `verdict_of_day`.
+    bare: bool = False
 
     @property
     def named(self) -> str:
@@ -360,6 +375,18 @@ def _owner_off(day: _Day) -> str | None:
     return f"{day.named}: вы пометили этот день нерабочим — робот не торгует"
 
 
+def _all_skipped(day: _Day) -> str | None:
+    """Всё время даты убрано — окон нет, день не торговый (решение 0075, п. 10).
+
+    Стоит выше отметки «торгуем»: день, помеченный торговым, но без единого
+    окна, торговым быть не может — робот в него всё равно не войдёт, а позиция,
+    оставленная на такой день, жила бы без окна, в котором её закрыть.
+    """
+    if not day.bare:
+        return None
+    return f"{day.named}: на эту дату всё время убрано — робот не торгует"
+
+
 def _owner_on(day: _Day) -> str | None:
     if day.owner is not True:
         return None
@@ -403,6 +430,7 @@ _DAY_RULES: tuple[tuple[DayRule, bool, Callable[[_Day], str | None]], ...] = (
     (DayRule.EXCHANGE_CLOSED, False, _exchange_closed),
     (DayRule.EXTRA_ONCE, True, _extra_once),
     (DayRule.OWNER_OFF, False, _owner_off),
+    (DayRule.ALL_SKIPPED, False, _all_skipped),
     (DayRule.OWNER_ON, True, _owner_on),
     (DayRule.EXCHANGE_OPEN, True, _exchange_open),
     (DayRule.WEEKEND, False, _weekend),
@@ -416,7 +444,7 @@ def verdict_of_day(
     trade_in_weekend: bool,
     calendar: DayMarks = NO_MARKS,
     exchange: DayMarks = NO_MARKS,
-    extra_windows: tuple[ExtraWindow, ...] = (),
+    hours: WorkingHours | None = None,
 ) -> DayVerdict:
     """Решение про календарный день: торгуем ли, по какому правилу и почему.
 
@@ -424,10 +452,11 @@ def verdict_of_day(
     :param exchange: что сказала биржа. **Только запрещает**: «рабочий день»
         отсюда отменяет выходной по календарю, но не отменяет отметку
         владельца счёта «не торгуем» (решение 0038, следствие 4).
-    :param extra_windows: дополнительное время из настроек целиком
-        (`EngineSettings.extra_windows`). Читается только разовое этой даты:
-        оно делает день торговым, пока есть (решение 0075). Пусто
-        по умолчанию — вызовы без него отвечают как до 0075.
+    :param hours: время работы из настроек целиком (`WorkingHours`,
+        решение 0075). Из дополнительного читается только разовое этой даты:
+        оно делает день торговым, пока есть. Убрано на дату всё время —
+        плановое и повторяющееся, а разового нет (п. 10) — день не торговый.
+        `None` по умолчанию — вызовы без него отвечают как до 0075.
 
     Оба набора пусты по умолчанию — и это ровно поведение прототипа:
     суббота с воскресеньем при выключенной торговле в выходные, все прочие
@@ -443,7 +472,10 @@ def verdict_of_day(
         trade_in_weekend=trade_in_weekend,
         owner=calendar.answer(day),
         exchange=exchange.answer(day),
-        once=tuple(window for window in extra_windows if window.day == day),
+        once=() if hours is None else tuple(
+            window for window in hours.extra if window.day == day
+        ),
+        bare=hours is not None and not hours.left_on(day),
     )
     for rule, trading, speak in _DAY_RULES:
         why = speak(context)
@@ -460,7 +492,7 @@ def day_verdict(
     trade_in_weekend: bool,
     calendar: DayMarks = NO_MARKS,
     exchange: DayMarks = NO_MARKS,
-    extra_windows: tuple[ExtraWindow, ...] = (),
+    hours: WorkingHours | None = None,
 ) -> DayVerdict:
     """То же, но от свечи. День берётся от времени ЗАКРЫТИЯ, приведённого к МСК.
 
@@ -474,7 +506,7 @@ def day_verdict(
         trade_in_weekend=trade_in_weekend,
         calendar=calendar,
         exchange=exchange,
-        extra_windows=extra_windows,
+        hours=hours,
     )
 
 
@@ -484,7 +516,7 @@ def is_trading_day(
     trade_in_weekend: bool,
     calendar: DayMarks = NO_MARKS,
     exchange: DayMarks = NO_MARKS,
-    extra_windows: tuple[ExtraWindow, ...] = (),
+    hours: WorkingHours | None = None,
 ) -> bool:
     """Торговый ли день у свечи. День берётся от времени ЗАКРЫТИЯ, в МСК.
 
@@ -504,7 +536,7 @@ def is_trading_day(
         trade_in_weekend=trade_in_weekend,
         calendar=calendar,
         exchange=exchange,
-        extra_windows=extra_windows,
+        hours=hours,
     ).trading
 
 
@@ -633,6 +665,97 @@ class ExtraWindow:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedWindow:
+    """Время, убранное на одну дату (решение 0075, п. 10; просьба владельца 25.12.2026).
+
+    Убирает с даты `day` плановое время или повторяющееся дополнительное
+    (`ExtraWindow.day is None`) с теми же началом и концом — **до** слияния
+    окон даты. Разовое время этой даты так не убирается: оно просто
+    удаляется. Узнаётся время по часам, а не по роли: плановое, сдвинутое
+    в настройках на другие часы, с этой отметкой больше не совпадает
+    и действует снова.
+
+    Начало и конец не проверяются на порядок: плановое бывает «весь день»
+    и через полночь, и убрать его на дату можно так же.
+    """
+
+    day: date
+    start: time
+    end: time
+
+    def __post_init__(self) -> None:
+        if isinstance(self.day, datetime) or not isinstance(self.day, date):
+            raise TypeError(f"дата убранного времени — datetime.date, получено {self.day!r}")
+        for name in ("start", "end"):
+            value = getattr(self, name)
+            if not isinstance(value, time):
+                raise TypeError(
+                    f"граница убранного времени `{name}` — datetime.time, получено {value!r}"
+                )
+            if value.tzinfo is not None:
+                raise ValueError(
+                    f"граница убранного времени `{name}` задана с часовым поясом "
+                    f"({value!r}): это часы внутри московского дня"
+                )
+
+    @property
+    def span(self) -> tuple[time, time]:
+        """Начало и конец — то, по чему узнаётся убранное время."""
+        return (self.start, self.end)
+
+    @property
+    def label(self) -> str:
+        """Подпись для журнала: «09:30–11:30 убрано на 25.12.2026»."""
+        return f"{TradingWindow(self.start, self.end).label} убрано на {self.day:%d.%m.%Y}"
+
+
+def skipped_windows_label(skipped: tuple[SkippedWindow, ...]) -> str:
+    """Для журнала и снимка прогона: «нет» или перечисление по порядку."""
+    if not skipped:
+        return "нет"
+    return ", ".join(window.label for window in skipped)
+
+
+def _removed_on(day: date, skipped: tuple[SkippedWindow, ...]) -> frozenset[tuple[time, time]]:
+    """Часы, убранные с этой даты: множество пар «начало, конец»."""
+    return frozenset(window.span for window in skipped if window.day == day)
+
+
+def _skipped(day: date, window: TradingWindow, skipped: tuple[SkippedWindow, ...]) -> bool:
+    """Окно с этими часами убрано с этой даты."""
+    return (window.start, window.end) in _removed_on(day, skipped)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkingHours:
+    """Время работы целиком: плановое, дополнительное и убранное на даты (0075).
+
+    Объект-параметр правила дня (`verdict_of_day`): три набора, нужные ему
+    только вместе. Убранное время узнаётся по часам планового и повторяющегося,
+    и порознь его передать нельзя — было бы с чем не сравнить.
+    """
+
+    planned: TradingWindow
+    extra: tuple[ExtraWindow, ...] = ()
+    skipped: tuple[SkippedWindow, ...] = ()
+
+    def left_on(self, day: date) -> bool:
+        """Осталось ли у даты хоть одно окно после убранного времени.
+
+        Без слияния: слияние пустоту не создаёт и не убирает, а отказа
+        `extra_windows_refusal` здесь быть не должно — правило дня отвечает
+        при любом сочетании настроек, отказ звучит при «Применить».
+        """
+        removed = _removed_on(day, self.skipped)
+        if (self.planned.start, self.planned.end) not in removed:
+            return True
+        return any(
+            item.day == day or (item.day is None and (item.start, item.end) not in removed)
+            for item in self.extra
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class WindowDay:
     """Одно торговое окно одного дня: дата открытия и границы, в которых оно шло.
 
@@ -723,7 +846,8 @@ def extra_windows_label(extra: tuple[ExtraWindow, ...]) -> str:
 
 
 def windows_of_day(
-    day: date, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
+    day: date, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = (),
+    *, skipped: tuple[SkippedWindow, ...] = (),
 ) -> tuple[TradingWindow, ...]:
     """Окна даты: плановое, повторяющееся и разовое этой даты — по порядку, слитые.
 
@@ -737,38 +861,51 @@ def windows_of_day(
     одно. Повторяющееся время (`day is None`) прибавляется к каждой дате,
     в том числе прошлой: прогон на истории отвечает на тот же вопрос, что бой.
 
+    Убранное на эту дату время (`skipped`, решение 0075, п. 10) снимается
+    **до** слияния: плановое и повторяющееся с теми же началом и концом.
+    Убрано всё — ответ пустой, и день не торговый по правилу дня
+    (`DayRule.ALL_SKIPPED`), а не по догадке вызывающего.
+
     :raises ValueError: дополнительное время при плановом «весь день»
         или через полночь (`extra_windows_refusal`).
     """
+    removed = _removed_on(day, skipped)
     if not extra:
-        return (planned,)
+        return () if (planned.start, planned.end) in removed else (planned,)
     refusal = extra_windows_refusal(planned, extra)
     if refusal:
         raise ValueError(refusal)
-    return _merged(day, planned, extra)
+    return _merged(day, planned, extra, removed)
 
 
 @functools.lru_cache(maxsize=4096)
 def _merged(
-    day: date, planned: TradingWindow, extra: tuple[ExtraWindow, ...]
+    day: date, planned: TradingWindow, extra: tuple[ExtraWindow, ...],
+    removed: frozenset[tuple[time, time]],
 ) -> tuple[TradingWindow, ...]:
     """Слияние окон даты. Кешируется: спрашивают на каждой свече, ответ — по дате.
 
     Сортировка устойчивая, плановое стоит первым: при равном начале оно
     остаётся основой слитого окна. Стык (`начало == конец предыдущего`)
-    сливается так же, как пересечение.
+    сливается так же, как пересечение. Убранные часы (`removed`) входят
+    в ключ кеша: дата без убранного и дата с ним — разные ответы.
+    Разовое время убранным не бывает — оно удаляется из настроек.
     """
+    kept = () if (planned.start, planned.end) in removed else (planned,)
     windows = sorted(
         (
-            planned,
+            *kept,
             *(
                 TradingWindow(start=item.start, end=item.end)
                 for item in extra
-                if item.day is None or item.day == day
+                if item.day == day
+                or (item.day is None and (item.start, item.end) not in removed)
             ),
         ),
         key=lambda window: minutes_of_day(window.start),
     )
+    if not windows:
+        return ()
     merged = [windows[0]]
     for window in windows[1:]:
         last = merged[-1]
@@ -780,7 +917,8 @@ def _merged(
 
 
 def window_at(
-    at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
+    at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = (),
+    *, skipped: tuple[SkippedWindow, ...] = (),
 ) -> WindowDay | None:
     """Какое окно идёт в этот момент — с учётом дополнительного времени. Вне окон — `None`.
 
@@ -788,18 +926,26 @@ def window_at(
     окно «весь день» и окно через полночь остаются как были, и проверка-образец
     сходится без перезаписи. С ним — окно своей даты, строго внутри
     по закрытию свечи (`TradingWindow.contains`).
+
+    Плановое, убранное на дату (`skipped`), не идёт в эту дату. У окна через
+    полночь дата — та, в которую оно **открылось**: убранное на 25.12 окно
+    22:00–02:00 не идёт ни вечером 25-го, ни ночью 26-го.
     """
     if not extra:
-        return planned.running_at(at)
+        running = planned.running_at(at)
+        if running is not None and _skipped(running.opened, planned, skipped):
+            return None
+        return running
     moment = in_moscow(at)
-    for window in windows_of_day(moment.date(), planned, extra):
+    for window in windows_of_day(moment.date(), planned, extra, skipped=skipped):
         if window.contains(moment):
             return WindowDay(opened=moment.date(), window=window)
     return None
 
 
 def window_ahead(
-    at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = ()
+    at: datetime, planned: TradingWindow, extra: tuple[ExtraWindow, ...] = (),
+    *, skipped: tuple[SkippedWindow, ...] = (),
 ) -> WindowDay | None:
     """Окно, которому принадлежит момент сделки по тейку: метка «стопа после тейка».
 
@@ -822,16 +968,24 @@ def window_ahead(
     то есть в эту дату не закрывает ничего лишнего. Проверка-образец
     сходится без перезаписи. Окно через полночь вне своих часов — окно,
     которое откроется в эту же дату, как и было; окно «весь день» идёт всегда.
-    `None` здесь не бывает: окна даты не пусты.
+
+    `None` — только у даты, с которой убрано всё время (`skipped`, решение
+    0075, п. 10): окна, которое тейк закрыл бы, у неё нет, и стоп держится
+    до конца даты (`engine/pipeline.py::_closed_by_take`) — входов в неё
+    и так не будет.
     """
-    running = window_at(at, planned, extra)
+    running = window_at(at, planned, extra, skipped=skipped)
     if running is not None or planned.whole_day:
         return running
     moment = in_moscow(at)
     if planned.over_midnight:
+        if _skipped(moment.date(), planned, skipped):
+            return None
         return WindowDay(opened=moment.date(), window=planned)
     now = minutes_of_day(moment)
-    windows = windows_of_day(moment.date(), planned, extra)
+    windows = windows_of_day(moment.date(), planned, extra, skipped=skipped)
+    if not windows:
+        return None
     opening = [window for window in windows if minutes_of_day(window.start) == now]
     ended = [window for window in windows if minutes_of_day(window.end) <= now]
     if opening:

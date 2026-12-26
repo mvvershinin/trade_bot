@@ -181,7 +181,8 @@ class ListedOrderStatus(enum.Enum):
 
 
 #: `orderIdType` отмены (12) и статуса (11): заявка названа нашим UUID.
-#: Второе значение — биржевой номер — программа не посылает.
+#: Второе значение — биржевой номер — программа не посылает: живьём
+#: 26.12.2026 он дал 404 на каждую из 30 заявок счёта (F-004).
 ORDER_ID_BY_CLIENT: Final[str] = "1"
 
 #: `status` ответа 200 на создание и отмену (13, 12). Других значений
@@ -196,6 +197,12 @@ LISTED_CONDITIONAL_TYPES: Final[frozenset[int]] = frozenset({4, 5, 6, 7, 11})
 #: Размер страницы списков (15, 16): умолчание и потолок документации.
 DEFAULT_PAGE_SIZE: Final[int] = 50
 MAX_PAGE_SIZE: Final[int] = 100
+
+#: По каким полям список сделок умеет сортировать (16): `поле,asc|desc`.
+TRADES_SORT_FIELDS: Final[frozenset[str]] = frozenset(
+    {"tradeDateTime", "ticker", "classCode", "side"}
+)
+_SORT_DIRECTIONS: Final[frozenset[str]] = frozenset({"asc", "desc"})
 
 
 # --- команды брокеру ---
@@ -568,8 +575,9 @@ class TradeRecord:
     price: float | None
     quantity: int | None
     volume: float | None
-    #: `go` — гарантийное обеспечение по сделке.
-    margin: float | None
+    # `go` и `contractAmount` не читаются намеренно: живьём 26.12.2026 у всех
+    # 205 сделок счёта `go` = 0, а `contractAmount` = цена одного контракта
+    # (F-004). ГО сделки считает программа (`app.account_trades.MarginMemory`).
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,13 +671,22 @@ class TradesQuery:
     class_codes: tuple[str, ...] = ()
     page: int = 0
     size: int = DEFAULT_PAGE_SIZE
+    #: Порядок строк: `("tradeDateTime,asc",)`. Пусто — порядок брокера.
+    sort: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _check_window(self.start, self.end, self.page, self.size)
+        for item in self.sort:
+            field, _, direction = item.partition(",")
+            if field not in TRADES_SORT_FIELDS or direction not in _SORT_DIRECTIONS:
+                raise ValueError(f"сортировка списка сделок {item!r}: не из перечня 16")
 
-    def params(self) -> dict[str, int]:
-        """Строка запроса: страница и её размер."""
-        return {"page": self.page, "size": self.size}
+    def params(self) -> dict[str, object]:
+        """Строка запроса: страница, её размер и порядок, если назван."""
+        params: dict[str, object] = {"page": self.page, "size": self.size}
+        if self.sort:
+            params["sort"] = list(self.sort)
+        return params
 
     def body(self) -> dict[str, object]:
         """Тело запроса. Сторона здесь — **строка**, не число, как в 15 (16)."""
@@ -967,8 +984,42 @@ def parse_trades_page(payload: object) -> TradesPage:
             price=_amount(row, "price"),
             quantity=_whole(row, "tradeQuantity"),
             volume=_amount(row, "volume"),
-            margin=_amount(row, "go"),
         )
         for row in rows
     )
     return TradesPage(records, total_records, total_pages)
+
+
+# --- номер сделки в ключе исполнения ---
+
+#: Вид `executionId` потока статусов (24) на живом счёте:
+#: `SPBFUT-2MdIMbEWy3i-S-1-1-N` — класс, номер, буква стороны, хвост.
+_EXECUTION_ID: Final[re.Pattern[str]] = re.compile(r"[A-Z0-9]+-([0-9A-Za-z]{1,11})-[BS]-.+")
+#: Цифры шестидесятидвоичной записи номера, в порядке значения.
+_BASE62: Final[str] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_INT64_MAX: Final[int] = 2**63 - 1
+
+
+def trade_number_of(execution_id: str) -> int | None:
+    """`tradeNum` списка сделок (16), записанный в `executionId` потока (24), — **догадка**.
+
+    Документация брокера связи двух ключей не называет ни на одной странице
+    (сайт 25.12.2026). Догадка выведена из 48 живых исполнений робота
+    в `userdata/candles.sqlite3` (16.11–25.12.2026): у всех ключ вида
+    `SPBFUT-<11 знаков>-<B|S>-1-1-N`, буква совпадает со стороной команды
+    у 48 из 48, а середина, прочитанная как число в 62-ричной записи
+    (`0-9A-Za-z`), даёт 19-значный номер, строго растущий со временем,
+    из того же ряда, что живой `orderNum` 1984994564062258802 (13.11.2026).
+
+    Живым списком сделок не сверено: ни одного ответа 16 рядом с тем же
+    исполнением у нас нет. Поэтому сверка сделок робота по этому номеру
+    обязана иметь запасной путь (`app/account_trades.py::split_by_robot`).
+    Ключ другого вида — `None`, а не догадка поверх догадки.
+    """
+    found = _EXECUTION_ID.fullmatch(execution_id.strip())
+    if found is None:
+        return None
+    value = 0
+    for digit in found.group(1):
+        value = value * len(_BASE62) + _BASE62.index(digit)
+    return value if value <= _INT64_MAX else None

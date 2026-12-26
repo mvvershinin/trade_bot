@@ -20,10 +20,10 @@ from datetime import date, time
 import pytest
 from PySide6.QtCore import QDate, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QToolButton
+from PySide6.QtWidgets import QPushButton
 
 from engine import TradingWindow, late_window_refusal
-from engine.window import ExtraWindow, extra_windows_refusal
+from engine.window import ExtraWindow, SkippedWindow, WorkingHours, extra_windows_refusal
 from tests.helpers import settle_qt
 from ui.calendar_dialog import CalendarDialog, usual_day
 from ui.models import CalendarDay
@@ -50,10 +50,23 @@ def add_time(dialog: CalendarDialog, start: time, end: time, *, once: bool) -> N
 
 
 def drop(dialog: CalendarDialog, window: ExtraWindow) -> None:
-    """Нажать «×» у времени — кнопку, которую видит человек."""
+    """Нажать «Удалить» у времени — кнопку, которую видит человек."""
     button = next(
-        one for one in dialog.findChildren(QToolButton)
+        one for one in dialog.findChildren(QPushButton)
         if one.accessibleName() == f"Удалить {window.label}"
+    )
+    button.click()
+
+
+
+def press(dialog: CalendarDialog, name: str) -> None:
+    """Нажать кнопку строки времени по имени, которое слышит экранный диктор.
+
+    Прежние строки карточки спрятаны и ждут удаления — их кнопки не берутся.
+    """
+    button = next(
+        one for one in dialog.findChildren(QPushButton)
+        if one.accessibleName() == name and not one.isHidden()
     )
     button.click()
 
@@ -78,8 +91,11 @@ def make_dialog(qapp):
     def build(
         marks: tuple[CalendarDay, ...] = (), exchange: dict[date, bool] | None = None,
         *, planned: TradingWindow = PLANNED, extra: tuple[ExtraWindow, ...] = (),
+        skipped: tuple[SkippedWindow, ...] = (),
     ) -> CalendarDialog:
-        window = CalendarDialog(marks, exchange, planned=planned, extra=extra)
+        window = CalendarDialog(
+            marks, exchange, hours=WorkingHours(planned, extra, skipped),
+        )
         built.append(window)
         return window
 
@@ -391,3 +407,61 @@ def test_the_dialog_holds_no_trading_rule_of_its_own() -> None:
     assert "weekday() <" not in body
     assert "verdict_of_day" in body
     assert "windows_of_day" in body
+
+
+
+# ------------------------------------------------- время, убранное на один день
+
+EVENING = ExtraWindow(time(18, 0), time(19, 0))
+
+
+def test_the_planned_time_is_removed_from_one_day_and_comes_back(
+    dialog: CalendarDialog,
+) -> None:
+    """«Убрать на этот день» у планового — только эта дата; «Вернуть» — назад.
+
+    Сломается кнопка (не та дата, или не убирает) → робот войдёт в 09:30
+    в день, где владелец счёта плановое время убрал. Сломается «Вернуть»
+    на дне, где времени не осталось, → такой день вернуть нечем: строки
+    с кнопкой на неторговом дне нет. Через неделю плановое время на месте.
+    """
+    dialog.select(DECEMBER_FRIDAY)
+    press(dialog, "Убрать 09:30–11:30 на 18.12.2026")
+    assert dialog.skipped_windows() == (SkippedWindow(DECEMBER_FRIDAY, time(9, 30), time(11, 30)),)
+    assert not dialog.verdict(DECEMBER_FRIDAY).trading, "день без времени остался торговым"
+    assert "не торговый" in dialog.note.text()
+    assert dialog.verdict(date(2026, 12, 25)).trading
+
+    press(dialog, "Вернуть 09:30–11:30 на 18.12.2026")
+    assert dialog.skipped_windows() == ()
+    assert dialog.verdict(DECEMBER_FRIDAY).trading
+
+
+def test_the_repeating_time_removed_from_one_day_is_not_deleted(make_dialog) -> None:
+    """«Убрать на этот день» у вечернего — вечер остаётся в списке для остальных дней.
+
+    Сломается (кнопка удаляет время целиком) → вечернее окно исчезает
+    из каждого дня, хотя владелец счёта убирал его на одну дату. Плановое
+    в эту дату остаётся — день торговый.
+    """
+    window = make_dialog(extra=(EVENING,))
+    window.select(DECEMBER_FRIDAY)
+    press(window, "Убрать 18:00–19:00 на 18.12.2026")
+    assert window.extra_windows() == (EVENING,)
+    assert window.skipped_windows() == (SkippedWindow(DECEMBER_FRIDAY, time(18, 0), time(19, 0)),)
+    assert window.verdict(DECEMBER_FRIDAY).trading
+
+
+def test_a_click_on_a_day_with_all_time_removed_sets_no_mark(make_dialog) -> None:
+    """Щелчок по дню, с которого убрано всё время, отметку не ставит и говорит про «Вернуть».
+
+    Сломается → щелчок ставит «не торгуем» на день, который и так не торгует;
+    после «Вернуть» день молча остаётся снятым, и робот в него не выходит.
+    """
+    gone = (SkippedWindow(DECEMBER_FRIDAY, time(9, 30), time(11, 30)),)
+    window = make_dialog(skipped=gone)
+    click(window, DECEMBER_FRIDAY)
+    assert window.marks() == ()
+    assert "Вернуть" in window.note.text()
+    press(window, "Вернуть 09:30–11:30 на 18.12.2026")
+    assert window.verdict(DECEMBER_FRIDAY).trading

@@ -330,6 +330,21 @@ def _token(userdata: pathlib.Path, scope: TokenScope) -> TokenStore:
     return store
 
 
+def link_up(port: HistoryPort) -> Callable[[bool], str | None]:
+    """Звено связи стенда: подключение удаётся, поток отвечает сразу (`ONLINE`).
+
+    В программе `ONLINE` ставит поток по первому снимку (`LiveFeed`,
+    `_show_connection`), а новое включение боя ждёт именно его (`D-212`).
+    Стенд без звена связи оставил бы `UNKNOWN`, и бой не включился бы ни разу.
+    """
+
+    def switch(on: bool) -> str | None:
+        port.connection = Connection.ONLINE if on else Connection.OFFLINE
+        return None
+
+    return switch
+
+
 async def _bench(
     tmp_path: pathlib.Path,
     broker: FakeBroker,
@@ -359,7 +374,7 @@ async def _bench(
         lambda row: notes.append((getattr(row, "event", ""), getattr(row, "reason", "")))
     )
     port.attach_exchange(exchange(STEP))
-    port.attach_stream(lambda on: None)
+    port.attach_stream(link_up(port))
     desks = LiveDesks(lambda: session, worker, class_code="SPBFUT", clock=lambda: ex.now)
     port.attach_live(desks)
     return Bench(port, broker, ex, worker, notes, desks), session
@@ -374,7 +389,7 @@ async def _close(bench: Bench, session: BrokerSession) -> None:
 def account_read(bench: Bench) -> None:
     """Опрос счёта прочитал счёт подставного брокера — как после подключения (`D-044`).
 
-    Стенд собирает порт без звена связи (`attach_stream(lambda on: None)`),
+    Стенд собирает порт без опроса счёта (звено связи — `link_up`),
     поэтому снимок кладётся тем же вызовом, каким его кладёт опрос счёта
     в программе (`HistoryPort.account_read`, проводка — `app/main.py`).
     Сама проводка стережётся отдельно, через настоящую сборку
@@ -1110,13 +1125,16 @@ def test_the_real_desk_carries_the_executor_level_to_the_journal_row(
 def test_the_forecast_layer_is_the_shadow_and_its_journal_is_marked_simulation(
     loop, tmp_path: pathlib.Path, broker: FakeBroker
 ) -> None:
-    """В бою слой «Прогноз» — ход теневого движка, слой «Факт» — сделки брокера (§8).
+    """В бою слой «Прогноз» — ход теневого движка, слой «Робот» — сделки брокера (§8).
 
     Биржа исполняет рыночные с проскальзыванием 50 пунктов: тень и факт
     расходятся ценой. Стережёт: метки «Прогноза» на графике — исполнения
-    тени (имя заявки и цена), метки «Факта» — исполнения брокера, и они
+    тени (имя заявки и цена), метки «Робота» — исполнения брокера, и они
     различаются; строки журнала тени видны окну с меткой «симуляция»,
     строки «факта» — с меткой «боевой режим», каждая лента целиком.
+    С 26.12.2026 боевые метки лежат на слое «Робот» (`Layer.ROBOT`), а не
+    «Факт»: галочка «Симуляция» в бою недоступна, и на слое «Факт» они
+    пропали бы с графика вовсе.
     """
     charts: list[ChartData] = []
     journals: list[tuple[DecisionRow, ...]] = []
@@ -1142,7 +1160,7 @@ def test_the_forecast_layer_is_the_shadow_and_its_journal_is_marked_simulation(
     planned = {
         (one.pair_id, one.time, one.price) for one in chart.markers if one.layer is Layer.PLAN
     }
-    done = {(one.pair_id, one.time, one.price) for one in chart.markers if one.layer is Layer.FACT}
+    done = {(one.pair_id, one.time, one.price) for one in chart.markers if one.layer is Layer.ROBOT}
     assert planned == {(one.order_id, one.at, one.price) for one in forecast.fills}
     assert done == {(one.order_id, one.at, one.price) for one in fact.fills}
     assert planned != done, "проскальзывание есть, а слои совпали"
@@ -2229,7 +2247,7 @@ _Look = tuple[object, Takes, int]
 async def _connect_after_backfill(bench: Bench) -> None:
     """Как `_connect`, но сборка обещает догрузку (B-116): ход — после её отчёта."""
     port = bench.port
-    port.attach_stream(lambda on: None, backfills=True)
+    port.attach_stream(link_up(port), backfills=True)
     bench.exchange.now = LIVE_FROM - timedelta(seconds=58)
     port.stream(True)
     account_read(bench)

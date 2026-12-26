@@ -49,6 +49,7 @@ from engine import (
     PartialCandles,
     Reversal,
     Side,
+    SkippedWindow,
     Step,
     TakeProfit,
     TimeExitOrder,
@@ -306,6 +307,11 @@ _SETTINGS_CHANGE_CASES: list[tuple[dict, str]] = [
     (
         {"extra_windows": (ExtraWindow(time(18, 0), time(19, 0)),)},
         "Дополнительное время: нет → 18:00–19:00 по рабочим дням",
+    ),
+    # Время, убранное на дату (0075, п. 10): строка называет часы и дату.
+    (
+        {"skipped_windows": (SkippedWindow(date(2026, 12, 25), time(10, 5), time(11, 0)),)},
+        "Время, убранное на даты: нет → 10:05–11:00 убрано на 25.12.2026",
     ),
     ({"close_on_time_end": False}, "конце окна"),
     ({"trade_in_weekend": True}, "выходные"),

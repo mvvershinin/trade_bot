@@ -55,6 +55,7 @@ import logging
 import os
 import pathlib
 import signal
+import sqlite3
 import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -107,6 +108,10 @@ class _Shot:
 #: таймеру в нём достаётся окно, которое Qt ещё не разложил. Снимок вышел бы
 #: с недорисованными полями — то есть картинкой, по которой ничего не проверишь.
 _SHOT_PAUSE_MS = 250
+
+#: Платформы Qt без экрана. Модальное окно на них ждало бы нажатия вечно,
+#: поэтому отказы там говорятся только консолью (`--shot`, проверки).
+_SCREENLESS_PLATFORMS = frozenset({"offscreen", "minimal"})
 
 log = logging.getLogger(__name__)
 
@@ -722,7 +727,7 @@ def _say_already_running(text: str) -> None:
     а не превратиться в трассировку поверх фразы.
     """
     print(text, file=sys.stderr, flush=True)
-    if os.environ.get("QT_QPA_PLATFORM") in {"offscreen", "minimal"}:
+    if os.environ.get("QT_QPA_PLATFORM") in _SCREENLESS_PLATFORMS:
         return
     try:
         _show_already_running(text)
@@ -821,12 +826,8 @@ async def _run(
         # отказать вслух, если он не база; файла нет — не создавать зря, окно
         # скажет «базы нет», а не «в базе нет свечей». Базу заведёт сам поток
         # данных, когда она понадобится (`MarketWorker._ready_store`).
-        if database.exists():
-            try:
-                await worker.open()
-            except Exception as error:  # noqa: BLE001 — фраза важнее типа
-                print(_unreadable(database, error), file=sys.stderr)
-                return 1
+        if database.exists() and not await _open_database(worker, database):
+            return 1
 
         # ⚠️ Та же чистка, что у слоя данных, и **тем же именем** во всех трёх
         # местах. У текста журнала четыре выхода — ячейка таблицы, подсказка,
@@ -1288,6 +1289,8 @@ def _live_feed(
     # подменить (правка 9.1 гейта). Движкам снимок отдаёт порт и только у пары
     # боя — наблюдение денег счёта не получает (решение 0037).
     link.deliver_funds_to(port.account_read)
+    # Сделки счёта у брокера (F-004, решение 0076): только чтение, пока есть связь.
+    link.load_account_trades()
     # Бой (Э4 2в): чем собирать боевой исполнитель. Собирается он только
     # по команде окна «Включить бой» (`HistoryPort.set_live`), на сессии
     # этого же звена, — до неё к брокеру не уходит ни одной заявки.
@@ -1301,15 +1304,95 @@ def _live_feed(
     return link
 
 
+async def _open_database(worker: MarketWorker, database: pathlib.Path) -> bool:
+    """Открыть базу или сказать человеку, почему нельзя: консолью **и окном**.
+
+    Решение 0076 п. 6. Отказ, ушедший только в консоль, на Windows не виден
+    никому: сборка запускается значком, консоли у неё нет
+    (`--windows-console-mode=attach`), и человек видит, что программа просто
+    не открылась, — после замены файлов новой версией это выглядит как потеря
+    всей истории. Окно говорит, что случилось, где файл и что делать.
+
+    Лог получает отказ с трассировкой: фраза — человеку, причина — тому, кто
+    будет разбирать техлог.
+    """
+    try:
+        await worker.open()
+    except Exception as error:
+        text = _unreadable(database, error)
+        print(text, file=sys.stderr, flush=True)
+        log.error("база %s не открылась", database, exc_info=error)
+        await _show_refusal("Терминал: база не открылась", text)
+        return False
+    return True
+
+
+async def _show_refusal(title: str, text: str) -> None:
+    """Показать отказ окном, если есть экран. Не вышло — строка в лог.
+
+    ⚠️ На платформе без экрана окна нет: ждать его закрытия было бы вечно,
+    и прогон `--shot` повис бы. Фраза к этому моменту уже в консоли.
+    """
+    if os.environ.get("QT_QPA_PLATFORM") in _SCREENLESS_PLATFORMS:
+        return
+    try:
+        await _refusal_window(title, text)
+    except Exception:  # фраза уже напечатана; добить её трассировкой нечем
+        log.exception("окно с отказом «%s» не показалось", title)
+
+
+async def _refusal_window(title: str, text: str) -> None:
+    """Окно отказа внутри цикла: показ без `exec()`, ожидание закрытия через `await`.
+
+    ⚠️ Модальный `exec()` здесь нельзя — `B-026`: он открыл бы вложенный цикл
+    Qt изнутри шага корутины (см. `_snapshot`). Таймер вхолостую и Ctrl+C —
+    как у `_show_already_running`: питон получает слово, и Ctrl+C закрывает окно.
+    """
+    from PySide6 import QtCore, QtWidgets  # noqa: PLC0415 — после QT_QPA_PLATFORM
+
+    box = QtWidgets.QMessageBox()
+    box.setIcon(QtWidgets.QMessageBox.Icon.Critical)
+    box.setWindowTitle(title)
+    box.setText(text)
+    closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def done(*_: object) -> None:
+        if not closed.done():
+            closed.set_result(None)
+
+    box.finished.connect(done)
+    heartbeat = QtCore.QTimer()
+    heartbeat.timeout.connect(lambda: None)
+    heartbeat.start(200)
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        signal.signal(signal.SIGINT, lambda *_: box.close())
+    except (ValueError, OSError):  # не главный поток или система не даёт
+        previous = None
+    try:
+        box.open()
+        await closed
+    finally:
+        heartbeat.stop()
+        if previous is not None:  # Ctrl+C снова принадлежит тому, кому принадлежал
+            signal.signal(signal.SIGINT, previous)
+
+
 def _unreadable(database: pathlib.Path, error: Exception) -> str:
     """Почему база не открылась — фразой, а не трассировкой.
 
     Тот же разговор, что ведёт порт при отсутствии базы: назван файл, названа
     причина, сказано, что делать. Код и тип исключения сюда не выносятся —
     `file is not a database` владельцу счёта не говорит ничего.
-    """
-    import sqlite3  # noqa: PLC0415 — только ради разбора причины
 
+    ⚠️ Совета «уберите файл» здесь нет: битая база или база от новой версии —
+    это журналы сделок, и удалённые они не возвращаются. Совет — вернуть
+    копию, снятую перед обновлением (`market.backups_of`), если она есть.
+    """
+    from market import StoreRefused, backups_of  # noqa: PLC0415 — слои после разбора ключей
+
+    if isinstance(error, StoreRefused):  # что случилось и что делать — уже в тексте
+        return f"{error}\nПрограмма не запущена."
     if isinstance(error, sqlite3.DatabaseError):
         why = (
             "это не база свечей «Терминала»: файл существует, но прочитать его "
@@ -1318,10 +1401,19 @@ def _unreadable(database: pathlib.Path, error: Exception) -> str:
         )
     else:
         why = str(error)
+    copies = backups_of(database)
+    back = (
+        "Рядом лежит копия, снятая перед последним обновлением программы: "
+        f"{copies[0].name}. Чтобы вернуть её, закройте программу, переложите "
+        f"{database.name} в другую папку и переименуйте копию в {database.name}."
+        if copies else
+        "Если это ваша база, верните её из резервной копии папки с данными; "
+        "если выбран не тот файл — укажите другой ключом --db."
+    )
     return (
         f"Не удалось открыть базу свечей {database}: {why}.\n"
-        "Программа не запущена. Укажите другой файл ключом --db или уберите "
-        "этот: без базы окно откроется и скажет, что свечей нет."
+        "Программа не запущена. Не удаляйте файл: если это ваша база, в нём "
+        f"журналы сделок. {back}"
     )
 
 

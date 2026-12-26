@@ -73,8 +73,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import TradingWindow, late_window_refusal
-from engine.window import ExtraWindow, extra_windows_refusal
+from engine import TradingWindow, WorkingHours, late_window_refusal
+from engine.window import ExtraWindow, SkippedWindow, extra_windows_refusal
 from market import warmup_bars
 from ui.algorithm_dialog import AlgorithmDialog
 from ui.calendar_dialog import CalendarDialog
@@ -255,6 +255,7 @@ PLACEMENT: tuple[tuple[str, str, str], ...] = (
     # и меню «Настройки»); на вкладке их видно сводкой под плановым временем.
     ("calendar", "Торговое окно", "calendar_summary"),
     ("extra_windows", "Торговое окно", "calendar_summary"),
+    ("skipped_windows", "Торговое окно", "calendar_summary"),
     ("volume", "Деньги", "volume"),
     # ПРЕДОХРАНИТЕЛЬ ВЫКЛЮЧЕН НА ЭТАПЕ (D-113)
     # ("volume_cap_enabled", "Деньги", "volume_cap_enabled"),
@@ -715,6 +716,7 @@ def _dates(days: Sequence[date]) -> str:
 
 def _summary_chips(
     calendar: Sequence[CalendarDay], extra: Sequence[ExtraWindow],
+    skipped: Sequence[SkippedWindow] = (),
 ) -> tuple[list[str], list[str]]:
     """Слова сводки календаря: дни — первой строкой, дополнительное время — второй.
 
@@ -727,6 +729,8 @@ def _summary_chips(
         chosen = [mark.day for mark in calendar if mark.trading is trading]
         if chosen:
             days.append(f"{caption}: {_dates(chosen)}")
+    if skipped:
+        days.append(f"время убрано: {_dates(sorted({one.day for one in skipped}))}")
     repeats = [one for one in extra if one.day is None]
     once = [one for one in extra if one.day is not None]
     times = [f"↻ {one.label}" for one in repeats[:SUMMARY_REPEATS]]
@@ -1212,6 +1216,7 @@ class SettingsDialog(QDialog):
         # чтобы не открывать календарь ради проверки (макет A, экран 1).
         self._calendar: tuple[CalendarDay, ...] = ()
         self._extra_windows: tuple[ExtraWindow, ...] = ()
+        self._skipped_windows: tuple[SkippedWindow, ...] = ()
         self.calendar_summary = QWidget()
         self._summary_rows = QVBoxLayout(self.calendar_summary)
         self._summary_rows.setContentsMargins(0, 0, 0, 0)
@@ -2529,8 +2534,9 @@ class SettingsDialog(QDialog):
         # ⚠️ Отметки дней и доп. время правятся в окне календаря, но через обмен
         # проносятся обязательно: забытое здесь обнулялось бы при каждом
         # «Применить» — так жили «закрывать в конце окна» и фильтр против пилы.
-        self._calendar = settings.calendar
-        self._extra_windows = settings.extra_windows
+        self._calendar, self._extra_windows, self._skipped_windows = (
+            settings.calendar, settings.extra_windows, settings.skipped_windows,
+        )
         self.slippage_steps.setValue(settings.slippage_steps)
         self.time_exit_limit.setValue(settings.time_exit_limit_pct)
         self.time_exit_wait_bars.setValue(settings.time_exit_wait_bars)
@@ -2675,6 +2681,7 @@ class SettingsDialog(QDialog):
             # они в окне календаря (см. `set_values`).
             calendar=self._calendar,
             extra_windows=self._extra_windows,
+            skipped_windows=self._skipped_windows,
             slippage_steps=self.slippage_steps.value(),
             live_reconnect_pauses_sec=_pauses_of(self.live_reconnect_pauses_sec.text()),
             log_directory=self.log_directory.text().strip(),
@@ -3094,13 +3101,15 @@ class SettingsDialog(QDialog):
         второй путь до движка означал бы второе место, где меняются настройки.
         """
         dialog = CalendarDialog(
-            self._calendar, {}, self, planned=self._planned_now(), extra=self._extra_windows,
+            self._calendar, {}, self,
+            hours=WorkingHours(self._planned_now(), self._extra_windows, self._skipped_windows),
         )
         dialog.set_footer("Изменения вступят в силу после «ОК» или «Применить» в окне настроек.")
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self._calendar = dialog.marks()
                 self._extra_windows = dialog.extra_windows()
+                self._skipped_windows = dialog.skipped_windows()
                 self._show_calendar_summary()
         finally:
             dialog.deleteLater()
@@ -3116,7 +3125,7 @@ class SettingsDialog(QDialog):
                 if gone is not None:
                     gone.hide()  # удаление отложено — до него плашка висела бы поверх
                     gone.deleteLater()
-        days, extra = _summary_chips(self._calendar, self._extra_windows)
+        days, extra = _summary_chips(self._calendar, self._extra_windows, self._skipped_windows)
         look = shades(self.palette())
         for chips, accent in ((days, False), (extra, True)):
             if not chips:
@@ -3134,7 +3143,9 @@ class SettingsDialog(QDialog):
         self.extra_note.setText(f"⚠️ {refusal}." if refusal else "")
         self.extra_note.setVisible(bool(refusal))
         warning = "" if refusal else clearing_warning(
-            windows_to_check(self._planned_now(), self._extra_windows)
+            windows_to_check(
+                self._planned_now(), self._extra_windows, skipped=self._skipped_windows
+            )
         )
         self.clearing_note.setText(f"⚠️ {warning}" if warning else "")
         self.clearing_note.setVisible(bool(warning))

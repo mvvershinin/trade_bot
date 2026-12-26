@@ -193,7 +193,19 @@ CANCEL_ORDER_PATH: Final[str] = "/trade-api-bff-operations/api/v1/orders/cancel"
 ORDERS_SEARCH_PATH: Final[str] = "/trade-api-bff-order-details/api/v1/orders/search"
 
 #: Список сделок с 26.01.2026 (`16-trades-search.md`). Читающий `POST`.
-TRADES_SEARCH_PATH: Final[str] = "/trade-api-bff-operations/api/v1/trades/search"
+#:
+#: ⚠️ **Адрес сайта неверен, проверено живьём 25.12.2026 (F-004).** На
+#: `bff-operations`, который называет снимок, шлюз ответил 404 страницей HTML.
+#: Сайт базового адреса не показывает вовсе. Поэтому адреса пробуются по
+#: порядку (`search_trades`), неверный гасится на сеанс (`ADDRESS_SENSITIVE`):
+#: первым — `bff-trade-details`: живьём 26.12.2026 01:13 МСК+4 он ответил 200
+#: и отдал 205 сделок, а `bff-order-details` — 404 (техлог владельца).
+TRADES_SEARCH_PATHS: Final[tuple[str, ...]] = (
+    "/trade-api-bff-trade-details/api/v1/trades/search",
+    "/trade-api-bff-order-details/api/v1/trades/search",
+    "/trade-api-bff-operations/api/v1/trades/search",
+)
+TRADES_SEARCH_PATH: Final[str] = TRADES_SEARCH_PATHS[0]
 
 
 def _bare(path: str) -> str:
@@ -257,7 +269,7 @@ READ_ENDPOINTS: Final[frozenset[tuple[str, str]]] = frozenset(
         # Ничего не меняют ни на счёте, ни у брокера — потому и повторяются.
         ("GET", ORDERS_PATH),
         ("POST", ORDERS_SEARCH_PATH),
-        ("POST", TRADES_SEARCH_PATH),
+        *(("POST", path) for path in TRADES_SEARCH_PATHS),
     }
 )
 
@@ -366,7 +378,7 @@ REPEATABLE: Final[frozenset[tuple[str, str]]] = frozenset(
         # адресу — `POST`, и её здесь нет (`WRITE_ENDPOINTS`).
         ("GET", ORDERS_PATH),
         ("POST", ORDERS_SEARCH_PATH),
-        ("POST", TRADES_SEARCH_PATH),
+        *(("POST", path) for path in TRADES_SEARCH_PATHS),
     }
 )
 
@@ -387,7 +399,7 @@ REPEATABLE: Final[frozenset[tuple[str, str]]] = frozenset(
 ORDER_LANE: Final[frozenset[tuple[str, str]]] = WRITE_ENDPOINTS | {
     ("GET", ORDERS_PATH),
     ("POST", ORDERS_SEARCH_PATH),
-    ("POST", TRADES_SEARCH_PATH),
+    *(("POST", path) for path in TRADES_SEARCH_PATHS),
     ("POST", AUTH_EXCHANGE),
 }
 
@@ -401,7 +413,6 @@ ORDER_LANE: Final[frozenset[tuple[str, str]]] = WRITE_ENDPOINTS | {
 #: (13, 12, 11: «общая форма отказа плюс `USER_NOT_FOUND`») — обычный
 #: `NotFound`: это не «нет заявки», а «брокер не знает счёта».
 ABSENCE_ANSWERS: Final[frozenset[tuple[str, str]]] = frozenset({("GET", ORDERS_PATH)})
-
 
 class _Absent:
     """Тип значения `ABSENT`: брокер ответил «такого нет»."""
@@ -461,11 +472,22 @@ ADDRESS_SENSITIVE: Final[Mapping[str, tuple[str, str]]] = {
         "Брокер не отдаёт список заявок",
         "Сверить живые заявки у брокера программа не может.",
     ),
-    TRADES_SEARCH_PATH: (
-        "Брокер не отдаёт список сделок",
-        "Сверить сделки с брокером программа не может.",
-    ),
+    **{
+        path: (
+            "Брокер не отдаёт список сделок",
+            "Сделок счёта, сделанных не этим роботом, в окне не будет.",
+        )
+        for path in TRADES_SEARCH_PATHS
+    },
 }
+
+#: Адреса, с которых пометка «неверный адрес» снимается на открытии торгов
+#: (`BrokerSession.reopen_orders`, владелец 26.12.2026). Ночью опрос счёта
+#: читает список и статусы заявок, и одна страница шлюза в ночные работы
+#: брокера гасила подачу до перезапуска: утром робот вставал на первой заявке.
+#: Адресов сделок здесь нет: их пометка значит «этот вариант не тот»
+#: (`search_trades`), и снятие повторило бы перебор. Порядок — порядок слов в журнале.
+REOPEN_CLEARED: Final[tuple[str, ...]] = (ORDERS_PATH, ORDERS_SEARCH_PATH)
 
 #: Сколько ждём ответа. Больше — робот молча висит и пропускает свечу;
 #: меньше — обрываем нормальный ответ на медленном канале.
@@ -890,11 +912,28 @@ class BrokerSession:
         return parse_orders_page(payload)
 
     async def search_trades(self, query: TradesQuery) -> TradesPage:
-        """Одна страница списка сделок (`16-trades-search.md`). Чтение."""
-        payload = await self.read(
-            TRADES_SEARCH_PATH, method="POST", params=query.params(), json=query.body()
+        """Одна страница списка сделок (`16-trades-search.md`). Чтение.
+
+        Адреса — по порядку `TRADES_SEARCH_PATHS`: адрес, на который шлюз
+        ответил 404 без кода брокера, гасится на сеанс (`_wrong_address`),
+        и следующий вызов идёт сразу на следующий. Погасли все — отказ
+        последнего: человеку его скажет вызывающий, один раз.
+        """
+        refused: WrongAddress | None = None
+        for path in TRADES_SEARCH_PATHS:
+            if self.address_is_wrong(path):
+                continue
+            try:
+                payload = await self.read(
+                    path, method="POST", params=query.params(), json=query.body()
+                )
+            except WrongAddress as error:
+                refused = error
+                continue
+            return parse_trades_page(payload)
+        raise refused or self._wrong_address_error(
+            _bare(TRADES_SEARCH_PATHS[-1]), repeated=True
         )
-        return parse_trades_page(payload)
 
     # --- заявки: команды ---
 
@@ -993,6 +1032,16 @@ class BrokerSession:
         заранее негде.
         """
         return _bare(path) in self._wrong_addresses
+
+    def reopen_orders(self) -> tuple[str, ...]:
+        """Снять пометку «неверный адрес» с `REOPEN_CLEARED`. Возврат — снятые адреса.
+
+        Зовёт `app/` на открытии торгов. Остановку робота не трогает: снятие
+        разрешает только следующую попытку, возобновляет робота человек.
+        """
+        lifted = tuple(path for path in REOPEN_CLEARED if path in self._wrong_addresses)
+        self._wrong_addresses.difference_update(lifted)
+        return lifted
 
     def _wrong_address_error(
         self,

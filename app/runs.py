@@ -78,7 +78,7 @@ from typing import Any, Final, TextIO, TypeGuard
 from app import convert
 from app.invocation import how_to_fetch
 from backtest import HistoryRun
-from engine import EngineSettings, extra_windows_label
+from engine import EngineSettings, extra_windows_label, skipped_windows_label
 from market import Candle as MarketCandle
 from market import (
     CandleStore,
@@ -261,6 +261,7 @@ def _block(title: str, values: object, titles: Mapping[str, str]) -> list[str]:
 #: напечатало бы кортеж Питона. Пустое дополнительное время — «нет», а не «()».
 _FIELD_TEXT: Mapping[str, Callable[[Any], str]] = {
     "extra_windows": extra_windows_label,
+    "skipped_windows": skipped_windows_label,
 }
 
 
@@ -274,6 +275,8 @@ _ENGINE_TITLES: Mapping[str, str] = {
     # Дополнительное время (решение 0075) меняет сделки — в снимок обязано
     # попасть. Перебор его не двигает: оно берётся из настроек как есть.
     "extra_windows": "Дополнительное время",
+    # Убранное на даты время (0075, п. 10) меняет сделки тех дат — в снимок.
+    "skipped_windows": "Время, убранное на даты",
     "close_on_time_end": "Закрывать в конце окна",
     "trade_in_weekend": "Торговля в выходные",
     "volume": "Объём, контрактов",

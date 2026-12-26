@@ -1767,7 +1767,13 @@ def test_closing_the_clash_question_keeps_my_set_untouched(
 
 
 def _snippet_of(qapp, library, current: Settings, monkeypatch) -> str:
-    """Что окно сохранения показывает над полем имени — через кнопку, а не мимо."""
+    """Что окно сохранения показывает над полем имени — через кнопку, а не мимо.
+
+    ⚠️ Звать только из теста с `real_backend`: окно при открытии читает
+    статистику прогонов через створку, а створка по умолчанию
+    (`app/runs.py`) открывает базу владельца счёта. Так 25.12.2026 прогон
+    поднял боевую базу до новой схемы.
+    """
     from PySide6.QtWidgets import QInputDialog
 
     shown: list[str] = []
@@ -1788,7 +1794,7 @@ def _snippet_of(qapp, library, current: Settings, monkeypatch) -> str:
 
 
 def test_the_save_snippet_names_the_trailing_level_and_not_the_fixed_target(
-    qapp, library, monkeypatch
+    qapp, library, real_backend, monkeypatch
 ) -> None:
     """Стережёт `B-052`: выжимка называет тот способ фиксации, который работает.
 
@@ -1814,7 +1820,7 @@ def test_the_save_snippet_names_the_trailing_level_and_not_the_fixed_target(
 
 
 def test_the_save_snippet_says_off_when_fixing_is_off_whatever_the_method(
-    qapp, library, monkeypatch
+    qapp, library, real_backend, monkeypatch
 ) -> None:
     """Стережёт `B-052`: выключенная фиксация выключает и скользящий уровень.
 

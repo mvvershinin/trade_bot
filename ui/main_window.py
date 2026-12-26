@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from engine import TradingWindow
+from engine import TradingWindow, WorkingHours
 from ui import backend, window_layout
 from ui.account_bar import AccountBar
 from ui.background import busy_cursor
@@ -648,6 +648,10 @@ class MainWindow(QMainWindow):
         self._progress: QProgressDialog | None = None
         self.chart = ChartPanel()
         self.journals = JournalTabs()
+        # Галочки «Слоёв меток» над графиком фильтруют и таблицу «Сделки»:
+        # одно значение на график, таблицу и разбор (владелец счёта 26.12.2026).
+        self.chart.sources_changed.connect(self.journals.set_filter)
+        self.journals.set_filter(self.chart.source_filter())
 
         self._build_toolbar()
         self._build_menu()
@@ -674,8 +678,12 @@ class MainWindow(QMainWindow):
 
     def _build_desk(self) -> None:
         """Панели и плашки сверху, под ними — область окна инструмента (`DeskArea`)."""
-        self.desk_area = DeskArea(self.chart, self.journals)
+        self.desk_area = DeskArea(self.chart, self.journals, self.chart.legend)
         self.desk = self.desk_area.desk
+        legend_button = self.status_panel.legend_button
+        legend_button.toggled.connect(self.desk_area.legend_window.set_open)
+        self.desk_area.legend_window.shown.connect(
+            lambda shown: self._check(legend_button, shown))
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -733,8 +741,8 @@ class MainWindow(QMainWindow):
         return action
 
     @staticmethod
-    def _check(action: QAction, checked: bool) -> None:
-        """Флажок следует за окном, не выдавая это за нажатие."""
+    def _check(action: QAction | QAbstractButton, checked: bool) -> None:
+        """Флажок или кнопка следует за окном, не выдавая это за нажатие."""
         with QSignalBlocker(action):
             action.setChecked(checked)
 
@@ -1085,6 +1093,7 @@ class MainWindow(QMainWindow):
         port.live_changed.connect(self.show_live)
         port.robot_orders_ready.connect(self.show_robot_orders)
         port.account_changed.connect(self.account_bar.show_line)
+        port.account_trades_changed.connect(self.journals.show_trades_load)
 
     # ---------------------------------------------------------------- показ
 
@@ -1483,17 +1492,16 @@ class MainWindow(QMainWindow):
         self.backtest_action.setStatusTip(BACKTEST_IN_COMBAT if busy else "")
 
     def show_live(self, view: LiveView) -> None:
-        """Снимок боя: кнопка, строка рядом, позиция «факта», подпись слоя.
+        """Снимок боя: кнопка, строка рядом, позиция «факта», слой «Прогноз».
 
-        Подпись слоя «Факт» — из данных снимка (`fact_origin`), пока «факт»
-        собран (`on`); режим окна здесь не спрашивается (`D-172`).
+        Галочки слоёв перекладывает `ChartPanel.set_combat`: в бою «Робот»,
+        вне боя «Прогноз», «Симуляция» и «Счёт».
         """
         self._live = view
         self._mirror_live(view)
         self._gate_backtest()
         self._gate_history()
         self.status_panel.apply_live(view)
-        self.chart.set_fact_origin(view.fact_origin if view.on else None)
         self.chart.set_combat(view.wanted)
 
     def _mirror_live(self, view: LiveView | None) -> None:
@@ -1909,14 +1917,17 @@ class MainWindow(QMainWindow):
         settings = self._settings
         dialog = CalendarDialog(
             settings.calendar, {}, self,
-            planned=TradingWindow(settings.window_start, settings.window_end),
-            extra=settings.extra_windows,
+            hours=WorkingHours(
+                TradingWindow(settings.window_start, settings.window_end),
+                settings.extra_windows, settings.skipped_windows,
+            ),
         )
         dialog.set_footer("Изменения вступят в силу после «Готово» — сразу, как и правка настроек.")
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 changed = settings.replace(
                     calendar=dialog.marks(), extra_windows=dialog.extra_windows(),
+                    skipped_windows=dialog.skipped_windows(),
                 )
                 if changed != settings:
                     self._on_settings_changed(changed)
@@ -2477,7 +2488,7 @@ class MainWindow(QMainWindow):
         """
         stamp = datetime.now(MSK).strftime(STAMP_FORMAT)
         headers, rows = trades_table(
-            self.journals.closed_trades(), self.journals.summary()
+            self.journals.export_trades(), self.journals.summary()
         )
         decision_headers, decision_rows = decisions_table(self.journals.decisions_model.rows())
         jobs: tuple[ExportJob, ...] = (

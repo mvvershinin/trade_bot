@@ -1737,7 +1737,9 @@ def _took_profit(state: EngineState, at: datetime, settings: EngineSettings) -> 
     return replace(
         state,
         take_profit_date=in_moscow(at).date(),
-        take_profit_window=window_ahead(at, settings.window, settings.extra_windows),
+        take_profit_window=window_ahead(
+            at, settings.window, settings.extra_windows, skipped=settings.skipped_windows
+        ),
     )
 
 
@@ -3476,10 +3478,10 @@ def _window_at(at: datetime, settings: EngineSettings) -> WindowDay | None:
     """Окно, идущее в этот момент: плановое с дополнительным временем (0075).
 
     Единственное место движка, где спрашивают про окно, — шаг 6, оба стопа
-    и разбор сделки выхода. Без дополнительного времени — дословно
-    `TradingWindow.running_at`.
+    и разбор сделки выхода. Без дополнительного и убранного времени —
+    дословно `TradingWindow.running_at`.
     """
-    return window_at(at, settings.window, settings.extra_windows)
+    return window_at(at, settings.window, settings.extra_windows, skipped=settings.skipped_windows)
 
 
 def _date_of(closes_at: datetime) -> date:
@@ -3636,7 +3638,7 @@ def _day_of(closes_at: datetime, settings: EngineSettings) -> DayVerdict:
         trade_in_weekend=settings.trade_in_weekend,
         calendar=settings.calendar,
         exchange=settings.exchange_days,
-        extra_windows=settings.extra_windows,
+        hours=settings.hours,
     )
 
 
@@ -3660,7 +3662,11 @@ def _why_outside(
     if not verdict.trading:
         return verdict.rule.value, verdict.why, None
     moment = in_moscow(closes_at)
-    windows = windows_of_day(moment.date(), settings.window, settings.extra_windows)
+    # Торговый день окна имеет всегда: дату без единого окна правило дня
+    # называет неторговой (`DayRule.ALL_SKIPPED`), и сюда она не доходит.
+    windows = windows_of_day(
+        moment.date(), settings.window, settings.extra_windows, skipped=settings.skipped_windows
+    )
     if len(windows) == 1:
         said = f"торговое окно {windows[0].label} — это вне окна"
     else:
@@ -3701,7 +3707,9 @@ def _before_day_off(
     window = settings.window
     if window.whole_day or window.over_midnight or not today.trading:
         return None
-    last = windows_of_day(today.day, window, settings.extra_windows)[-1]
+    last = windows_of_day(
+        today.day, window, settings.extra_windows, skipped=settings.skipped_windows
+    )[-1]
     if minutes_of_day(moment) < minutes_of_day(last.end):
         return None
     tomorrow = verdict_of_day(
@@ -3709,7 +3717,7 @@ def _before_day_off(
         trade_in_weekend=settings.trade_in_weekend,
         calendar=settings.calendar,
         exchange=settings.exchange_days,
-        extra_windows=settings.extra_windows,
+        hours=settings.hours,
     )
     return None if tomorrow.trading else tomorrow
 

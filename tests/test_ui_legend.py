@@ -66,7 +66,9 @@ from ui.models import (
     Shade,
     ShadeKind,
     Side,
+    SourceFilter,
     TradeRow,
+    TradeSource,
 )
 from ui.theme import DARK, LIGHT, Theme, contrast
 from ui.theme import current as current_theme
@@ -404,7 +406,7 @@ def test_the_waiting_row_of_the_legend_says_the_order_is_in_and_not_missed() -> 
         assert wrong not in words, (
             f"строка «заявка подана» говорит «{wrong}…» — читается как пропуск"
         )
-    assert row.sample.layer is Layer.PLAN and row.needs_plan, (
+    assert row.sample.layer is Layer.PLAN and row.needs == {TradeSource.FORECAST}, (
         "метка стоит на слое «Прогноз», а строка легенды живёт без него"
     )
 
@@ -436,7 +438,8 @@ def test_the_legend_asks_the_surface_for_its_glyphs(qapp) -> None:
             "значки нарисованы своей копией форм"
         )
         marker_rows = [
-            item for item in legend_items(plan=True) if isinstance(item.sample, MarkerSample)
+            item for item in legend_items(SourceFilter.default())
+            if isinstance(item.sample, MarkerSample)
         ]
         assert len(surface.asked) >= len(marker_rows), (
             f"формы спрошены {len(surface.asked)} раз при {len(marker_rows)} "
@@ -463,38 +466,13 @@ def test_the_forecast_rows_come_and_go_with_the_layer(qapp) -> None:
             f"со снятой галочкой в легенде осталось {without_plan} строк из "
             f"{with_plan}: она объясняет то, чего на экране нет"
         )
-        assert without_plan == len(legend_items(plan=False)), (
+        assert without_plan == len(legend_items(panel.source_filter())), (
             "число строк легенды разошлось с таблицей"
         )
+        assert TradeSource.FORECAST not in panel.source_filter().shown
         panel.plan_box.setChecked(True)
         assert len(panel.legend.rows) == with_plan, (
             "галочку вернули, а объяснения прогноза не вернулись"
-        )
-    finally:
-        panel.deleteLater()
-        qapp.processEvents()
-
-
-def test_the_legend_folds_away_and_the_button_says_where(qapp) -> None:
-    """Легенда сворачивается кнопкой и возвращает место графику.
-
-    Раскрыта она по умолчанию намеренно: владелец счёта сейчас график
-    прочитать не может, а легенда за кнопкой — это легенда, которую он
-    не найдёт.
-    """
-    panel = ChartPanel(surface=PainterChartSurface())
-    panel.resize(1000, 600)
-    panel.show()
-    qapp.processEvents()
-    try:
-        assert panel.legend.isVisible(), "легенда спрятана по умолчанию"
-        was = panel.legend_button.text()
-        panel.legend_button.setChecked(False)
-        qapp.processEvents()
-
-        assert not panel.legend.isVisible(), "кнопка нажата, а легенда осталась"
-        assert panel.legend_button.text() != was, (
-            f"кнопка после сворачивания говорит то же самое: {was!r}"
         )
     finally:
         panel.deleteLater()
@@ -557,9 +535,10 @@ def test_the_top_strip_is_readable_in_both_themes(qapp, theme) -> None:
             f"к {theme.background}: подложка осталась системной"
         )
         captions = _captions(panel.strip)
-        assert len(captions) == 3, (
-            f"в полосе {len(captions)} надписей вместо трёх: список "
-            "проверяемого перестал совпадать с полосой"
+        assert len(captions) == 5, (
+            f"в полосе {len(captions)} надписей вместо пяти (подпись, "
+            "«Прогноз», «Симуляция», «Счёт», «Робот»): список проверяемого "
+            "перестал совпадать с полосой"
         )
         for caption in captions:
             measured = contrast(_colour(caption), background)

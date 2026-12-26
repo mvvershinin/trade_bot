@@ -60,6 +60,10 @@ class Theme:
         """
         if kind is MarkerKind.UNPLANNED:
             return self.unplanned
+        if layer is Layer.ACCOUNT:
+            # Сделка на счёте у брокера — цветом текста, а не свечей: её
+            # отличает форма (`ui/chart/glyphs.py::_draw_account`).
+            return self.text
         if kind is MarkerKind.MISSED:
             return self.plan
         if kind is MarkerKind.WAITING:

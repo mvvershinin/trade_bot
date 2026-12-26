@@ -196,19 +196,27 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from app import debug_feed
 from app.account_panel import AccountPanel, AccountSeen, robot_live_orders
+from app.account_trades import AccountTradesWatch, MarginMemory, PortfolioRead
 from app.backfill import Backfiller
 from app.halt import halt_on_unknown_outcome
 from app.live_trading import LiveDesks
 from app.ownership import Split, split_position
 from app.token_banner import TokenBanner
-from broker.account import SNAPSHOT_INTERVAL, Account, AccountSnapshot, RawMargin
+from broker.account import (
+    SNAPSHOT_INTERVAL,
+    Account,
+    AccountSnapshot,
+    RawMargin,
+    portfolio_account,
+    read_holdings,
+)
 from broker.candles import History
 from broker.clock import Verdict
 from broker.errors import AuthFailed, BrokerError, OutcomeUnknown, WrongAddress
 from broker.margin import MarginBook, MarginPerContract, MarginSource
-from broker.orders import OrdersPage
+from broker.orders import OrdersPage, TradesPage, TradesQuery
 from broker.schedule import DailySchedule, Schedule, TradingStatus
-from broker.session import BrokerSession
+from broker.session import ADDRESS_SENSITIVE, PORTFOLIO_PATH, BrokerSession
 from broker.stream import CandleSnapshot, candle_stream, snapshot_of
 from broker.token_store import TokenStore
 from broker.tokens import CabinetTerm, now_utc
@@ -606,6 +614,16 @@ PHASES: Final[Mapping[LinkPhase, PhaseLook]] = {
     ),
     LinkPhase.DOWN: PhaseLook(Connection.OFFLINE, "поток снят"),
 }
+
+#: Состояния связи, при которых брокер отвечает и счёт спрашивать можно — сделки
+#: счёта и состояние счёта (`LiveLink._show_connection`, 26.12.2026).
+#: `MARKET_CLOSED` — не «связи нет», а ответ брокера: поток ставит его, только
+#: когда расписание брокера сказало «закрыто» (`LiveFeed._shut`). Без него ночью
+#: и в выходные сделки счёта не грузились, а «Счёт у брокера» оставался
+#: «не прочитан ни разу» до открытия торгов: поток при закрытой бирже не открывается.
+ACCOUNT_ASKABLE: Final[frozenset[Connection]] = frozenset(
+    {Connection.ONLINE, Connection.MARKET_CLOSED}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1911,8 +1929,10 @@ class FundsWatch:
     Кто спрашивает и когда (решение 0040, вопрос 1)
     ----------------------------------------------
     Спрашивает **этот** класс, ровным темпом `SNAPSHOT_INTERVAL` (тридцать
-    секунд), и своего расписания у него нет: он живёт ровно столько, сколько
-    открыт поток котировок. Биржа закрыта — потока нет — опроса нет.
+    секунд), и своего расписания у него нет: включает и снимает его состояние
+    связи (`LiveLink._show_connection`). Опрос идёт, пока брокер отвечает:
+    при открытом потоке и при закрытой бирже (`ACCOUNT_ASKABLE`, владелец
+    26.12.2026 — «читать и ночью»).
 
     Заход делается **сразу** при подключении и потом по таймеру. «Сразу при
     подключении» — это шаг 2 порядка восстановления после обрыва
@@ -2491,6 +2511,12 @@ class LiveLink:
         self._feed: LiveFeed | None = None
         self._backfill: Backfiller | None = None
         self._funds: FundsWatch | None = None
+        #: Загрузка сделок счёта (F-004). Строится при включении, только если
+        #: сборка её попросила (`load_account_trades`); по умолчанию её нет.
+        self._trades: AccountTradesWatch | None = None
+        self._trades_wanted = False
+        #: ГО на контракт по портфелю — для ГО свежих сделок счёта (26.12.2026).
+        self._margins = MarginMemory()
         #: Догрузки прежних инструментов, отложенные сменой инструмента.
         #: Сняты в момент смены (`_retire_backfill`), здесь дожидаются
         #: закрытия: `Backfiller.aclose` асинхронна, а смена инструмента
@@ -2506,6 +2532,9 @@ class LiveLink:
         #: Боевая сторона — одна на звено: порт собирает по ней бой, а строка
         #: счёта читает её память раздела позиции (`LiveDesks.known`, 0073).
         self._desks = LiveDesks(lambda: self._session, worker, class_code=class_code)
+        #: Была ли «биржа закрыта» с последнего первого снимка: первый `ONLINE`
+        #: после неё — открытие торгов (`_show_connection`, `_reopen_orders`).
+        self._closed_seen = False
 
     def deliver_funds_to(
         self,
@@ -2546,6 +2575,16 @@ class LiveLink:
         """
         self._funds_to = receiver
         self._exchange = exchange
+
+    def load_account_trades(self) -> None:
+        """Грузить сделки счёта у брокера, пока есть связь (F-004, решение 0076).
+
+        Новое чтение счёта — отдельной видимой строкой сборки, тем же приёмом,
+        что `deliver_funds_to`: по умолчанию его нет. Звать до первого включения
+        потока — загрузка собирается при нём (`_build`). Только чтение: список
+        сделок (16) и номер договора из портфеля; заявок отсюда не уходит.
+        """
+        self._trades_wanted = True
 
     def watch_token(self) -> None:
         """Токен — плашкой в окне: отказ брокера и близкий конец срока (`B-120`, `B-121`).
@@ -2594,6 +2633,8 @@ class LiveLink:
                 self._feed.request_stop()
             if self._funds is not None:
                 self._funds.request_stop()
+            if self._trades is not None:
+                self._trades.request_stop()
             return None
         if self._session is not None:
             # Нажатие — то самое действие человека, после которого отвергнутый
@@ -2667,6 +2708,8 @@ class LiveLink:
             if backfill is not None:
                 await backfill.aclose()
         self._retired.clear()
+        if self._trades is not None:
+            await self._trades.aclose()
         if self._funds is not None:
             await self._funds.aclose()
         if self._feed is not None:
@@ -2728,6 +2771,8 @@ class LiveLink:
             # После каждой команды брокеру — внеочередной заход: строка
             # «Счёт у брокера» не ждёт полминуты опроса (решение 0070).
             self._session.after_commands(self._account_now)
+        if self._trades_wanted and self._trades is None:
+            self._trades = self.trades_watch(self._session.search_trades)
         feed = LiveFeed(
             self._session,
             self._worker,
@@ -2791,6 +2836,62 @@ class LiveLink:
     async def _open_commands(self) -> tuple[StoredCommand, ...]:
         """Незакрытые команды журнала — ключи заявок робота для строки счёта (`B-105`)."""
         return await self._worker.call(lambda store: store.open_broker_commands())
+
+    def trades_watch(
+        self, search: Callable[[TradesQuery], Awaitable[TradesPage]]
+    ) -> AccountTradesWatch:
+        """Опрос сделок счёта (F-004) со всей проводкой. Открытым методом — ради проверки.
+
+        ГО свежих сделок — из чтения портфеля этого же опроса (`_portfolio_account`
+        кормит `MarginMemory`). Позиция до первой сделки — тоже из него, но
+        порту её отдаёт опрос и не каждое чтение (`AccountTradesWatch._anchor`).
+
+        Тем же приёмом, что `funds_watchers`: `_build` строит сессию и читает
+        файл токена, а от этих строк зависит, увидит ли владелец счёта в окне,
+        что брокер перестал отдавать список сделок (правило 13): отказ —
+        журналом (`note`), состояние — строкой под «Сделками»
+        (`account_trades_heard`).
+        """
+        watch = AccountTradesWatch(
+            search=search,
+            account_of=self._portfolio_account,
+            books=self._worker.call,
+            say=self._port.note,
+        )
+        watch.tell_state_to(self._port.account_trades_heard)
+        watch.tell_news_to(self._account_news)
+        watch.tell_anchor_to(self._port.account_holdings)
+        watch.price_with(self._margins)
+        return watch
+
+    def _account_news(self) -> None:
+        """Загрузка сделок счёта записала новое — показать, не дожидаясь свечи (26.12.2026).
+
+        Строки «С биржи», ГО и комиссию в «Сделках» собирает проход
+        порта (`HistoryPort._read_beside`). При идущих торгах он идёт сам
+        на закрытом баре, и лишний проход тут не нужен. Пока биржа закрыта,
+        свечей нет, и записанное осталось бы невидимым до открытия торгов —
+        в выходные до понедельника.
+        """
+        if self._port.connection is not Connection.ONLINE:
+            self._port.refresh("сделки счёта у брокера")
+
+    async def _portfolio_account(self) -> PortfolioRead | None:
+        """Портфель для опроса сделок: номер договора, по которому спрошены сделки (F-004).
+
+        Позиции того же ответа опрос отдаёт порту (`account_holdings`), когда
+        чтению можно верить (`AccountTradesWatch._anchor`): от них считается
+        позиция до первой загруженной сделки счёта. Каждое чтение кормит
+        `MarginMemory`: ГО на контракт по открытой позиции — ГО свежей сделки,
+        из самого свежего чтения. Отдельного запроса нет.
+        """
+        session = self._session
+        if session is None:
+            return None
+        portfolio = await session.read(PORTFOLIO_PATH)
+        read = PortfolioRead(portfolio_account(portfolio), now_utc(), read_holdings(portfolio))
+        self._margins.saw(read.account, read.at, read.holdings.positions)
+        return read
 
     def _account_now(self) -> None:
         """Команда брокеру ушла — опрос счёта заходит сразу (решение 0070)."""
@@ -2873,11 +2974,36 @@ class LiveLink:
         # порядок постановки, а не приоритет: ведро жетонов приоритетов
         # не знает, и на занятой очереди снимок придёт позже. Разбор этого
         # столкновения — в докстринге `FundsWatch`.
+        #
+        # Брокер отвечает и при закрытой бирже (`ACCOUNT_ASKABLE`, владелец
+        # 26.12.2026): ночью счёт читается тоже, иначе «Счёт у брокера» —
+        # «не прочитан ни разу» до открытия торгов. Сверку ночной снимок
+        # не запускает: её запускают сборка боя и переоткрытие потока статусов
+        # (`LiveDesk.relinked`), а не деньги. Открытие торгов проходит через
+        # «подключаемся» — опрос снимается и на первом снимке заводится заново
+        # с немедленным заходом: шаг 2 на открытии остаётся, опрос один.
+        # Сделки счёта (F-004) — тем же правилом, жетоны ограничителя без связи целы.
+        #
+        # Открытие торгов — первый `ONLINE` после «биржа закрыта», и только он:
+        # переподключение котировок днём пометку не снимает (её снимает только
+        # переоткрытие потока статусов перед сверкой, `LiveDesk.relinked`). Снятие —
+        # **до** запуска опроса и до первого бара (сверка и заявки идут
+        # проходом порта по закрытой свече, `HistoryPort._fact_relinked`).
+        if state is Connection.MARKET_CLOSED:
+            self._closed_seen = True
+        elif state is Connection.ONLINE and self._closed_seen:
+            self._closed_seen = False
+            self._reopen_orders()
         if self._funds is not None:
-            if state is Connection.ONLINE:
+            if state in ACCOUNT_ASKABLE:
                 self._funds.start()
             else:
                 self._funds.request_stop()
+        if self._trades is not None:
+            if state in ACCOUNT_ASKABLE:
+                self._trades.start()
+            else:
+                self._trades.request_stop()
         # Состояние читается при сборке снимка, поэтому после смены окно
         # получает снимок заново — **без прогона** (`HistoryPort.restate`):
         # связь меняется на каждой попытке, а прогон по всей истории ради
@@ -2887,6 +3013,31 @@ class LiveLink:
             return
         self._port.connection = state
         self._port.restate()
+
+    def _reopen_orders(self) -> None:
+        """Открытие торгов: забыть ночные «неверный адрес» у заявок (владелец 26.12.2026).
+
+        Ночная страница шлюза на чтение заявки гасила и подачу (адрес один)
+        до перезапуска. Снято что-то — строка в журнал и в лог; нет — молчим.
+        """
+        session = self._session
+        lifted = () if session is None else session.reopen_orders()
+        if not lifted:
+            return
+        log.warning(  # мимо ленты: строку скажет журнал
+            "открытие торгов: снята пометка «неверный адрес» с %s", ", ".join(lifted),
+            extra={"panel": False},
+        )
+        # Пометка могла лечь и днём, а робот мог встать на ней — текст
+        # не говорит «ночью» и не обещает, что робот пошёл сам (test-expert).
+        before = "; ".join(f"«{ADDRESS_SENSITIVE[path][0]}»" for path in lifted)
+        self._port.note(
+            "Связь с брокером",
+            "Торги открылись — программа снова обращается к брокеру по адресу заявок. "
+            f"До этого брокер ответил: {before}. Остановленный робот сам "
+            "не возобновляется — для этого «Возобновить работу».",
+            DecisionLevel.INFO,
+        )
 
     def _grow(self, symbol: str, minute: MarketCandle) -> None:
         # ⚠️ Ни `refresh`, ни `live_candle`. Растущая минута — только рисунок:

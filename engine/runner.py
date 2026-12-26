@@ -814,7 +814,8 @@ class Engine:
         if record.take_profit_at is None:
             return None
         return window_ahead(
-            record.take_profit_at, self._settings.window, self._settings.extra_windows
+            record.take_profit_at, self._settings.window, self._settings.extra_windows,
+            skipped=self._settings.skipped_windows,
         )
 
     def adopt_position(

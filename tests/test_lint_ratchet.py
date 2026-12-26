@@ -139,7 +139,10 @@ THRESHOLD_FILE: Final[str] = "tests/test_lint_ratchet.py"
 #: с ним ушли находки `RefreshToken`, `TokenNotice` и отсчёта дней.
 #: **523 с 22.12.2026:** сборка места графика и журналов ушла из
 #: `MainWindow.__init__` в `_build_desk` — снят `PLR0915` (49 операторов).
-KNOWN_RUFF_FINDINGS: Final[int] = 523
+#: **522 с 25.12.2026:** докстринг у `Layer.label` — правка слоя «Факт» (F-004).
+#: **521 с 26.12.2026:** четыре галочки слоёв (F-004) — у `Layer` свойства
+#: с докстрингами вместо метода, перо линий по таблице `PATH_PEN` без числа.
+KNOWN_RUFF_FINDINGS: Final[int] = 521
 
 #: Порог `mypy`. Замер 09.09.2026: строка `Found 190 errors in 57 files`.
 #: Было 191 (замер 08.09.2026): число подняли под находку «Cannot find
@@ -177,7 +180,11 @@ KNOWN_RUFF_FINDINGS: Final[int] = 523
 #: подставка перестала быть «не исполнителем» для `mypy`: −8 в
 #: `tests/test_engine_runner.py`, −27 в `tests/test_engine_take_profit.py`.
 #: Ни одной находки не подавлено. Возврат предохранителей — к 154.
-KNOWN_MYPY_FINDINGS: Final[int] = 148
+#: **140 с 25.12.2026 (F-004):** `synthetic.state` передаёт поля снимка
+#: через `cast`, а не `**changes: object` — минус девять находок, по одной
+#: на тип поля `RobotState`; плюс одна — новое поле `account_day`.
+#: Возврат предохранителей — к 146.
+KNOWN_MYPY_FINDINGS: Final[int] = 140
 
 
 def _tool_is_installed(module: str) -> bool:

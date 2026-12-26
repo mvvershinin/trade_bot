@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import html
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,7 +27,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -42,8 +43,14 @@ from PySide6.QtWidgets import (
 from ui.export import (
     COMMISSION_COLUMN,
     DECISION_HEADERS,
+    GUESSED_TOTAL,
+    MAKER_COLUMN,
+    MARGIN_COLUMN,
     RESULT_COLUMN,
+    SPAN_FIELDS,
+    account_totals,
     result_basis,
+    span_totals,
     trade_headers,
 )
 from ui.formatting import (
@@ -55,8 +62,18 @@ from ui.formatting import (
     fmt_price,
     fmt_volume,
     summary_parts,
+    to_msk,
 )
-from ui.models import DecisionLevel, DecisionRow, TradeRow, TradesSummary
+from ui.models import (
+    BesideInfo,
+    DecisionLevel,
+    DecisionRow,
+    SourceFilter,
+    TradeRow,
+    TradeSource,
+    TradesLoad,
+    TradesSummary,
+)
 from ui.fit_scroll import FitScrollArea
 from ui.theme import Theme, current as current_theme
 
@@ -79,8 +96,17 @@ REAL_MONEY_HINT = (
 
 
 def _any_real_money(rows: Iterable[TradeRow | DecisionRow]) -> bool:
-    """Есть ли среди строк хоть одна боевого режима — по её `origin`."""
-    return any(row.origin is not None and row.origin.real_money for row in rows)
+    """Есть ли среди строк хоть одна боевого режима — по её `origin`.
+
+    Строки вне итога (`TradeRow.outside_total`) не в счёт: боевые сделки
+    рядом с симуляцией показаны для сравнения, а результат вкладки — симуляция.
+    Пометка «бой» на ней читалась бы как «бой включён».
+    """
+    return any(
+        row.origin is not None and row.origin.real_money
+        and not (isinstance(row, TradeRow) and row.outside_total)
+        for row in rows
+    )
 
 #: Самая длинная причина выхода движка (`engine.ExitReason.label`) —
 #: по ней меряется ширина колонки «Причина выхода» (`_hold_reason_width`).
@@ -97,6 +123,61 @@ EARLIER_RUN_HINT = (
     "Сделка прежнего захода боя — из базы. Приглушённые строки — прежние "
     "заходы, яркие — текущий."
 )
+
+#: Подсказка на строке «Счёта» — одной заявке на вашем счёте (решение 0076).
+FROM_ACCOUNT_HINT = (
+    "Одна заявка на вашем счёте у брокера — что было на бирже на самом деле. "
+    "Если заявка исполнилась по частям, части сложены: объём — сумма, цена — "
+    "средняя по объёму, время — первой части; части перечислены выше.\n"
+    "«Этот робот» — заявку подал робот на этом компьютере; «С биржи» — нет: "
+    "вручную в приложении брокера или робот на другом компьютере.\n"
+    "Результат есть только у заявки, которая закрыла часть позиции: (цена заявки − "
+    "средняя цена позиции) × закрытый объём минус комиссия закрытых контрактов — "
+    "доля этой заявки и доля открывавших. У открывающей и доливающей заявки "
+    "результата нет, а комиссия есть: это деньги, ушедшие со счёта.\n"
+    "Комиссия заявки робота — настоящая, из его исполнений у брокера; со знаком "
+    "«≈» — тариф из настроек. «ГО» — ГО брокера на момент заявки.\n"
+    "Итог — строкой «Сделки на бирже» под таблицей. Строки курсивом "
+    "и приглушённые в итог расчёта не входят."
+)
+
+#: Подсказка на боевой строке робота рядом с симуляцией (решение 0076 п. 3).
+BESIDE_HINT = (
+    "Настоящая сделка этого робота в боевом режиме из нашей базы — для "
+    "сравнения с симуляцией. В итог симуляции не входит: её итог — строкой "
+    "«Робот» под таблицей. Строки курсивом и приглушённые — вне итога."
+)
+
+#: Подсказка на строке «Прогноз» — расчёте прежнего контракта склейки.
+FORECAST_HINT = (
+    "Расчёт по прежнему контракту на тех же настройках — что сделал бы робот "
+    "до перехода на нынешний контракт. Заявок брокеру не было. В итог "
+    "под таблицей не входит. Строки курсивом и приглушённые — вне итога."
+)
+
+#: Подсказка строки «Сделки на бирже» под итогом.
+ACCOUNT_HINT = (
+    "Все заявки на вашем счёте у брокера по показанному контракту за период "
+    "графика — и этого робота, и ручные, и с другого компьютера. Результат — "
+    "сумма результатов заявок, закрывавших позицию, за вычетом комиссии "
+    "закрытых контрактов; комиссия — сумма по всем заявкам, открывавшим тоже: "
+    "брокера, где он её сообщил, иначе по тарифу из настроек. Комиссия "
+    "открытой позиции войдёт в результат заявки, которая её закроет. "
+    "«Позиция сейчас» — после последней загруженной заявки."
+)
+
+#: Подсказка строки «Робот» под итогом.
+ROBOT_HINT = (
+    "Боевые сделки робота этого компьютера из нашей базы за период графика. "
+    "Сделки робота с другого компьютера и ручные — в «Сделках на бирже»."
+)
+
+#: Подсказка строки вне итога — по её источнику. Боевая строка робота
+#: рядом с симуляцией — `BESIDE_HINT`, она же по умолчанию.
+_OUTSIDE_HINTS: dict[TradeSource, str] = {
+    TradeSource.ACCOUNT: FROM_ACCOUNT_HINT,
+    TradeSource.FORECAST: FORECAST_HINT,
+}
 
 
 class TradesModel(QAbstractTableModel):
@@ -215,6 +296,8 @@ class TradesModel(QAbstractTableModel):
         # на соседнюю колонку молча.
         if role == Qt.ItemDataRole.TextAlignmentRole and column in _TRADE_NUMERIC:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if trade.outside_total:
+            return self._outside_data(trade, column, role)
         if role == Qt.ItemDataRole.ForegroundRole and trade.earlier_run:
             # Прежний заход боя — приглушённым целиком, включая результат:
             # знак виден минусом, а яркими остаются только сделки текущего
@@ -231,6 +314,28 @@ class TradesModel(QAbstractTableModel):
             return trade.exit_reason
         if role == Qt.ItemDataRole.ToolTipRole and trade.earlier_run:
             return EARLIER_RUN_HINT
+        return None
+
+    def _outside_data(self, trade: TradeRow, column: int, role: int) -> object:
+        """Вид строки вне итога: приглушённо и курсивом, без цвета по знаку.
+
+        Отличие от приглушённой строки прежнего захода боя (B-100) — курсив:
+        та входит в итог всей истории боя, эта — нет. Цвет по знаку снят:
+        зелёный результат читался бы как часть показанной прибыли.
+        """
+        if role == Qt.ItemDataRole.ForegroundRole:
+            return QColor(self._theme.text_dim)
+        if role == Qt.ItemDataRole.FontRole:
+            font = QFont()
+            font.setItalic(True)
+            return font
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if column == _TRADE_WIDE and trade.exit_reason:
+                return trade.exit_reason
+            if column == COMMISSION_COLUMN and _tariff_fee(trade):
+                return f"{TARIFF_HINT}\n\n{trade.note}" if trade.note else TARIFF_HINT
+            hint = _OUTSIDE_HINTS.get(trade.source, BESIDE_HINT)
+            return f"{trade.note}\n\n{hint}" if trade.note else hint
         return None
 
 
@@ -297,20 +402,45 @@ def _wide_column[RowT](columns: Sequence[_Column[RowT]]) -> int:
     return found[0]
 
 
+#: Пометка тарифной комиссии у заявки счёта: брокер комиссию не сообщил,
+#: взят тариф из настроек. Строки счёта и так курсивом (вне итога), поэтому
+#: пометка — знаком в самой ячейке, а не начертанием.
+TARIFF_MARK = "≈ "
+
+#: Подсказка ячейки тарифной комиссии заявки счёта.
+TARIFF_HINT = (
+    "Настоящая комиссия известна только у заявок робота — из его исполнений; "
+    "здесь тариф из настроек × объём."
+)
+
+
+def _tariff_fee(trade: TradeRow) -> bool:
+    """Комиссия заявки счёта взята по тарифу: брокер её не сообщил."""
+    return trade.from_account and not trade.fee_from_broker and trade.commission_rub is not None
+
+
+def _fee_text(trade: TradeRow) -> str:
+    """Комиссия ячейкой; тарифная у заявки счёта — с пометкой `TARIFF_MARK`."""
+    text = fmt_money(trade.commission_rub)
+    return TARIFF_MARK + text if _tariff_fee(trade) else text
+
+
 #: Колонки журнала сделок в окне.
 #:
 #: ⚠️ Число колонок окна берётся **отсюда**, а не из `len(TRADE_HEADERS)`.
-#: Заголовков у выгрузки больше: происхождение прогона стоит в файле у каждой
-#: строки, а в окне не стоит вовсе — окно показывает журнал одного прогона
-#: за раз (решение 0011), а файл уезжает из окна и живёт дальше сам. Пока
-#: `columnCount` считал заголовки выгрузки, добавленная одиннадцатая колонка
-#: валила обе таблицы `IndexError` на первой же отрисовке: Qt спрашивает
-#: `data` про каждую колонку, которую модель объявила.
+#: Пока `columnCount` считал заголовки выгрузки, добавленная одиннадцатая
+#: колонка валила обе таблицы `IndexError` на первой же отрисовке: Qt
+#: спрашивает `data` про каждую колонку, которую модель объявила.
 #:
-#: Колонки окна — это **начало** колонок выгрузки, и заголовок обеих берётся
-#: из одного места (`ui.export.trade_headers`): две записи одного названия
-#: разошлись бы, и экран говорил бы одно, а выгруженный файл другое.
+#: С решением 0076 колонки окна и выгрузки совпали: последняя — «Кто делал».
+#: В таблице окна теперь бывают строки чужого происхождения (сделки счёта
+#: «С биржи», боевые рядом с симуляцией), и сказать про них «про режим говорит
+#: само окно» (как было в 0011) уже нельзя. Колонки окна — **начало** колонок
+#: выгрузки, и заголовок обеих берётся из одного места
+#: (`ui.export.trade_headers`): две записи одного названия разошлись бы.
 _TRADE_CELLS: tuple[_Column[TradeRow], ...] = (
+    # У заявки счёта «Вход» — время заявки (первой её части), «Выход» пуст:
+    # заявка одна, пары нет.
     _Column(
         text=lambda trade: _trade_moment(trade.entry_time),
         sort=lambda trade: trade.entry_time.timestamp(),
@@ -319,7 +449,7 @@ _TRADE_CELLS: tuple[_Column[TradeRow], ...] = (
         text=lambda trade: _trade_moment(trade.exit_time),
         sort=lambda trade: trade.exit_time.timestamp() if trade.exit_time else 0.0,
     ),
-    _Column(text=lambda trade: trade.side.label, sort=lambda trade: trade.side.label),
+    _Column(text=lambda trade: trade.side_text, sort=lambda trade: trade.side_text),
     _Column(
         text=lambda trade: fmt_volume(trade.volume),
         sort=lambda trade: trade.volume,
@@ -335,10 +465,19 @@ _TRADE_CELLS: tuple[_Column[TradeRow], ...] = (
         sort=lambda trade: trade.exit_price if trade.exit_price is not None else 0.0,
         numeric=True,
     ),
+    # ГО брокера на момент заявки счёта; неизвестно и у прочих строк — прочерк.
+    # Рубли без копеек: копейки уширяли бы колонку (снимок 26.12.2026, 1440
+    # точек). В выгрузке — с копейками. Ни у одной видимой строки ГО нет —
+    # колонка скрыта (`JournalTabs._hide_empty_margin`).
+    _Column(
+        text=lambda trade: fmt_money(trade.margin_rub, 0),
+        sort=lambda trade: trade.margin_rub if trade.margin_rub is not None else 0.0,
+        numeric=True,
+    ),
     # Причина выхода — тот самый человеческий текст, ради которого журнал
     # и заведён. Он длинный, режется по ширине, и потому дублируется подсказкой.
     _Column(
-        text=lambda trade: trade.exit_reason,
+        text=lambda trade: trade.exit_reason or EMPTY,
         sort=lambda trade: trade.exit_reason,
         wide=True,
     ),
@@ -355,10 +494,12 @@ _TRADE_CELLS: tuple[_Column[TradeRow], ...] = (
         signed=True,
     ),
     _Column(
-        text=lambda trade: fmt_money(trade.commission_rub),
+        text=_fee_text,
         sort=lambda trade: trade.commission_rub if trade.commission_rub is not None else 0.0,
         numeric=True,
     ),
+    # Кто делал (решение 0076): робот, симуляция, история, «С биржи».
+    _Column(text=lambda trade: trade.maker_text, sort=lambda trade: trade.maker_text),
 )
 
 #: Номера колонок считаются из описания, а не пишутся числами.
@@ -373,7 +514,26 @@ _TRADE_HEADER_NOTES: dict[int, str] = {
     _TRADE_WIDE: "Почему позиция закрылась. Текст приходит от движка как есть.",
     COMMISSION_COLUMN: (
         "Комиссия обеих сторон за эту сделку. Пусто означает «тариф не задан "
-        "в настройках», а не «комиссии не было»."
+        "в настройках», а не «комиссии не было».\n"
+        "У заявки на счёте — что взяли за эту заявку, у открывающей тоже. "
+        "У заявки робота — число брокера из его исполнений, у остальных — "
+        "тариф из настроек со знаком «≈»."
+    ),
+    MARGIN_COLUMN: (
+        "ГО брокера на момент сделки × контракты заявки; «—» — неизвестно\n"
+        "(сделка до 26.12.2026 или пришла с опозданием)."
+    ),
+    MAKER_COLUMN: (
+        "Кто сделал сделку. Какие строки видны — по галочкам «Слои меток» над графиком.\n"
+        "Этот робот — сделку исполнил робот на этом компьютере: заявки уходили\n"
+        "брокеру, сделка настоящая.\n"
+        "Симуляция — расчёт на живом потоке, заявок брокеру не было.\n"
+        "Прогон по истории — расчёт по прошлым свечам.\n"
+        "Прогноз · контракт — расчёт по прежнему контракту склейки.\n"
+        "Этот робот · контракт или С биржи · контракт — одна заявка на вашем счёте:\n"
+        "подал робот этого компьютера или нет (вручную, другой компьютер).\n"
+        "Неизвестно — прогон, из которого пришла строка, не назван.\n"
+        "Строки курсивом и приглушённые в итог расчёта не входят."
     ),
 }
 
@@ -511,6 +671,34 @@ def two_lines(caption: str) -> str:
     return head + "\n" + tail
 
 
+#: С какой длины подпись шапки идёт тремя строками, а не двумя: подписи
+#: колонки результата — «Результат за вычетом комиссии, ₽» (32 знака).
+#: ⚠️ По снимку 26.12.2026: с колонками «Сумма, ₽» и «ГО, ₽» тринадцать
+#: колонок на 1440 точках не влезали, и «Кто делал» уезжала за край.
+#: В две строки эта подпись держала колонку шириной ≈190 точек при числах
+#: вдвое уже; тремя — ≈110, и тринадцать колонок влезают и в 1366 точек
+#: (частый экран ноутбука) — `_Header` даёт остальное.
+THREE_LINES_FROM = 24
+
+
+def header_lines(caption: str) -> str:
+    """Подпись колонки для шапки: самая длинная — тремя строками, прочие — `two_lines`.
+
+    Разрыв первой строки — у пробела ближе к трети, остаток — `two_lines`.
+    """
+    if len(caption) < THREE_LINES_FROM:
+        return two_lines(caption)
+    third = len(caption) / 3
+    cut = min(
+        (at for at, letter in enumerate(caption) if letter == " "),
+        key=lambda at: abs(at - third),
+    )
+    rest = two_lines(caption[cut + 1:])
+    if "\n" not in rest:
+        return two_lines(caption)
+    return caption[:cut] + "\n" + rest
+
+
 class _WrappedHeaders(QSortFilterProxyModel):
     """Прослойка сортировки, которая заодно ломает длинные подписи шапки.
 
@@ -526,14 +714,14 @@ class _WrappedHeaders(QSortFilterProxyModel):
         self, section: int, orientation: Qt.Orientation,
         role: int = Qt.ItemDataRole.DisplayRole,
     ) -> object:
-        """Подпись источника; длинная горизонтальная — двумя строками."""
+        """Подпись источника; длинная горизонтальная — в две-три строки (`header_lines`)."""
         shown = super().headerData(section, orientation, role)
         if (
             role == Qt.ItemDataRole.DisplayRole
             and orientation is Qt.Orientation.Horizontal
             and isinstance(shown, str)
         ):
-            return two_lines(shown)
+            return header_lines(shown)
         return shown
 
 
@@ -545,18 +733,29 @@ class _Header(QHeaderView):
     вдвое больше нужного: стрелка одна и высотой в строку. Снимок 05.10.2026,
     1280×800: лишние ~20 точек на каждой двухстрочной колонке уводили
     колонку комиссии за край таблицы.
+
+    Стрелка стоит у одной колонки — той, по которой отсортировано; место
+    под неё берёт только она. Снимок 26.12.2026, 1440 точек: тринадцать
+    колонок (добавились «Сумма, ₽» и «ГО, ₽») с местом под стрелку у каждой
+    уводили «Кто делал» за край. Сменили колонку сортировки — Qt пересчитывает
+    ширины сам: пересортировка прослойки перекладывает строки, и колонки
+    «по содержимому» меряются заново.
     """
 
     def sectionSizeFromContents(self, logicalIndex: int) -> QSize:  # noqa: N803 — имя задано Qt
-        """Размер колонки по подписи — со стрелкой высотой в одну строку."""
+        """Размер колонки по подписи — стрелка высотой в строку и только у сортируемой."""
         size = super().sectionSizeFromContents(logicalIndex)
         model = self.model()
-        if model is None or not self.isSortIndicatorShown():
+        if (
+            model is None or not self.isSortIndicatorShown()
+            or self.orientation() is not Qt.Orientation.Horizontal
+        ):
             return size
         caption = model.headerData(logicalIndex, self.orientation())
         extra = str(caption).count("\n") if caption is not None else 0
-        if extra and self.orientation() is Qt.Orientation.Horizontal:
-            size.setWidth(size.width() - extra * self.fontMetrics().lineSpacing())
+        if logicalIndex != self.sortIndicatorSection():
+            extra += 1
+        size.setWidth(size.width() - extra * self.fontMetrics().lineSpacing())
         return size
 
 
@@ -647,6 +846,20 @@ def _hold_reason_width(view: QTableView) -> None:
     header.setStretchLastSection(True)
 
 
+def _summary_label() -> QLabel:
+    """Ярлык итога расчёта под таблицей.
+
+    Перенос строк — не косметика: без него строка итога (≈1400 точек
+    при шрифте ×1,2) задавала **наименьшую ширину главного окна**,
+    и на экране 1280×800 окно вылезало за край (снимок 05.10.2026).
+    """
+    label = QLabel()
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    label.setContentsMargins(6, 4, 6, 4)
+    return label
+
+
 def _assumptions_label() -> QLabel:
     """Ярлык оговорки под итогом: перенос строк, основной шрифт.
 
@@ -661,6 +874,36 @@ def _assumptions_label() -> QLabel:
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     label.setContentsMargins(6, 0, 6, 6)
     return label
+
+
+def _account_label() -> QLabel:
+    """Ярлык под итогом: «По счёту, не робот: N» и загрузка сделок счёта (F-004).
+
+    Размеченный текст — ради одного куска цветом предупреждения: отказ брокера
+    отдавать список сделок (`TradesLoad.trouble`). Перенос — как у соседей.
+    """
+    label = QLabel()
+    label.setContentsMargins(6, 0, 6, 4)
+    label.setWordWrap(True)
+    label.setTextFormat(Qt.TextFormat.RichText)
+    return label
+
+
+def _period_words(rows: Sequence[TradeRow], source: TradeSource) -> str:
+    """« за 13.11–25.12» — от первой до последней строки источника; строк нет — пусто.
+
+    Даты самих сделок, а не период графика: график склейки начинается
+    с 27.09, а первая сделка счёта — 13.11, и «за 27.09–25.12» читалось
+    как «сделок с 27.09 было столько».
+    """
+    moments = [
+        moment
+        for row in rows if row.source is source
+        for moment in (row.entry_time, row.exit_time) if moment is not None
+    ]
+    if not moments:
+        return ""
+    return f" за {to_msk(min(moments)):%d.%m}–{to_msk(max(moments)):%d.%m}"
 
 
 def _below_table(*labels: QLabel) -> FitScrollArea:
@@ -693,6 +936,10 @@ class JournalTabs(QWidget):
         super().__init__(parent)
         self._theme: Theme = current_theme()
         self._summary: TradesSummary | None = None
+        # Все строки от порта; в модели — только видимые по галочкам слоёв
+        # (`set_filter`). Выгрузка и «Отчёты» берут все, а не видимые.
+        self._all_rows: list[TradeRow] = []
+        self._shown = SourceFilter.default()
         self.trades_model = TradesModel(self)
         self.decisions_model = DecisionsModel(self)
 
@@ -703,25 +950,27 @@ class JournalTabs(QWidget):
         self.decisions_table = _Table(self.decisions_model, stretch_column=_DECISION_WIDE)
         self.decisions_table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
 
-        self.summary_label = QLabel()
-        # Перенос строк — не косметика: без него строка итога (≈1400 точек
-        # при шрифте ×1,2) задавала **наименьшую ширину главного окна**,
-        # и на экране 1280×800 окно вылезало за край (снимок 05.10.2026).
-        self.summary_label.setWordWrap(True)
-        self.summary_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.summary_label.setContentsMargins(6, 4, 6, 4)
+        self.summary_label = _summary_label()
 
         # Оговорка про итог: чем он отличается от выписки со счёта. Стоит
         # вплотную под числом намеренно — она приезжает тем же полем того же
         # объекта (`TradesSummary.headline`) и разъехаться с ним не может.
         self.assumptions_label = _assumptions_label()
 
+        # «Сделки на бирже за …» и «Робот за …» — отдельными строками под
+        # итогом расчёта, а не в нём (решение 0076). Последней строкой —
+        # загружаются ли сделки счёта у брокера (`show_trades_load`).
+        self.account_label = _account_label()
+        self._trades_load = TradesLoad()
+
         trades_tab = QWidget()
         trades_layout = QVBoxLayout(trades_tab)
         trades_layout.setContentsMargins(0, 0, 0, 0)
         trades_layout.setSpacing(0)
         trades_layout.addWidget(self.trades_table, 1)
-        trades_layout.addWidget(_below_table(self.summary_label, self.assumptions_label))
+        trades_layout.addWidget(
+            _below_table(self.summary_label, self.account_label, self.assumptions_label)
+        )
 
         decisions_tab = QWidget()
         decisions_layout = QVBoxLayout(decisions_tab)
@@ -745,6 +994,8 @@ class JournalTabs(QWidget):
         layout.addWidget(self.tabs)
 
         self.set_summary(None)
+        self._show_account_only()
+        self._hide_empty_margin()
 
     def _corner(self) -> QWidget:
         """Полка в углу вкладок: «Отчёты…» и выгрузка.
@@ -768,12 +1019,118 @@ class JournalTabs(QWidget):
     # ------------------------------------------------------------------ данные
 
     def set_trades(self, rows: Sequence[TradeRow], summary: TradesSummary | None = None) -> None:
-        self.trades_model.set_rows(rows)
+        self._all_rows = list(rows)
+        self.trades_model.set_rows(self._visible())
+        self._hide_empty_margin()
         self.set_summary(summary)
         self._mark_real_money()
+        self._show_account_only()
+
+    def set_filter(self, shown: SourceFilter) -> None:
+        """Галочки «Слоёв меток» над графиком: какие строки и итоги видны.
+
+        Тот же фильтр, что у меток графика и блоков разбора участка
+        (`SourceFilter`, одна таблица на всех): снятая галочка убирает
+        источник отовсюду разом, а не с графика при живой таблице.
+        """
+        self._shown = shown
+        self.trades_model.set_rows(self._visible())
+        self._hide_empty_margin()
+        self.set_summary(self._summary)
+        self._show_account_only()
+
+    def _visible(self) -> list[TradeRow]:
+        return [row for row in self._all_rows if self._shown.shows_row(row)]
+
+    def _hide_empty_margin(self) -> None:
+        """«ГО, ₽» видна, только если ГО есть хоть у одной видимой строки.
+
+        Колонка из одних «—» — шум (владелец счёта 26.12.2026: у всех 205
+        сделок того дня ГО неизвестно). Выгрузка колонку держит всегда.
+        """
+        empty = all(row.margin_rub is None for row in self.trades_model.rows())
+        self.trades_table.setColumnHidden(MARGIN_COLUMN, empty)
+
+    def show_trades_load(self, state: TradesLoad) -> None:
+        """Загружаются ли сделки счёта — в ту же строку под итогом (правило 13)."""
+        self._trades_load = state
+        self._show_account_only()
+
+    def _show_account_only(self) -> None:
+        """Строки под итогом по галочкам: «Сделки на бирже», «Робот», загрузка.
+
+        «Сделки на бирже за …» — при «Счёте», «Робот за …» — при «Роботе» вне
+        боя (в бою итог робота — сам итог расчёта выше). Деньги складываются
+        из показанных строк (`ui.export`), результат цветом по знаку, как итог
+        прогона. Состояние загрузки — всегда: без него заявки счёта молча
+        устаревают, когда брокер перестал отдавать список. Отказ — цветом
+        предупреждения. Обычный шрифт и цвет текста: это итог, его читают.
+        """
+        theme, load, shown = self._theme, self._trades_load, self._shown
+        rows = self.trades_model.rows()
+        info = (self._summary.beside if self._summary is not None else None) or BesideInfo()
+        lines: list[str] = []
+        hints: list[str] = []
+        if shown.shows(TradeSource.ACCOUNT):
+            lines.extend(self._account_lines(rows, info))
+            hints.append(ACCOUNT_HINT)
+        if shown.shows(TradeSource.ROBOT) and not shown.combat:
+            lines.append(self._robot_line(rows))
+            hints.append(ROBOT_HINT)
+        state_colour = theme.warning if load.trouble else theme.text
+        state = load.text[:1].upper() + load.text[1:]
+        lines.append(f'<span style="color:{state_colour}">{html.escape(state)}</span>')
+        hints.append(load.tooltip)
+        self.account_label.setText("<br>".join(lines))
+        self.account_label.setToolTip("\n\n".join(hints))
+        self.account_label.setStyleSheet(f"color: {theme.text};")
+
+    def _account_lines(self, rows: Sequence[TradeRow], info: BesideInfo) -> list[str]:
+        """«Сделки на бирже за 18.12–25.12: заявок 12 · результат … · позиция сейчас …»."""
+        head = f"Сделки на бирже{_period_words(rows, TradeSource.ACCOUNT)}"
+        totals = account_totals(rows)
+        if totals is None:
+            return [f"<b>{html.escape(head)}: заявок нет</b>"]
+        parts = totals.parts()
+        if info.position:
+            parts.append(f"позиция сейчас {info.position}")
+        words = html.escape(f"{head}: " + " · ".join(parts))
+        if totals.net_rub is not None:
+            words = self._paint_money(words, totals.net_rub)
+        lines = [f"<b>{words}</b>"]
+        if totals.guessed:
+            lines.append(
+                f'<span style="color:{self._theme.warning}">{html.escape(GUESSED_TOTAL)}</span>'
+            )
+        return lines
+
+    def _robot_line(self, rows: Sequence[TradeRow]) -> str:
+        """«Робот за 18.12–25.12: сделок N · прибыльных X% · …» — боевые из базы."""
+        head = f"Робот{_period_words(rows, TradeSource.ROBOT)}"
+        robot = [
+            row for row in rows
+            if row.source is TradeSource.ROBOT and row.exit_time is not None
+        ]
+        if not robot:
+            return f"<b>{html.escape(head)}: закрытых сделок нет</b>"
+        totals = span_totals(robot)
+        words = html.escape(f"{head}: " + " · ".join(summary_parts(totals, SPAN_FIELDS)))
+        if totals.net_profit_rub is not None:
+            words = self._paint_money(words, totals.net_profit_rub)
+        return f"<b>{words}</b>"
+
+    def _paint_money(self, words: str, net: float) -> str:
+        """Покрасить первое вхождение суммы `net` цветом по знаку."""
+        colour = self._theme.success if net >= 0 else self._theme.danger
+        money = html.escape(fmt_money(net, sign=True))
+        return words.replace(money, f'<span style="color:{colour}">{money}</span>', 1)
 
     def append_trade(self, row: TradeRow) -> None:
+        self._all_rows.append(row)
+        if not self._shown.shows_row(row):
+            return
         self.trades_model.append_row(row)
+        self._hide_empty_margin()
         if _any_real_money((row,)):
             self._mark_tab(0, real=True)
 
@@ -785,11 +1142,11 @@ class JournalTabs(QWidget):
     def _mark_real_money(self) -> None:
         """Вкладка, где есть строки боевого режима, говорит это подписью и цветом.
 
-        Окно показывает журнал одного прогона за раз, колонки происхождения
-        на экране нет (решение 0011). Строка боя среди строк симуляции
-        выглядела бы так же — а это настоящие деньги.
+        Итог вкладки — по одному прогону (решение 0011); пометка — о нём же:
+        строки вне итога её не включают (`_any_real_money`). Про каждую
+        строку говорит колонка «Кто делал» (решение 0076).
         """
-        self._mark_tab(0, real=_any_real_money(self.trades_model.rows()))
+        self._mark_tab(0, real=_any_real_money(self._all_rows))
         self._mark_tab(1, real=_any_real_money(self.decisions_model.rows()))
 
     def _mark_tab(self, index: int, *, real: bool) -> None:
@@ -803,13 +1160,33 @@ class JournalTabs(QWidget):
         )
 
     def closed_trades(self) -> list[TradeRow]:
-        """Сделки таблицы без строки открытой позиции — для выгрузки и «Отчётов».
+        """Сделки показанного прогона без строки открытой позиции — для «Отчётов».
 
         Строка открытой позиции (выхода нет, результат плавающий) живёт только
-        в окне (задача владельца 13.11.2026): в файл и в отчёт идут сделки,
-        а не позиция, которая ещё не кончилась.
+        в окне (задача владельца 13.11.2026): в отчёт идут сделки, а не позиция,
+        которая ещё не кончилась. Строки вне итога (`TradeRow.outside_total`)
+        сюда не идут: «Отчёты» складывают деньги прогона сами (`period_totals`),
+        и боевая сделка рядом с симуляцией легла бы в её итог. Берутся все
+        строки, а не видимые по галочкам: отчёт — о прогоне, а не о том,
+        что сейчас отмечено над графиком.
         """
-        return [row for row in self.trades_model.rows() if row.exit_time is not None]
+        return [
+            row for row in self._all_rows
+            if row.exit_time is not None and not row.outside_total
+        ]
+
+    def export_trades(self) -> list[TradeRow]:
+        """Строки для выгрузки: закрытые сделки и все заявки счёта.
+
+        Без строки открытой позиции прогона, как и в «Отчётах». Заявки счёта —
+        все, и открывающие: это то, что было на счёте. Строки вне итога в файле
+        остаются — их «Кто делал» стоит в каждой строке (решение 0076). Все
+        строки, а не видимые по галочкам: выгрузка — полная запись.
+        """
+        return [
+            row for row in self._all_rows
+            if row.exit_time is not None or row.from_account
+        ]
 
     def append_decision(self, row: DecisionRow) -> None:
         at_bottom = not self.decisions_table.verticalScrollBar().isVisible() or (
@@ -841,6 +1218,13 @@ class JournalTabs(QWidget):
         показать одно без другого нельзя даже по невнимательности.
         """
         self._summary = summary
+        # Итог расчёта — при галочке его источника: «Симуляция» вне боя,
+        # «Робот» в бою. Снятая галочка убирает и строки, и их итог.
+        run_shown = self._shown.shows(self._shown.run_source)
+        self.summary_label.setVisible(run_shown)
+        if not run_shown:
+            self._show_assumptions("")
+            return
         if summary is None:
             self.summary_label.setText(
                 f"Итог за период: {EMPTY} — движок ещё не отдавал сводку"
@@ -883,6 +1267,7 @@ class JournalTabs(QWidget):
         self.trades_model.set_theme(theme)
         self.decisions_model.set_theme(theme)
         self._mark_real_money()
+        self._show_account_only()
         # ⚠️ Итоговая строка перекрашивается пересчётом, а не сама: её цвет
         # прописан в таблице стилей в момент показа. Без этой строки после
         # смены темы под таблицей оставался цвет прежней — зелёный светлой

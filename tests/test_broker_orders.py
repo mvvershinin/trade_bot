@@ -1084,7 +1084,23 @@ def test_the_trades_search_sends_the_side_as_text(store: TokenStore) -> None:
     page = run(scenario())
     assert json.loads(wire.to(TRADES_SEARCH)[0].content) == {"side": "1"}
     record = page.records[0]
-    assert (record.trade_num, record.quantity, record.margin) == (11, 1, 25000.0)
+    assert (record.trade_num, record.quantity) == (11, 1)
+
+
+def test_the_trades_search_asks_for_the_time_order(store: TokenStore) -> None:
+    """Порядок списка сделок уходит строкой запроса `sort` (16), а не теряется.
+
+    Сломается → брокер отдаёт строки в своём порядке, новая сделка сдвигает
+    страницы, и сделка на стыке страниц не попадает в «Сделки» (F-004).
+    """
+    wire = Wire(lambda request: httpx.Response(200, json={"records": []}))
+
+    async def scenario() -> TradesPage:
+        async with open_session(store, wire) as broker:
+            return await broker.search_trades(TradesQuery(sort=("tradeDateTime,asc",)))
+
+    run(scenario())
+    assert wire.to(TRADES_SEARCH)[0].url.params.get_list("sort") == ["tradeDateTime,asc"]
 
 
 @pytest.mark.parametrize(

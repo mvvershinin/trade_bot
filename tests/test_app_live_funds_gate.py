@@ -10,7 +10,13 @@
 * снимок другого договора, чем у исполнителя, — отказ сборки словами;
 * снимок получают **оба** движка пары, строка «Размер счёта принят» — одна
   на дату у каждого, сколько бы раз опрос ни читал счёт;
-* наблюдение (ход без боя) снимка не получает (решение 0037).
+* наблюдение (ход без боя) снимка не получает (решение 0037);
+* при закрытой бирже новое включение боя запрещено, а идущий бой
+  не выключается (владелец 26.12.2026): счёт читается и ночью, и одной
+  причины «счёт не прочитан» больше не хватает;
+* без живого потока (связь переподключается при прочитанном счёте) новое
+  включение ждёт `ONLINE` (`D-212`): расписание брокера могло не ответить,
+  и закрытая биржа выглядит переподключением.
 
 Стенд — пара движков 2в (`tests/test_app_live_pair.py`): настоящий порт,
 настоящая сборка боевой стороны, исполнитель на `tests/fake_broker.py`.
@@ -21,12 +27,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import pathlib
 from datetime import timedelta
 
 import pytest
 import websockets
 
+from app.fact import LiveStatus
 from engine import AccountFunds, JournalEntry
 from tests.fake_broker import FakeBroker
 from tests.test_app_live_pair import (
@@ -39,12 +48,14 @@ from tests.test_app_live_pair import (
     _ride,
     account_read,
 )
-from ui.models import DecisionRow
+from ui.models import Connection, DecisionRow
 
 #: Начало причины «счёт не прочитан» — так её видит человек в окне и в журнале.
 UNREAD = "Счёт у брокера ещё не прочитан ни разу с подключения"
 #: Строка движка о принятом размере счёта (`Engine.on_funds`).
 TAKEN = "Размер счёта принят"
+#: Начало причины «биржа закрыта» — так её видит человек в окне и в журнале.
+CLOSED = "Биржа закрыта — бой включается после открытия торгов"
 
 
 @pytest.fixture
@@ -225,4 +236,200 @@ def test_observation_without_live_never_gets_the_snapshot(
     assert journals, "журнал хода окну не пришёл ни разу"
     assert not [row for row in journals[-1] if row.event == TAKEN], (
         "наблюдение получило размер счёта"
+    )
+
+
+
+def _exchange_says(bench: Bench, state: Connection) -> None:
+    """Состояние связи — так его объявляет поток (`LiveFeed._show_connection`)."""
+    bench.port.connection = state
+    bench.port.restate()
+
+
+async def _evening(
+    bench: Bench, state: Connection = Connection.MARKET_CLOSED
+) -> tuple[LiveStatus, int, list[str]]:
+    """Бой идёт, окно кончилось, связь ушла в `state`, «Применить» с пересборкой.
+
+    Итог — снимок боя, сколько раз бой собрался заново, события журнала.
+    """
+    port = bench.port
+    await _connect(bench)
+    await _ride(bench)  # до 11:20: окно кончилось, у «факта» позиции нет
+    assert port.live_status().on, "бой не включился — проверять нечего"
+    _exchange_says(bench, state)
+    built = bench.events().count("Бой включён")
+    port.apply_settings(dataclasses.replace(NO_TAKE, average_period=20))
+    await port.wait()
+    events = bench.events()
+    return port.live_status(), events.count("Бой включён") - built, events
+
+
+async def _switch_on(bench: Bench) -> tuple[LiveStatus, int, str]:
+    """«Включить бой»: снимок боя, сколько запросов ушло к брокеру, отказ словами."""
+    asked = len(bench.broker.requests)
+    bench.notes.clear()
+    bench.port.set_live(True)
+    await bench.port.wait()
+    return bench.port.live_status(), len(bench.broker.requests) - asked, _refusals(bench)
+
+
+def test_a_closed_exchange_keeps_live_on_and_refuses_a_new_switch_on_until_the_open(
+    loop: asyncio.AbstractEventLoop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """Биржа закрыта: идущий бой идёт дальше, новое включение ждёт открытия торгов.
+
+    Владелец 26.12.2026: счёт читается и ночью, и без этой причины «Включить
+    бой» ожила бы при закрытой бирже, а включение начинается со сверки
+    с брокером, которая вправе снять заявки робота. Сломается запрет — ночью
+    человек жмёт «Включить бой», и сверка идёт к брокеру при закрытой бирже.
+    Сломается исключение для идущего боя — вечером биржа закрылась,
+    и «Применить» с пересборкой выключило работающий бой. На открытии торгов
+    кнопка оживает снимком боя сама, без перезапуска и без нажатий.
+    """
+    published: list[LiveStatus] = []
+
+    async def go() -> tuple[tuple[LiveStatus, int, list[str]], LiveStatus,
+                            tuple[LiveStatus, int, str], LiveStatus | None, bool]:
+        bench, session = await _bench(tmp_path, broker, NO_TAKE)
+        bench.port.live_changed.connect(published.append)
+        try:
+            evening = await _evening(bench)
+            bench.port.set_live(False)
+            await bench.port.wait()
+            closed = bench.port.live_status()
+            night = await _switch_on(bench)
+            published.clear()
+            _exchange_says(bench, Connection.ONLINE)
+            opened = published[-1] if published else None
+            day, _, _ = await _switch_on(bench)
+            return evening, closed, night, opened, day.on
+        finally:
+            await _close(bench, session)
+
+    (still, rebuilt, events), closed, (night, sent, refused), opened, on = (
+        loop.run_until_complete(go())
+    )
+    assert still.on and still.wanted, f"биржа закрылась — бой выключился сам: {events}"
+    assert "Бой не включён" not in events, f"биржа закрылась — бой выключился сам: {events}"
+    assert rebuilt == 1, f"«Применить» вечером не пересобрало бой — проверять нечего: {events}"
+    assert not closed.available and closed.why_not, "при закрытой бирже бой доступен"
+    assert CLOSED in closed.why_not[0], f"первая причина не «биржа закрыта»: {closed.why_not}"
+    assert not night.wanted and not night.on, "при закрытой бирже бой включился"
+    assert sent == 0, f"при закрытой бирже включение пошло к брокеру: запросов {sent}"
+    assert CLOSED in refused, f"отказ без причины «биржа закрыта»: «{refused}»"
+    assert opened is not None, "торги открылись, а снимка боя окну не пришло"
+    assert opened.available, f"торги открылись, бой недоступен: {opened.why_not}"
+    assert on, "торги открылись, а бой так и не включился"
+
+
+#: Заголовок причины «нет связи» — первая строка у кнопки (`ui.formatting.headline`).
+NO_LINK = "дождитесь связи с биржей"
+
+
+def test_without_a_live_stream_a_new_switch_on_waits_for_the_link_and_asks_no_one(
+    loop: asyncio.AbstractEventLoop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """Поток переподключается при прочитанном счёте: новое включение ждёт `ONLINE`.
+
+    `D-212`, 26.12.2026. Сломается — ночью расписание брокера не ответило,
+    поток ушёл в «Восстанавливаем связь» вместо «Биржа закрыта», счёт прочитан
+    ещё раньше, «Включить бой» активна, и сверка при закрытой бирже снимает
+    заявки робота. Стенд — счёт прочитан, связь `RECONNECTING`: кнопка
+    недоступна с причиной «дождитесь связи с биржей», нажатие к брокеру
+    не ходит; связь вернулась — кнопка оживает снимком сама, бой включается.
+    """
+    published: list[LiveStatus] = []
+
+    async def go() -> tuple[LiveStatus, tuple[LiveStatus, int, str], LiveStatus | None, bool]:
+        bench, session = await _bench(tmp_path, broker, NO_TAKE)
+        bench.port.live_changed.connect(published.append)
+        try:
+            await _connect(bench, live=False)
+            _exchange_says(bench, Connection.RECONNECTING)
+            waiting = bench.port.live_status()
+            night = await _switch_on(bench)
+            published.clear()
+            _exchange_says(bench, Connection.ONLINE)
+            back = published[-1] if published else None
+            day, _, _ = await _switch_on(bench)
+            return waiting, night, back, day.on
+        finally:
+            await _close(bench, session)
+
+    waiting, (night, sent, refused), back, on = loop.run_until_complete(go())
+    assert not waiting.available, f"поток переподключается, а бой доступен: {waiting.why_not}"
+    assert waiting.why_not and waiting.why_not[0].startswith(NO_LINK), (
+        f"первая причина не «{NO_LINK}»: {waiting.why_not}"
+    )
+    assert not any(UNREAD in one for one in waiting.why_not), (
+        f"счёт прочитан, а причина «не прочитан» осталась — проверять нечего: {waiting.why_not}"
+    )
+    assert not night.wanted and not night.on, "без связи бой включился"
+    assert sent == 0, f"без связи включение пошло к брокеру: запросов {sent}"
+    assert NO_LINK in refused, f"отказ без причины «{NO_LINK}»: «{refused}»"
+    assert back is not None, "связь вернулась, а снимка боя окну не пришло"
+    assert back.available, f"связь вернулась, бой недоступен: {back.why_not}"
+    assert on, "связь вернулась, а бой так и не включился"
+
+
+def test_a_dropped_link_keeps_running_live_on_through_apply_with_a_rebuild(
+    loop: asyncio.AbstractEventLoop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """Связь переподключается при идущем бое: «Применить» с пересборкой бой не выключает.
+
+    `D-212`, 26.12.2026: «нет связи» запрещает только **новое** включение.
+    Сломается (причину «дождитесь связи» проверять и у пересборки идущего боя)
+    → днём связь моргнула, человек нажал «Применить», пересборка отказала,
+    и работающий бой выключился: робот не подаёт заявок, пока человек
+    не заметит и не нажмёт «Включить бой» снова. Мутация второго прохода
+    test-expert: `not granted` снят с причины «нет связи» — прежние тесты зелёные.
+    """
+
+    async def go() -> tuple[LiveStatus, int, list[str]]:
+        bench, session = await _bench(tmp_path, broker, NO_TAKE)
+        try:
+            return await _evening(bench, Connection.RECONNECTING)
+        finally:
+            await _close(bench, session)
+
+    still, rebuilt, events = loop.run_until_complete(go())
+    assert "Бой не включён" not in events, f"связь моргнула — бой выключился сам: {events}"
+    assert still.on and still.wanted, f"связь моргнула — бой выключился сам: {events}"
+    assert rebuilt == 1, f"«Применить» не пересобрало бой — проверять нечего: {events}"
+
+
+#: Заголовок причины «поток выключен» — первая строка у кнопки (`ui.formatting.headline`).
+PRESS_CONNECT = "нажмите «Подключиться»"
+
+
+def test_with_the_stream_turned_off_live_says_press_connect_not_wait_for_the_link(
+    loop: asyncio.AbstractEventLoop, tmp_path: pathlib.Path, broker: FakeBroker
+) -> None:
+    """Поток выключен человеком: у кнопки боя — «нажмите «Подключиться»», а не «ждите связи».
+
+    `D-212`, 26.12.2026. Сломается (причина «нет связи» без проверки, что поток
+    вообще включён, или раньше «нажмите «Подключиться»») → после «Отключиться»
+    у «Включить бой» стоит «дождитесь связи с биржей», человек ждёт, а связь
+    не придёт никогда: поток выключен, и её некому добывать. Мутация второго
+    прохода test-expert — прежние тесты зелёные: «Подключиться» там ищется
+    в склеенном отказе, где оно есть при любом порядке.
+    """
+
+    async def go() -> tuple[str, ...]:
+        bench, session = await _bench(tmp_path, broker, NO_TAKE)
+        try:
+            await _connect(bench, live=False)
+            bench.port.stream(False)
+            await bench.port.wait()
+            return bench.port.live_status().why_not
+        finally:
+            await _close(bench, session)
+
+    why_not = loop.run_until_complete(go())
+    assert why_not and why_not[0].startswith(PRESS_CONNECT), (
+        f"поток выключен, а первая причина не «{PRESS_CONNECT}»: {why_not}"
+    )
+    assert not any(one.startswith(NO_LINK) for one in why_not), (
+        f"поток выключен, а человеку велят ждать связи: {why_not}"
     )

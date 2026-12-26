@@ -30,7 +30,7 @@ from app import convert
 from app.port import NO_GUARDS, HistoryPort, _Frame
 from backtest import BREATHE_EVERY, Deal, HistoryRun
 from engine import ExitReason, Side
-from engine.window import ExtraWindow
+from engine.window import ExtraWindow, SkippedWindow
 from market import (
     MSK,
     Candle,
@@ -754,6 +754,19 @@ def twin(monkeypatch: pytest.MonkeyPatch) -> Settings:
     )
 
 
+#: Непустой набор вместо пустого — по имени поля. Даты постоянные намеренно:
+#: «другое значение» обязано быть одним и тем же от прогона к прогону, иначе
+#: упавший тест не воспроизводится.
+_OTHER_TUPLES: dict[str, tuple[object, ...]] = {
+    # Календарь нерабочих дней: один помеченный день.
+    "calendar": (CalendarDay(day=date(2026, 6, 12), trading=False),),
+    # Дополнительное время (решение 0075): одно окно по рабочим дням.
+    "extra_windows": (ExtraWindow(time(18, 0), time(19, 0)),),
+    # Время, убранное на дату (0075, п. 10): плановое убрано на 12.06.
+    "skipped_windows": (SkippedWindow(date(2026, 6, 12), time(10, 5), time(11, 0)),),
+}
+
+
 def _another_of_the_same_type(field: str, expected_value):
     """Другое значение по типу: булево наоборот, число больше, час позже."""
     if isinstance(expected_value, bool):
@@ -771,14 +784,9 @@ def _another_of_the_same_type(field: str, expected_value):
         return expected_value + 1
     if isinstance(expected_value, float):
         return expected_value + 0.25
-    if isinstance(expected_value, tuple) and field == "extra_windows":
-        # Дополнительное время (решение 0075): пусто → одно окно по рабочим дням.
-        return (ExtraWindow(time(18, 0), time(19, 0)),)
     if isinstance(expected_value, tuple):
-        # Календарь нерабочих дней: пустой набор → один помеченный день.
-        # Дата постоянная намеренно: «другое значение» обязано быть одним и тем
-        # же от прогона к прогону, иначе упавший тест не воспроизводится.
-        return (CalendarDay(day=date(2026, 6, 12), trading=False),)
+        # Наборы — по имени поля (`_OTHER_TUPLES`): пусто → одно значение.
+        return _OTHER_TUPLES[field]
     if expected_value is None:
         return 14.0  # тариф комиссии: `None` — «не задан», это не ноль
     raise AssertionError(f"тест не знает, как изменить поле {field}")

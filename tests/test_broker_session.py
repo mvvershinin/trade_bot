@@ -387,7 +387,10 @@ def test_no_order_functions_exist() -> None:
     # Седьмым — девятым 27.10.2026 (Э4, шаг 1) — статус заявки по ключу
     # (`GET` по адресу подачи) и списки заявок и сделок. Все три читающие;
     # подача и отмена — отдельным списком `WRITE_ENDPOINTS`, не здесь.
-    assert len(READ_ENDPOINTS) == 9, (
+    # Десятым и одиннадцатым 25.12.2026 (F-004) — ещё два адреса списка сделок:
+    # на адресе снимка шлюз ответил 404, сайт базового адреса не называет,
+    # и программа пробует три по порядку (`TRADES_SEARCH_PATHS`). Все читающие.
+    assert len(READ_ENDPOINTS) == 11, (
         "в белый список добавили обращение: это осознанное действие, и его "
         "надо подтвердить здесь. ⚠️ Повтор при этом НЕ включается: таблица "
         "`REPEATABLE` отдельная и выписана руками. Если новое обращение "
@@ -606,7 +609,8 @@ ORDER_PAGES = ("13-create-order.md", "14-update-order.md", "12-cancel-order.md")
 READING_AROUND_ORDERS = (
     ("GET", "/trade-api-bff-operations/api/v1/orders"),  # 11-get-order-by-id.md
     ("POST", "/trade-api-bff-order-details/api/v1/orders/search"),  # 15, живьём 13.11 (`B-095`)
-    ("POST", "/trade-api-bff-operations/api/v1/trades/search"),  # 16
+    # 16: первым — адрес, который пробуется первым (`TRADES_SEARCH_PATHS`, живьём 26.12.2026)
+    ("POST", "/trade-api-bff-trade-details/api/v1/trades/search"),
 )
 READING_PAGES = ("11-get-order-by-id.md", "15-orders-search.md", "16-trades-search.md")
 
@@ -717,6 +721,10 @@ EXPECTED_REPEATABLE = {
     # взяты из `broker/session.py`. Подачи и отмены здесь нет и не будет.
     ("GET", "/trade-api-bff-operations/api/v1/orders"),
     ("POST", "/trade-api-bff-order-details/api/v1/orders/search"),
+    # 16: сайт базового адреса не называет, на `bff-operations` живьём 404
+    # (25.12.2026) — пробуются три по порядку (`TRADES_SEARCH_PATHS`).
+    ("POST", "/trade-api-bff-order-details/api/v1/trades/search"),
+    ("POST", "/trade-api-bff-trade-details/api/v1/trades/search"),
     ("POST", "/trade-api-bff-operations/api/v1/trades/search"),
 }
 

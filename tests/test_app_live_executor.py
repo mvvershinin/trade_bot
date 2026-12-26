@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from typing import TypeVar
+from uuid import UUID
 
 import httpx
 import pytest
@@ -38,7 +39,9 @@ from app.live_executor import (
     StoreBook,
     Wiring,
 )
+from app.live_trading import LiveDesk, Seat
 from app.reconcile import reconcile
+from broker.errors import WrongAddress
 from broker.secret import Secret
 from broker.session import PORTFOLIO_PATH, BrokerSession
 from broker.throttle import Throttle
@@ -75,7 +78,14 @@ from tests.fake_broker import (
     BookOrder,
     FakeBroker,
 )
-from tests.test_broker_session import FAKE_ACCESS, FAKE_REFRESH, START, Clock, no_sleep
+from tests.test_broker_session import (
+    FAKE_ACCESS,
+    FAKE_REFRESH,
+    GATEWAY_404,
+    START,
+    Clock,
+    no_sleep,
+)
 
 TICKER = "MXZ6"
 ACCOUNT = "FAKE-ACCOUNT-1"
@@ -3376,6 +3386,57 @@ def test_reconcile_that_gets_no_status_of_the_live_take_does_not_pass_and_names_
             assert _market_sells(rig) == []
             await heard()
             assert any("Сверка не закончена" in note and take.key in note for note in rig.notices)
+
+    run(scenario())
+
+
+def test_a_night_gateway_page_does_not_halt_the_relink_check_without_asking_the_broker(
+    tmp_path: pathlib.Path, store: TokenStore, broker: FakeBroker
+) -> None:
+    """`/risk` 26.12.2026: ночная страница шлюза не останавливает сверку после связи.
+
+    Бой на ночь, у брокера ночные работы. Опрос счёта спрашивает статус
+    заявки — шлюз отвечает страницей 404 без кода брокера, сессия помечает
+    адрес заявок неверным. Утром шлюз отвечает, поток статусов переоткрылся,
+    порт зовёт `LiveDesk.relinked`. Сломается — сверка спросит статус живого
+    тейка у сессии, та откажет по старой пометке **без запроса**, и робот
+    встанет «Сверка не закончена» на всё окно до «Возобновить». Стережёт:
+    причины остановки нет, статус после восстановления шлюза спрошен у брокера.
+    """
+
+    async def scenario() -> None:
+        gate, sleep = _gated()
+        async with make_rig(tmp_path, store, broker, sleep=sleep) as rig:
+            assert rig.session is not None
+            await long_open(rig)
+            await rig.executor.submit(arm(110.0, LevelTouch.RISE))
+            [take] = rig.broker.live()
+            desk = LiveDesk(
+                rig.executor, book=rig.book, seat=Seat(rig.session, TICKER, ACCOUNT),
+                day=None, notes=(),
+            )
+            pages: list[str] = []
+
+            def gateway(request: httpx.Request) -> httpx.Response:
+                # Не 404 брокера с кодом `NOT_FOUND`, а страница его шлюза.
+                pages.append(request.url.path)
+                return httpx.Response(404, text=GATEWAY_404)
+
+            working = rig.broker.replace_route(STATUS, gateway)
+            with pytest.raises(WrongAddress):  # ночной опрос счёта
+                await rig.session.order_status(UUID(take.key))
+            assert pages and rig.session.address_is_wrong(STATUS[1]), "пометки нет"
+            rig.broker.replace_route(STATUS, working)
+            asked = len(rig.broker.requests)
+            await _reconnect(rig, gate, lambda: None)
+            why = await desk.relinked(1)
+            statuses = [
+                request for request in rig.broker.requests[asked:]
+                if (request.method, request.url.path) == STATUS
+            ]
+            assert why is None, why
+            assert rig.executor.halted is None, rig.executor.halted
+            assert statuses, "статус тейка у брокера не спрошен — сверка судила по пометке"
 
     run(scenario())
 

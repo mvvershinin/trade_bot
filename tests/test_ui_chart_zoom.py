@@ -107,7 +107,6 @@ def panel(qapp):
     """Панель с настоящим отрисовщиком, показанная, светлая тема."""
     made = ChartPanel(surface=PainterChartSurface())
     made.set_theme(LIGHT)
-    made.legend_button.setChecked(False)  # легенда отнимала бы высоту у поля
     made.resize(1000, 560)
     made.show()
     qapp.processEvents()

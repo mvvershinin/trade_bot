@@ -179,7 +179,9 @@ from market.storage import (
     ContractRow,
     Coverage,
     Source,
+    StoreRefused,
     WriteStats,
+    backups_of,
 )
 from market.sync import (
     CHUNK_DAYS,
@@ -308,6 +310,8 @@ __all__ = [
     "Source",
     "WriteStats",
     "SCHEMA_VERSION",
+    "StoreRefused",
+    "backups_of",
     "RunOrigin",
     "DecisionLevel",
     "TradeSide",

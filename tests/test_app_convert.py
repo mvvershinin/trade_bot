@@ -29,6 +29,7 @@ from engine import (
     JournalEntry,
     JournalLevel,
     OrderAction,
+    SkippedWindow,
     TradingWindow,
 )
 from engine import Mode as EngineMode
@@ -427,6 +428,8 @@ def test_every_engine_field_has_a_source() -> None:
         "hold_after_unfilled_level",
         # Дополнительное время (решение 0075): окно отдаёт готовые окна.
         "extra_windows",
+        # Время, убранное на даты (0075, п. 10): кнопки окна календаря.
+        "skipped_windows",
     }
     from_the_previous = {
         "close_on_time_end", "trade_in_weekend", "partial_candles",
@@ -943,6 +946,23 @@ def test_the_band_names_the_owner_mark_and_not_the_weekend() -> None:
     bands = convert.shades_of(wednesday, marked)
     assert bands, "помеченный день не затенён — не видно, где робот молчал"
     assert "вы пометили эти дни нерабочими" in bands[0].note, bands[0].note
+
+
+def test_the_band_covers_a_date_with_all_time_removed() -> None:
+    """Дата, с которой убрано всё время, затенена целиком, и полоса — нерабочего дня (0075, п. 10).
+
+    Сломается (затенение не знает убранного времени) → на графике окно
+    10:05–11:00 этой даты выглядит рабочим, а робот в нём молчит.
+    """
+    wednesday = _series(10, 0, 12, day=17)  # среда — разбор в тесте выше
+    removed = EngineSettings(
+        window=TradingWindow(time(10, 5), time(11, 0)),
+        skipped_windows=(SkippedWindow(date(2026, 6, 17), time(10, 5), time(11, 0)),),
+    )
+    bands = convert.shades_of(wednesday, removed)
+    inside = wednesday[6].time  # свеча 10:30 — середина убранного окна
+    assert bands and bands[0].start <= inside <= bands[0].end, bands
+    assert "нерабочие дни" in bands[0].note, bands[0].note
 
 
 def test_the_band_names_a_closed_exchange_in_its_own_words() -> None:

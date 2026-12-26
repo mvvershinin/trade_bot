@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from datetime import date, time
 from typing import Final
 
-from engine.window import ExtraWindow
+from engine.window import ExtraWindow, SkippedWindow
 from ui.models import (
     FIELD_CAPTIONS,
     LIVE_LIMITS_BOUNDS,
@@ -229,6 +229,56 @@ def _as_extra_windows(raw: object) -> tuple[ExtraWindow, ...]:
     return tuple(_as_extra_window(item) for item in raw)
 
 
+#: Ключи одной записи убранного времени в файле — ровно эти три.
+_SKIPPED_KEYS: Final[frozenset[str]] = frozenset({"day", "start", "end"})
+_SKIPPED_SAMPLE: Final[str] = '{"day": "2026-12-25", "start": "09:30", "end": "11:30"}'
+
+
+def _as_skipped_window(raw: object) -> SkippedWindow:
+    """Одна запись: `{"day": "2026-12-25", "start": "09:30", "end": "11:30"}`.
+
+    ⚠️ Ключи — ровно три, как у дополнительного времени: запись без даты
+    не значит «каждый день» — такого убранного времени не бывает, и угадывать
+    за владельца счёта, какой день он имел в виду, нельзя.
+    """
+    if not isinstance(raw, dict) or set(raw) != _SKIPPED_KEYS:
+        raise BadValue(f"ожидалась запись вида {_SKIPPED_SAMPLE}, а записано {shown(raw)}")
+    try:
+        day = date.fromisoformat(_as_str(raw["day"]))
+    except ValueError:
+        raise BadValue(
+            f"ожидалась дата вида 2026-12-25, а записано {shown(raw['day'])}"
+        ) from None
+    try:
+        return SkippedWindow(day=day, start=_as_time(raw["start"]), end=_as_time(raw["end"]))
+    except ValueError as trouble:
+        raise BadValue(f"запись {shown(raw)} не годится: {trouble}") from None
+
+
+def _as_skipped_windows(raw: object) -> tuple[SkippedWindow, ...]:
+    """Время, убранное на даты (решение 0075, п. 10): список записей.
+
+    Одна негодная запись отвергает всё поле — как у дополнительного времени:
+    молча пропущенная запись вернула бы время, которое владелец счёта убрал,
+    и робот вошёл бы там, где его просили не входить.
+    """
+    if not isinstance(raw, list):
+        raise BadValue(
+            f"ожидался список записей вида [{_SKIPPED_SAMPLE}], а записано {shown(raw)}"
+        )
+    return tuple(_as_skipped_window(item) for item in raw)
+
+
+def _dump_skipped_windows(value: object) -> object:
+    """Убранное время наружу списком записей."""
+    if not isinstance(value, tuple) or not all(isinstance(one, SkippedWindow) for one in value):
+        raise TypeError(f"поле объявлено убранным временем, а хранит {value!r}")
+    return [
+        {"day": one.day.isoformat(), "start": _clock_text(one.start), "end": _clock_text(one.end)}
+        for one in value
+    ]
+
+
 def _clock_text(value: time) -> str:
     """«18:00»; секунды — только если они есть, чтобы запись не теряла точность."""
     return value.isoformat(timespec="minutes" if not value.second else "seconds")
@@ -301,6 +351,7 @@ _CODECS: Final[dict[object, Codec]] = {
     float | None: Codec(dump=_as_is, load=_as_money),
     tuple[CalendarDay, ...]: Codec(dump=_dump_calendar, load=_as_calendar),
     tuple[ExtraWindow, ...]: Codec(dump=_dump_extra_windows, load=_as_extra_windows),
+    tuple[SkippedWindow, ...]: Codec(dump=_dump_skipped_windows, load=_as_skipped_windows),
     tuple[int, ...]: Codec(dump=_dump_whole_list, load=_as_whole_list),
 }
 
@@ -479,6 +530,8 @@ def _tuple_shown(value: tuple[object, ...]) -> str:
     # дням» в строке журнала говорит больше, чем «1 шт.».
     if value and all(isinstance(item, ExtraWindow) for item in value):
         return ", ".join(item.label for item in value if isinstance(item, ExtraWindow))
+    if value and all(isinstance(item, SkippedWindow) for item in value):
+        return ", ".join(item.label for item in value if isinstance(item, SkippedWindow))
     return f"{len(value)} шт."
 
 

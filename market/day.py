@@ -84,17 +84,20 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from market.account_trades import AccountTrade
 from market.candles import ensure_msk
 from market.commands import BrokerExecution, CommandSide
 from market.journal import TradeRecord
 
 __all__ = [
+    "AccountOrder",
     "AttributedExecution",
     "DayEvent",
     "OpeningFunds",
     "OrderNames",
     "RobotHolding",
     "TradingDay",
+    "account_orders",
     "day_of",
     "entries_closed_date",
     "execution_events",
@@ -334,6 +337,164 @@ def _close_against(book: list[_Lot], sign: int, volume: int, price: float) -> tu
         if not lot.volume:
             book.pop(0)
     return closed, points
+
+
+@dataclass(frozen=True, slots=True)
+class AccountOrder:
+    """Заявка на счёте у брокера — её исполнения вместе (решение 0076, 26.12.2026).
+
+    Владелец счёта: «одна заявка — одна строка — одна метка». До того каждое
+    исполнение шло своей сделкой, а позиция делилась на пары «первым вошёл —
+    первым вышел»: одна продажа 11 стояла тремя строками (9 + 1 + 1),
+    а в таблице было 91 сделка вместо 31 заявки.
+
+    :param fills: исполнения заявки по времени; первое — время заявки.
+    :param sign: +1 покупка, −1 продажа.
+    :param volume: сумма исполнений.
+    :param price: средняя цена исполнений, взвешенная по объёму.
+    :param before: позиция по тикеру до заявки, со знаком.
+    :param after: позиция после.
+    :param closed: сколько контрактов прежней позиции заявка закрыла.
+    :param basis: средняя цена закрытой позиции; `None` — неизвестна: позиция
+        открыта до первой загруженной сделки, цены её входа программа не знает.
+    :param commission: что взяли за **эту** заявку, ₽: настоящая комиссия
+        (у заявки робота — из его исполнений), иначе тариф на сторону × объём;
+        `None` — ни того ни другого.
+    :param from_broker: комиссия — число брокера, а не тариф из настроек.
+    :param opening_fee: комиссия открывавших заявок, приходящаяся на закрытые
+        контракты, — средняя комиссия на открытый контракт × `closed`, как
+        средняя цена; `None` — закрытия нет или комиссия открытия неизвестна.
+    """
+
+    fills: tuple[AccountTrade, ...]
+    sign: int
+    volume: int
+    price: float
+    before: int
+    after: int
+    closed: int
+    basis: float | None
+    commission: float | None = None
+    from_broker: bool = False
+    opening_fee: float | None = None
+
+    @property
+    def at(self) -> datetime:
+        """Время заявки — первое исполнение."""
+        return self.fills[0].at
+
+    @property
+    def ticker(self) -> str:
+        """Тикер заявки."""
+        return self.fills[0].ticker
+
+    @property
+    def points(self) -> float | None:
+        """Движение цены в пользу закрытой части за контракт; `None` — нечего или не от чего."""
+        if not self.closed or self.basis is None:
+            return None
+        return (self.price - self.basis) * (1 if self.before > 0 else -1)
+
+    @property
+    def closing_fee(self) -> float | None:
+        """Комиссия закрытых контрактов: доля этой заявки и доля открывавших.
+
+        Вычитается из результата закрытой части. `None` — одна из долей
+        неизвестна: результат тогда валовый, и строка это говорит.
+        """
+        if not self.closed or self.commission is None or self.opening_fee is None:
+            return None
+        return self.commission * self.closed / self.volume + self.opening_fee
+
+    @property
+    def margin(self) -> float | None:
+        """ГО брокера на момент заявки, ₽: сумма ГО её сделок (`AccountTrade.go`).
+
+        Хоть у одной сделки ГО нет — `None`, а не неполная сумма.
+        """
+        values = [fill.go for fill in self.fills]
+        known = [value for value in values if value is not None]
+        return sum(known) if len(known) == len(values) else None
+
+
+def _order_key(trade: AccountTrade) -> tuple[object, ...]:
+    """Чьё это исполнение: номер заявки и сторона; без номера — сама сделка биржи."""
+    if trade.order_num is None:
+        return ("trade", trade.trade_num)
+    return ("order", trade.order_num, trade.side)
+
+
+def account_orders(
+    trades: Iterable[AccountTrade],
+    *,
+    start: int = 0,
+    commissions: Mapping[int, float] | None = None,
+    per_side: float | None = None,
+) -> tuple[AccountOrder, ...]:
+    """Сделки счёта по **одному** тикеру → заявки с позицией до и после. Порядок — время заявки.
+
+    Исполнения одной заявки (номер заявки у брокера и сторона) складываются:
+    объём — сумма, цена — средняя взвешенная, время — первое исполнение.
+    Позиция ведётся по средней цене: доливка в ту же сторону меняет среднюю,
+    частичное закрытие её не трогает, переворот (продажа 11 при лонге 3)
+    закрывает 3 от средней и открывает шорт 8 по цене заявки.
+
+    Комиссия на открытый контракт ведётся так же, как средняя цена: открытая
+    часть заявки несёт свою долю её комиссии, закрытие забирает среднюю ×
+    закрытый объём (`AccountOrder.opening_fee`). Поэтому у позиции, прошедшей
+    от нуля до нуля, сумма результатов закрывавших заявок — валовый минус
+    комиссии **всех** её заявок, открывавших тоже.
+
+    :param start: позиция до первой сделки, со знаком. Её цена неизвестна:
+        закрытие такой позиции — без результата (`basis` пуст), пока позиция
+        не пройдёт через ноль или не перевернётся. Комиссия её входа тоже.
+    :param commissions: настоящая комиссия по номеру заявки, ₽, — только известные
+        (`app.account_trades.robot_commissions`).
+    :param per_side: тариф на контракт на сторону — для заявки, комиссию
+        которой брокер не сообщил; `None` — тариф не задан.
+    """
+    known = commissions or {}
+    groups: dict[tuple[object, ...], list[AccountTrade]] = {}
+    for trade in sorted(trades, key=lambda one: (one.at, one.trade_num)):
+        groups.setdefault(_order_key(trade), []).append(trade)
+    position, average = start, (None if start else 0.0)
+    fee: float | None = None if start else 0.0
+    orders: list[AccountOrder] = []
+    for fills in sorted(groups.values(), key=lambda one: (one[0].at, one[0].trade_num)):
+        sign = 1 if fills[0].side is CommandSide.BUY else -1
+        volume = sum(fill.volume for fill in fills)
+        price = sum(fill.price * fill.volume for fill in fills) / volume
+        closed = min(volume, abs(position)) if position * sign < 0 else 0
+        basis = average if closed else None
+        opening_fee = None if not closed or fee is None else fee * closed
+        after = position + sign * volume
+        number = fills[0].order_num
+        from_broker = number is not None and number in known
+        commission = (
+            known[number] if from_broker and number is not None
+            else None if per_side is None else per_side * volume
+        )
+        if closed < volume:
+            # Доливка или переворот: открытая часть встаёт по цене заявки,
+            # доливка — средней со старой частью. Комиссия на контракт — так же.
+            kept = abs(position) - closed
+            opened = volume - closed
+            average = (
+                None if kept and average is None
+                else ((average or 0.0) * kept + price * opened) / (kept + opened)
+            )
+            fee = (
+                None if commission is None or (kept and fee is None)
+                else ((fee or 0.0) * kept + commission * opened / volume) / (kept + opened)
+            )
+        elif not after:
+            average, fee = 0.0, 0.0
+        orders.append(AccountOrder(
+            tuple(fills), sign, volume, price, position, after, closed, basis,
+            commission=commission, from_broker=from_broker, opening_fee=opening_fee,
+        ))
+        position = after
+    return tuple(orders)
 
 
 @dataclass(frozen=True, slots=True)

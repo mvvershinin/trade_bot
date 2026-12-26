@@ -50,6 +50,7 @@ from engine import (
     Mode,
     PartialCandles,
     Reversal,
+    SkippedWindow,
     TimeExitOrder,
     TradingWindow,
 )
@@ -332,6 +333,7 @@ _ANOTHER_ENGINE: dict[str, object] = {
     "mode": Mode.LONG_ONLY,
     "window": TradingWindow(time(9, 0), time(9, 30)),
     "extra_windows": (ExtraWindow(time(18, 0), time(19, 0)),),
+    "skipped_windows": (SkippedWindow(date(2026, 12, 25), time(9, 0), time(9, 30)),),
     "close_on_time_end": False,
     "trade_in_weekend": True,
     "volume": 2.0,

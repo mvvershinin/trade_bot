@@ -35,7 +35,7 @@ from market.journal import RunOrigin, SessionRecord
 from tests.fake_broker import FakeBroker
 from tests.test_app_live_pair import DAY, FIXED_TAKE, SYMBOL, _bench, _close, _connect
 from ui.journals import JournalTabs
-from ui.models import ChartData, Layer, TradeRow, TradesSummary
+from ui.models import ChartData, Layer, SourceFilter, TradeRow, TradesSummary
 from ui.models import RunOrigin as WindowOrigin
 from ui.theme import current as current_theme
 
@@ -156,7 +156,8 @@ def test_live_trades_show_every_earlier_run_in_the_table_and_on_the_chart(
     assert summary.trades == len(EARLIER), summary
     assert summary.current is not None and summary.current.trades == 0, summary.current
     earlier_marks = [one for one in charts[-1].markers if one.earlier_run]
-    assert all(one.layer is Layer.FACT for one in earlier_marks), earlier_marks
+    # Боевые метки — на слое «Робот» (26.12.2026): «Симуляция» в бою недоступна.
+    assert all(one.layer is Layer.ROBOT for one in earlier_marks), earlier_marks
     assert sorted(one.price for one in earlier_marks) == sorted(
         price for *_, price_in, price_out in EARLIER for price in (price_in, price_out)
     ), earlier_marks
@@ -204,6 +205,9 @@ def test_earlier_rows_are_dimmed_and_both_totals_are_shown(qapp) -> None:
     )
     widget = JournalTabs()
     try:
+        # Бой — галочки боя, как их раскладывает панель графика (`set_combat`):
+        # без них боевые строки («Робот») сняты фильтром вне боя.
+        widget.set_filter(SourceFilter.default(combat=True))
         widget.set_trades(shown.rows, shown.summary)
         model = widget.trades_model
         colours = {

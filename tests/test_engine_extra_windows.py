@@ -26,6 +26,7 @@ from engine import (
     ExtraWindow,
     Mode,
     Reversal,
+    SkippedWindow,
     TradingWindow,
 )
 from strategies import Intent
@@ -467,3 +468,88 @@ def test_a_window_ending_after_23_is_refused_with_words() -> None:
         extra_windows=(ExtraWindow(time(22, 0), time(23, 0)),),
     )
     assert edge.window.end == time(23, 0)
+
+
+# ---------------------------------------------------------------------------
+# Время, убранное на одну дату (решение 0075, п. 10; просьба владельца 25.12.2026)
+# ---------------------------------------------------------------------------
+#
+# Пятница 19.06.2026 — дата, с которой убирают; понедельник 22.06 — контроль:
+# убранное на пятницу обязано действовать в понедельник как обычно.
+
+MONDAY = 22
+
+
+def test_the_planned_time_removed_from_one_date_does_not_open_on_it() -> None:
+    """Плановое время убрано на пятницу — в пятницу входа утром нет, вечер остаётся.
+
+    Сломается снятие планового (убранное всё равно открывает окно) → робот
+    войдёт в 10:10 в день, где владелец счёта плановое время убрал.
+    Сломается дата (убирается со всех дней) → в понедельник утром тоже
+    тишина. Вечернее повторяющееся в пятницу остаётся: убрано только плановое.
+    """
+    settings = PLAIN.replace(
+        extra_windows=(EVENING,),
+        skipped_windows=(SkippedWindow(date(2026, 6, FRIDAY), time(10, 5), time(11, 0)),),
+    )
+    bars = [
+        *_span(FRIDAY, (10, 0), (11, 0), Intent.LONG),
+        *_span(FRIDAY, (17, 55), (19, 0), Intent.LONG),
+        *_span(MONDAY, (10, 0), (11, 0), Intent.LONG),
+    ]
+
+    engine, executor = _run(settings, bars)
+    entries = [(deal.entry_time.day, deal.entry_time.hour) for deal in executor.deals]
+    if engine.state.position is not None:
+        moment = engine.state.position.entry_time
+        entries.append((moment.day, moment.hour))
+    assert entries == [(FRIDAY, 18), (MONDAY, 10)], executor.deals
+
+
+def test_the_repeating_time_removed_from_one_date_stays_on_the_other_days() -> None:
+    """Вечер убран на пятницу — в пятницу вечером входа нет, в понедельник есть.
+
+    Сломается (убранное повторяющееся снимается со всех дней) → вечернее
+    окно исчезает из каждого дня, хотя владелец счёта убрал его на одну дату.
+    Сломается снятие вовсе → в пятницу вечером вход, которого владелец
+    не хотел. Утро пятницы торгует: плановое не убиралось.
+    """
+    settings = PLAIN.replace(
+        extra_windows=(EVENING,),
+        skipped_windows=(SkippedWindow(date(2026, 6, FRIDAY), time(18, 0), time(19, 0)),),
+    )
+    bars = [
+        *_span(FRIDAY, (10, 0), (11, 0), Intent.LONG),
+        *_span(FRIDAY, (17, 55), (19, 0), Intent.LONG),
+        *_span(MONDAY, (17, 55), (19, 0), Intent.LONG),
+    ]
+
+    engine, executor = _run(settings, bars)
+    entries = [(deal.entry_time.day, deal.entry_time.hour) for deal in executor.deals]
+    if engine.state.position is not None:
+        moment = engine.state.position.entry_time
+        entries.append((moment.day, moment.hour))
+    assert entries == [(FRIDAY, 10), (MONDAY, 18)], executor.deals
+
+
+def test_a_date_with_all_time_removed_is_a_day_off_for_the_held_position() -> None:
+    """С пятницы убрано всё время — позиция четверга закрывается в четверг, как перед выходным.
+
+    Сломается правило дня (дата без окон останется торговой) → позиция
+    при выключенном «закрывать в конце окна» ночует в пятницу, где у робота
+    нет ни одного окна, чтобы её закрыть, — и дальше на выходные.
+    Контроль — те же свечи без убранного времени: позиция остаётся открытой.
+    """
+    thursday = 18
+    settings = PLAIN.replace(
+        close_on_time_end=False,
+        skipped_windows=(SkippedWindow(date(2026, 6, FRIDAY), time(10, 5), time(11, 0)),),
+    )
+    bars = _span(thursday, (10, 0), (11, 10), Intent.LONG)
+
+    engine, executor = _run(settings, bars)
+    assert [deal.exit_reason for deal in executor.deals] == ["non_trading_day"], executor.deals
+    assert engine.state.position is None
+
+    control, kept = _run(settings.replace(skipped_windows=()), bars)
+    assert kept.deals == [] and control.state.position is not None, kept.deals

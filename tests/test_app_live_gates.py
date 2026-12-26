@@ -71,6 +71,7 @@ from tests.test_app_live_pair import (
     _connect,
     _history,
     _token,
+    link_up,
 )
 from tests.test_broker_session import Clock, no_sleep
 from ui.models import FIELD_CAPTIONS, BacktestRequest
@@ -148,7 +149,7 @@ async def _build(
     )
     if step is not None:
         port.attach_exchange(exchange(step))
-    port.attach_stream(lambda on: None)
+    port.attach_stream(link_up(port))
     real = LiveDesks(lambda: session, worker, class_code="SPBFUT", clock=lambda: ex.now)
     if desks:
         port.attach_live(real)

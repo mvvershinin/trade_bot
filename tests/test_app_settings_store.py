@@ -21,7 +21,7 @@ from datetime import date, time
 import pytest
 
 from app.settings_store import FORMAT_VERSION, SETTINGS_FILE_NAME, SettingsStore
-from engine.window import ExtraWindow
+from engine.window import ExtraWindow, SkippedWindow
 from strategies import registry
 from ui.models import (
     FIELD_CAPTIONS,
@@ -117,6 +117,7 @@ DIFFERENT = Settings(
         ExtraWindow(time(18, 0), time(19, 0)),
         ExtraWindow(time(14, 0), time(15, 30), date(2026, 12, 28)),
     ),
+    skipped_windows=(SkippedWindow(date(2026, 12, 25), time(18, 0), time(19, 0)),),
 )
 
 
@@ -497,6 +498,22 @@ def test_an_old_file_without_extra_time_reads_with_the_same_planned_time(tmp_pat
     )
 
 
+def test_an_old_file_without_removed_time_reads_with_nothing_removed(tmp_path) -> None:
+    """Старый файл без поля «время, убранное на даты» читается без отказов.
+
+    Сломается чтение → после обновления у человека сброшены все настройки
+    или программа не запускается; сломается умолчание → какие-то даты молча
+    без времени, и робот в них не выходит.
+    """
+    old = OWNER_FILE_NOW.replace('    "skipped_windows": [],\n', "")
+    assert old != OWNER_FILE_NOW, "образец уже без поля — проверка вакуумна"
+    (tmp_path / SETTINGS_FILE_NAME).write_text(old, encoding="utf-8")
+    loaded = SettingsStore(tmp_path).load()
+    assert loaded.troubles == (), loaded.troubles
+    assert loaded.values.skipped_windows == ()
+    assert (loaded.values.window_start, loaded.values.window_end) == (time(10, 20), time(12, 0))
+
+
 def test_extra_time_survives_a_save_and_a_restart(store: SettingsStore) -> None:
     """18:00–19:00 «по рабочим дням» и 14:00–15:30 на 28.12 переживают перезапуск.
 
@@ -692,6 +709,10 @@ def _migrated(text: str) -> str:
         .replace(
             '    "expiry_halt_days": 1,',
             '    "expiry_halt_days": 1,\n    "extra_windows": [],',
+        )
+        .replace(
+            '    "slippage_steps": 1.0,',
+            '    "skipped_windows": [],\n    "slippage_steps": 1.0,',
         )
     )
 

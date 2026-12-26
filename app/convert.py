@@ -481,6 +481,8 @@ _ENGINE_FROM_WINDOW: dict[str, Callable[[Settings, Mode], object]] = {
     # с плановым «весь день» или через полночь отвергает сам движок —
     # словами, при «Применить».
     "extra_windows": lambda values, _mode: tuple(values.extra_windows),
+    # Время, убранное на даты (0075, п. 10): та же перекладка.
+    "skipped_windows": lambda values, _mode: tuple(values.skipped_windows),
 }
 
 #: Поля движка, **которых в окне нет вовсе**. Берутся у прежних настроек,
@@ -1573,6 +1575,7 @@ _TOLD_BY_ENGINE: frozenset[str] = frozenset({
     # Дополнительное время (0075): строку «Дополнительное время: нет → …»
     # пишет движок, по той же причине, что у календаря.
     "extra_windows",
+    "skipped_windows",
 })
 
 def _told_by_strategy() -> frozenset[str]:
@@ -2325,13 +2328,15 @@ def shades_of(
         # `whole_day` стоял выше и оставлял график полностью незатенённым —
         # включая выходные, про которые журнал в тот же момент писал
         # «торговля в выходные выключена».
-        inside = window_at(closes_at, settings.window, settings.extra_windows) is not None
+        inside = window_at(
+            closes_at, settings.window, settings.extra_windows, skipped=settings.skipped_windows
+        ) is not None
         verdict = day_verdict(
             closes_at,
             trade_in_weekend=settings.trade_in_weekend,
             calendar=settings.calendar,
             exchange=settings.exchange_days,
-            extra_windows=settings.extra_windows,
+            hours=settings.hours,
         )
         if not inside or not verdict.trading:
             # Решение — по закрытию (выше), отметка на оси — по открытию.
@@ -2362,6 +2367,7 @@ def shades_of(
 _QUIET_OF_RULE: dict[DayRule, str] = {
     DayRule.WEEKEND: "торговля в выходные выключена",
     DayRule.OWNER_OFF: "вы пометили эти дни нерабочими",
+    DayRule.ALL_SKIPPED: "на эти даты вы убрали всё время",
     DayRule.EXCHANGE_CLOSED: "биржа в эти дни не работает",
 }
 
@@ -2451,6 +2457,7 @@ def markers_and_paths(
     *,
     pending: Unfilled,
     broker: AtBroker | None = None,
+    simulation: bool = False,
 ) -> tuple[tuple[Marker, ...], tuple[TradePath, ...]]:
     """Метки и линии обоих слоёв: «прогноз» и «факт» (DOMAIN.md §8).
 
@@ -2478,6 +2485,9 @@ def markers_and_paths(
 
     :param broker: что брокер сообщил о сделках боя — время исполнения
         и выходы по условной. `None` — не бой: метки как прежде.
+    :param simulation: залитые метки — исполнения модели, а не брокера
+        (симуляция, прогон по истории; признак `RobotState.simulation`).
+        Подсказка пары называет исполнение «Симуляция», а не «Фактическая».
 
     :param pending: что будет с заявками из `run.waiting` по сведениям
         **порта** — того, чего движок этого прогона не знает. Считает порт
@@ -2502,7 +2512,10 @@ def markers_and_paths(
     markers: list[Marker] = []
     for pair in pairs:
         apart = _apart(pair, since, unfilled)
-        note = _divergence(pair, unfilled, broker=broker, since=since if apart else None)
+        note = _divergence(
+            pair, unfilled, broker=broker, since=since if apart else None,
+            simulation=simulation,
+        )
         if pair.plan is not None:
             markers.append(Marker(
                 time=chart_time(pair.plan.decided_at, timeframe),
@@ -2676,6 +2689,7 @@ def _divergence(
     *,
     broker: AtBroker | None = None,
     since: datetime | None = None,
+    simulation: bool = False,
 ) -> str:
     """Подсказка при наведении: расчёт, факт и расхождение (ТЗ §4.5).
 
@@ -2689,6 +2703,10 @@ def _divergence(
     `since` — пара разошлась штатно после выхода по условной у брокера
     (`_apart`): подсказка объясняет это, а не называет дефектом (B-104).
     Время сделки «факта» в бою — секунда исполнения у брокера (`broker`).
+
+    `simulation` — исполнение посчитано моделью, брокеру заявок не было:
+    «Фактическая» на нём выдавала бы расчёт за сделку на счёте (владелец
+    счёта 25.12.2026), поэтому строка подписана «Симуляция».
     """
     if pair.plan is None:
         if since is not None and pair.fill is not None:
@@ -2724,7 +2742,8 @@ def _divergence(
     )
     lines = [
         f"{what}. Расчётная цена: {fmt_price(pair.plan.price)}",
-        f"Фактическая: {fmt_price(pair.fill.price)}, {moment}",
+        f"{'Симуляция' if simulation else 'Фактическая'}: {fmt_price(pair.fill.price)}, "
+        f"{moment}",
     ]
     if pair.favour_points is not None and pair.favour_rubles is not None:
         better = "в пользу позиции" if pair.favour_points >= 0 else "против позиции"

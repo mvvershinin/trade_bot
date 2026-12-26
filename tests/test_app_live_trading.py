@@ -46,8 +46,15 @@ class _Book:
         return tuple(self.rows)
 
 
+class _Marks:
+    """Сессия, у которой сторона перед сверкой только снимает пометки (`reopen_orders`)."""
+
+    def reopen_orders(self) -> tuple[str, ...]:
+        return ()
+
+
 def _desk(executor: _Executor) -> LiveDesk:
-    seat = Seat(cast(Any, None), "MXZ6", "FAKE-ACCOUNT-1")
+    seat = Seat(cast(Any, _Marks()), "MXZ6", "FAKE-ACCOUNT-1")
     return LiveDesk(cast(Any, executor), book=cast(Any, _Book()), seat=seat, day=None, notes=())
 
 

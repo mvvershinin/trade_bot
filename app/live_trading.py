@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -73,6 +74,8 @@ from market import MarketWorker, OrderNames, PriceBand, RobotHolding
 from market.commands import CommandAction, StoredCommand
 
 __all__ = ["LiveDesk", "LiveDesks", "Seat"]
+
+log = logging.getLogger(__name__)
 
 #: Хвост каждого отказа: что стало с боем.
 _NOT_ON = "Бой не включён: команд брокеру не было, позиция у брокера не тронута."
@@ -194,12 +197,35 @@ class LiveDesk:
         links = self._executor.links
         if links <= self._links or not self._executor.connected:
             return None
+        self._reopen_orders()
         result = await reconcile(self._executor, expected)
         if result.halted is None:
             # Сверено — только теперь. Сверка, не дошедшая до конца, повторится
             # на следующем проходе (замечание `/risk` 2в).
             self._links = links
         return result.halted
+
+    def _reopen_orders(self) -> None:
+        """Перед сверкой забыть «неверный адрес» у заявок (`/risk` 26.12.2026).
+
+        Пометку ставит и ночной опрос счёта, когда в работы брокера шлюз
+        отвечает страницей 404 на статус заявки. Без снятия сверка спросила
+        бы статус живого тейка у сессии, а та отказала бы по пометке, **без
+        запроса**: «Сверка не закончена» — робот стоит, хотя брокер уже
+        отвечает. Снятая пометка даёт сверке настоящий запрос; шлюз всё ещё
+        не знает адрес — остановит та же сверка, теми же словами.
+
+        Днём это тоже срабатывает на каждом переоткрытии потока статусов:
+        если адрес у брокера действительно неверный — один лишний запрос
+        на переоткрытие и та же остановка. Подача не размножается: подача
+        на неверный адрес останавливает робота (`_REFUSED_AFTER_RECORD`).
+        """
+        lifted = self._seat.session.reopen_orders()
+        if lifted:
+            log.warning(  # мимо ленты: встанет робот — скажет сверка
+                "сверка после связи: снята пометка «неверный адрес» с %s",
+                ", ".join(lifted), extra={"panel": False},
+            )
 
     async def unclosed(self) -> tuple[str, ...]:
         """Незакрытые команды журнала этого счёта и неотданные сделки — словами (С4)."""

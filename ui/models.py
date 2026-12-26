@@ -29,7 +29,8 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from typing import Protocol
 
-from engine.window import ExtraWindow
+from engine.window import ExtraWindow, SkippedWindow
+from ui.formatting import fmt_datetime, fmt_time
 
 # --------------------------------------------------------------------------
 # Перечисления. У каждого — русская подпись: она попадает и в окно, и в журнал.
@@ -135,15 +136,121 @@ class Connection(enum.Enum):
         }[self]
 
 
-class Layer(enum.Enum):
-    """Слой меток на графике: расчёт против того, что произошло на самом деле."""
+class TradeSource(enum.Enum):
+    """Откуда сделка — четыре галочки «Слоёв меток» над графиком (решение 0076).
 
-    PLAN = "plan"
-    FACT = "fact"
+    Владелец счёта 26.12.2026: «прогноз, симуляция, счёт (как на бирже без
+    наших), робот (реальные сделки от нас) и фильтрацию в таблице и на
+    графике». Каждая галочка управляет одним источником сразу везде:
+    метками и линиями графика (`Layer.source`), строками «Сделок»
+    (`TradeRow.source`), блоком разбора участка и строкой под таблицей.
+    Одна таблица соответствия на все места — а не три копии, которые
+    разойдутся при первой правке.
+
+    * `FORECAST` — решения модели: полые метки и расчёт прежних контрактов
+      склейки;
+    * `SIMULATION` — сделки показанного расчёта: симуляция или прогон
+      по истории. В бою их нет;
+    * `ACCOUNT` — все сделки счёта, как в списке брокера, включая робота;
+    * `ROBOT` — сделки нашего робота из журнала программы.
+
+    «Счёт» и «Робот» одновременно не включаются: одна и та же сделка робота
+    есть в обоих, и вдвоём они показали бы её дважды (`SourceFilter`).
+    """
+
+    FORECAST = "forecast"
+    SIMULATION = "simulation"
+    ACCOUNT = "account"
+    ROBOT = "robot"
 
     @property
     def label(self) -> str:
-        return "Прогноз" if self is Layer.PLAN else "Факт"
+        """Подпись галочки и блока разбора."""
+        return _SOURCE_LABELS[self]
+
+
+_SOURCE_LABELS: dict[TradeSource, str] = {
+    TradeSource.FORECAST: "Прогноз",
+    TradeSource.SIMULATION: "Симуляция",
+    TradeSource.ACCOUNT: "Счёт",
+    TradeSource.ROBOT: "Робот",
+}
+
+
+class Layer(enum.Enum):
+    """Слой меток на графике. Какой галочке он подчиняется — `source`.
+
+    * `PLAN` — решения модели («Прогноз»);
+    * `FACT` — исполнения показанного расчёта («Симуляция»);
+    * `ACCOUNT` — заявки на счёте у брокера (решение 0076, «Счёт»);
+    * `ROBOT` — сделки нашего робота («Робот»): вне боя — из журнала
+      программы, в бою — сам боевой ход (порт перекладывает туда исполнения
+      брокера, `app/port.py::_as_robot`).
+    """
+
+    PLAN = "plan"
+    FACT = "fact"
+    ACCOUNT = "account"
+    ROBOT = "robot"
+
+    @property
+    def source(self) -> TradeSource:
+        """Галочка, которой подчиняется слой — та же таблица, что у строк «Сделок»."""
+        return _SOURCE_OF_LAYER[self]
+
+    @property
+    def label(self) -> str:
+        """Как слой называется человеку — подписью его галочки."""
+        return self.source.label
+
+
+_SOURCE_OF_LAYER: dict[Layer, TradeSource] = {
+    Layer.PLAN: TradeSource.FORECAST,
+    Layer.FACT: TradeSource.SIMULATION,
+    Layer.ACCOUNT: TradeSource.ACCOUNT,
+    Layer.ROBOT: TradeSource.ROBOT,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SourceFilter:
+    """Что включено галочками «Слоёв меток» — одно значение на график, таблицу и разбор.
+
+    :param shown: включённые источники.
+    :param combat: бой просили (`LiveView.wanted`). В бою «Симуляции» нет:
+        галочка недоступна, строки и метки симуляции не показываются.
+    """
+
+    shown: frozenset[TradeSource]
+    combat: bool = False
+
+    @classmethod
+    def default(cls, *, combat: bool = False) -> SourceFilter:
+        """Умолчание: вне боя — прогноз, симуляция и счёт; в бою — робот (0070, 0076)."""
+        if combat:
+            return cls(frozenset({TradeSource.ROBOT}), combat=True)
+        return cls(
+            frozenset({TradeSource.FORECAST, TradeSource.SIMULATION, TradeSource.ACCOUNT})
+        )
+
+    def shows(self, source: TradeSource) -> bool:
+        """Включён ли источник. «Симуляция» в бою выключена всегда."""
+        if source is TradeSource.SIMULATION and self.combat:
+            return False
+        return source in self.shown
+
+    def shows_row(self, row: TradeRow) -> bool:
+        """Видна ли строка «Сделок»."""
+        return self.shows(row.source)
+
+    def shows_layer(self, layer: Layer) -> bool:
+        """Виден ли слой меток графика."""
+        return self.shows(layer.source)
+
+    @property
+    def run_source(self) -> TradeSource:
+        """Чьи сделки считает итог прогона под таблицей: в бою — робота, иначе — расчёта."""
+        return TradeSource.ROBOT if self.combat else TradeSource.SIMULATION
 
 
 class MarkerKind(enum.Enum):
@@ -166,6 +273,10 @@ class MarkerKind(enum.Enum):
     UNPLANNED = "unplanned"
     MISSED = "missed"
     WAITING = "waiting"
+    #: Сделка на счёте у брокера (слой `Layer.ACCOUNT`): покупка или продажа.
+    #: Не вход и не выход — одна сделка брокера, чья бы она ни была.
+    ACCOUNT_BUY = "account_buy"
+    ACCOUNT_SELL = "account_sell"
 
     @property
     def label(self) -> str:
@@ -177,6 +288,8 @@ class MarkerKind(enum.Enum):
             MarkerKind.UNPLANNED: "Сделка вне расчёта",
             MarkerKind.MISSED: "Сигнал пропущен",
             MarkerKind.WAITING: "Заявка подана",
+            MarkerKind.ACCOUNT_BUY: "Покупка на счёте",
+            MarkerKind.ACCOUNT_SELL: "Продажа на счёте",
         }[self]
 
 
@@ -295,6 +408,51 @@ class RunOrigin(enum.Enum):
     def real_money(self) -> bool:
         """Двигались ли на этом прогоне настоящие деньги."""
         return self is RunOrigin.LIVE
+
+
+class TradeMaker(enum.Enum):
+    """Кто сделал сделку — колонка «Кто делал» в «Сделках» и в выгрузке (решение 0076).
+
+    Владелец счёта 25.12.2026 видел сделку и не мог сказать, совершил её робот
+    на бирже, посчитала симуляция или она сделана на счёте мимо робота.
+    У строки прогона ответ следует из его происхождения (`of_origin`), у сделки
+    счёта, которой нет среди исполнений робота, — «С биржи».
+    """
+
+    ROBOT = "robot"
+    SIMULATION = "simulation"
+    HISTORY = "history"
+    EXCHANGE = "exchange"
+    #: Расчёт прежнего контракта склейки — только показ, заявок не было.
+    FORECAST = "forecast"
+    UNKNOWN = "unknown"
+
+    @property
+    def label(self) -> str:
+        """Как это называется в окне и в выгрузке."""
+        return _MAKER_LABELS[self]
+
+    @classmethod
+    def of_origin(cls, origin: RunOrigin | None) -> TradeMaker:
+        """Кто делал сделку прогона. Прогон не назван — «Неизвестно», а не «робот»."""
+        return _MAKER_OF_ORIGIN[origin]
+
+
+_MAKER_LABELS: dict[TradeMaker, str] = {
+    TradeMaker.ROBOT: "Этот робот",
+    TradeMaker.SIMULATION: "Симуляция",
+    TradeMaker.HISTORY: "Прогон по истории",
+    TradeMaker.EXCHANGE: "С биржи",
+    TradeMaker.FORECAST: "Прогноз",
+    TradeMaker.UNKNOWN: "Неизвестно",
+}
+
+_MAKER_OF_ORIGIN: dict[RunOrigin | None, TradeMaker] = {
+    RunOrigin.LIVE: TradeMaker.ROBOT,
+    RunOrigin.PAPER: TradeMaker.SIMULATION,
+    RunOrigin.BACKTEST: TradeMaker.HISTORY,
+    None: TradeMaker.UNKNOWN,
+}
 
 
 class ReversalMoment(enum.Enum):
@@ -618,11 +776,21 @@ class Marker:
     #: B-100). График рисует её приглушённой — так же, как таблица «Сделки»
     #: приглушает её строку: одно решение на оба места.
     earlier_run: bool = False
+    #: Метка «Прогноза» — полой фигурой своего вида (треугольник, квадрат,
+    #: ромб), а не окружностью. Только расчёт прежнего контракта при живом
+    #: ходе (`app/stitched_view.py::shown_before`): метки исполнения рядом
+    #: там нет, и окружность не говорила бы ни стороны, ни входа или выхода.
+    shaped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class TradePath:
-    """Линия между входом и выходом одной сделки."""
+    """Линия между входом и выходом одной сделки.
+
+    `profitable` у «Прогноза» задан только у расчёта прежнего контракта
+    (`app/stitched_view.py::_plan_path`): пунктир цветом результата. У живого
+    прогноза он `None` — результат там показывает линия исполнения.
+    """
 
     entry_time: datetime
     entry_price: float
@@ -773,6 +941,25 @@ class HaltCause:
 
 
 @dataclass(frozen=True, slots=True)
+class AccountDay:
+    """Реальные сделки счёта за сегодня (МСК) — ячейка «Счёт за день» в симуляции.
+
+    Пары «вход → выход» по сделкам счёта у брокера (`app.beside_trades`),
+    закрытые сегодня: робота и не робота, — рядом с «Расчётом за день».
+    Готовые слова `app/`; окно ничего не считает.
+
+    :param net_rub: результат за вычетом комиссии по тарифу; `None` — числа
+        нет, почему — в `why`.
+    :param trades: закрытых пар с известным входом.
+    :param why: почему числа нет, или оговорка к нему — для подсказки.
+    """
+
+    net_rub: float | None = None
+    trades: int = 0
+    why: str = "Сделок счёта у брокера нет: программа ещё не загрузила их список."
+
+
+@dataclass(frozen=True, slots=True)
 class RobotState:
     """Снимок состояния для панели сверху.
 
@@ -804,6 +991,8 @@ class RobotState:
     day_profit_pct: float | None = None
     day_commission_rub: float | None = None
     day_trades: int | None = None
+    #: Реальные сделки счёта за сегодня — ячейка «Счёт за день» (F-004).
+    account_day: AccountDay = AccountDay()
     token_read_only: bool = False
     halted: str = ""
     #: Причины остановки поштучно, в порядке появления. Пусто — не остановлен.
@@ -922,7 +1111,7 @@ class LiveView(Protocol):
         """
     @property
     def fact_origin(self) -> RunOrigin:
-        """Откуда данные «факта» (`D-172`): подпись слоя — отсюда, не из режима."""
+        """Откуда данные «факта» (`D-172`). Подпись слоя — по `RobotState.simulation`."""
     @property
     def forecast_origin(self) -> RunOrigin:
         """Откуда данные «прогноза»."""
@@ -947,6 +1136,63 @@ class AccountLine:
     text: str
     tooltip: str = ""
     trouble: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class TradesLoad:
+    """Загружаются ли сделки счёта у брокера — строка под «Сделками» (F-004).
+
+    Правило 13: владелец счёта видит в окне, свежие ли строки «С биржи»
+    и метки «Факта», а не ищет это в журнале. Состояние ведёт опрос
+    сделок счёта (`app.account_trades.AccountTradesWatch`), окно только
+    показывает. Умолчание — до первого захода и без связи.
+
+    :param online: опрос идёт — связь с брокером есть.
+    :param at: когда последний заход удался; `None` — с запуска ни разу.
+    :param refusal: почему последний заход не удался, словами; пусто — удался.
+    """
+
+    online: bool = False
+    at: datetime | None = None
+    refusal: str = ""
+
+    @property
+    def trouble(self) -> bool:
+        """Брокер отказывает — строка цветом предупреждения."""
+        return self.online and bool(self.refusal)
+
+    @property
+    def text(self) -> str:
+        """Сама строка: обновлены когда, почему не загружаются или связи нет."""
+        if self.trouble:
+            return f"сделки счёта не загружаются: {self.refusal.rstrip('. ')}"
+        if self.online and self.at is not None:
+            return f"сделки счёта обновлены {fmt_time(self.at)} МСК"
+        return "сделки счёта: по сохранённым, связи с брокером нет"
+
+    @property
+    def tooltip(self) -> str:
+        """Подсказка: когда загружены в последний раз и откуда пока строки «С биржи»."""
+        last = (
+            f"Последний раз загружены в {fmt_datetime(self.at)} МСК."
+            if self.at is not None
+            else "С запуска программы не загружались ни разу."
+        )
+        if self.trouble:
+            return (
+                f"Брокер не отдаёт список сделок счёта. {last} Строки «С биржи» "
+                "и метки «Факт» — по сохранённым раньше. Программа пробует "
+                "снова сама, пока есть связь."
+            )
+        if self.online and self.at is not None:
+            return (
+                "Список сделок счёта у брокера перечитывается сам, пока есть связь; "
+                "время — последнего удачного чтения."
+            )
+        return (
+            f"Показаны сделки счёта, сохранённые раньше. {last} Новые придут, "
+            "когда появится связь с брокером."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1010,6 +1256,96 @@ class TradeRow:
     #: Сделка прежнего захода боя, прочитанная из базы (B-100): у текущего
     #: движка «факта» её нет — он прогрет с нуля. Таблица приглушает строку.
     earlier_run: bool = False
+    #: Заявка на счёте у брокера (решение 0076, владелец счёта 26.12.2026:
+    #: «одна заявка — одна строка»): исполнения одной заявки сложены. `side` —
+    #: `LONG` у покупки и `SHORT` у продажи, `entry_time` — первое исполнение,
+    #: `entry_price` — средняя цена заявки, `exit_reason` — позиция до и после
+    #: («Лонг 8 → Лонг 3»). Результат — только у заявки, которая закрыла часть
+    #: позиции: от средней цены позиции минус комиссия закрытых контрактов
+    #: (доля этой заявки и доля открывавших). Комиссия — что взяли за эту
+    #: заявку, у открывающей тоже. Вне итога прогона.
+    from_account: bool = False
+    #: Комиссия — число брокера по этой заявке; `False` — тариф из настроек
+    #: (у расчёта — всегда тариф). Окно помечает тарифную комиссию заявки
+    #: счёта: владелец счёта 26.12.2026 — «реальная комиссия, а не наши 17 ₽».
+    fee_from_broker: bool = False
+    #: ГО брокера на момент заявки счёта, ₽, — «ГО, ₽» (`market.day.AccountOrder.margin`).
+    #: `None` — неизвестно или строка не заявка счёта.
+    margin_rub: float | None = None
+    #: Заявка сошлась с исполнением робота этой машины — «Этот робот»; иначе «С биржи».
+    by_robot: bool = False
+    #: Позиция до первой загруженной сделки неизвестна — портфель у брокера
+    #: ещё не сверен со списком сделок, счёт ведётся от нулевой позиции. Итог примерный.
+    guessed: bool = False
+    #: Подробность для подсказки строки — готовые слова `app/`: исполнения
+    #: заявки с номерами сделок биржи, откуда комиссия.
+    note: str = ""
+    #: Строка не показанного прогона: настоящая боевая сделка робота рядом
+    #: с симуляцией за тот же период (решение 0076 п. 3).
+    beside: bool = False
+    #: Расчёт прежнего контракта склейки — «Прогноз», только показ: заявок
+    #: по нему не было, в итог не входит (`app/stitched_view.py::rows_before`).
+    forecast: bool = False
+    #: Тикер — у строк вне итога: период графика покрывает несколько контрактов
+    #: склейки, и сделка старого контракта без тикера читалась бы как сделка
+    #: показанного. Пусто — тикер прогона, его называет окно.
+    symbol: str = ""
+
+    @property
+    def source(self) -> TradeSource:
+        """Какой галочке подчиняется строка — та же таблица, что у слоёв графика.
+
+        Боевая строка (`origin` — боевой режим) — «Робот», и в бою, и рядом
+        с симуляцией. Прогон по истории и симуляция — «Симуляция».
+        """
+        if self.from_account:
+            return TradeSource.ACCOUNT
+        if self.forecast:
+            return TradeSource.FORECAST
+        if self.origin is RunOrigin.LIVE:
+            return TradeSource.ROBOT
+        return TradeSource.SIMULATION
+
+    @property
+    def maker(self) -> TradeMaker:
+        """Кто делал: из признака сделки счёта или из происхождения прогона.
+
+        Свойство, а не поле: у строки прогона ответ следует из `origin`,
+        и второе поле с тем же смыслом могло бы с ним разойтись.
+        """
+        if self.from_account:
+            return TradeMaker.ROBOT if self.by_robot else TradeMaker.EXCHANGE
+        if self.forecast:
+            return TradeMaker.FORECAST
+        return TradeMaker.of_origin(self.origin)
+
+    @property
+    def outside_total(self) -> bool:
+        """Строка не входит в итог под таблицей: счёт, бой рядом с симуляцией, прогноз.
+
+        Итог считает владелец сделок по своему прогону (`app/port.py::_trades_of`);
+        этот признак нужен тем, кто складывает строки сам, — итогу участка
+        графика и «Отчётам» (`JournalTabs.closed_trades`).
+        """
+        return self.from_account or self.beside or self.forecast
+
+    @property
+    def maker_text(self) -> str:
+        """«Кто делал» одной ячейкой — с тикером, если он у строки назван."""
+        label = self.maker.label
+        return f"{label} · {self.symbol}" if self.symbol else label
+
+    @property
+    def side_text(self) -> str:
+        """Сторона словами: у заявки счёта — «Покупка»/«Продажа», у сделки — сторона позиции."""
+        if self.from_account:
+            return "Покупка" if self.side is Side.LONG else "Продажа"
+        return self.side.label
+
+    @property
+    def real(self) -> bool:
+        """Деньги на счёте, а не расчёт: пара сделок счёта или сделка боя."""
+        return self.from_account or self.origin is RunOrigin.LIVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -1054,6 +1390,27 @@ class TradesSummary:
     #: Итог текущего захода боя — второй строкой под итогом всей истории.
     #: `None` — не бой: строка одна.
     current: TradesSummary | None = None
+    #: Период и позиция для строк «Сделки на бирже» и «Робот» под таблицей —
+    #: готовые от `app/beside_trades.py`. `None` — сделок счёта не читали.
+    beside: BesideInfo | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BesideInfo:
+    """Что сказать под таблицей о сделках счёта и робота — готовые сведения `app/`.
+
+    Деньги и число заявок окно складывает само из показанных строк (то же
+    сложение, что в разборе участка); здесь — то, чего из строк не сложить.
+
+    :param since: начало периода графика, за который подобраны строки.
+    :param until: конец периода.
+    :param position: позиция по показанному контракту после последней заявки
+        счёта, словами («Шорт 8 MXH7»); пусто — сделок счёта по нему нет.
+    """
+
+    since: datetime | None = None
+    until: datetime | None = None
+    position: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1624,6 +1981,12 @@ class Settings:
     #: читается этим умолчанием. Правится в окне календаря
     #: (`ui/calendar_dialog.py`).
     extra_windows: tuple[ExtraWindow, ...] = ()
+    #: Время, убранное на одну дату (решение 0075, п. 10; просьба владельца
+    #: 25.12.2026): плановое или повторяющееся с теми же началом и концом
+    #: в эту дату не действует. Убрано всё — день не торговый. Пусто —
+    #: как до этого поля; старый файл без него читается этим умолчанием.
+    #: Правится в окне календаря кнопками «Убрать на этот день» / «Вернуть».
+    skipped_windows: tuple[SkippedWindow, ...] = ()
     # Ожидания боевого исполнителя (`app/fact.py::LiveLimits`,
     # решение 0066, правило 16). Переводит их одна функция —
     # `app/convert.py::live_limits`; границы — `LIVE_LIMITS_BOUNDS`.
@@ -1727,6 +2090,7 @@ FIELD_CAPTIONS: dict[str, str] = {
     "reenter_after_disconnect": "Заходить заново при обрыве связи",
     "calendar": "Торговые дни",
     "extra_windows": "Дополнительное время",
+    "skipped_windows": "Время, убранное на даты",
     "volume": "Объём сделки",
     "commission_per_side_rub": "Комиссия",
     "slippage_steps": "Проскальзывание, шагов цены",

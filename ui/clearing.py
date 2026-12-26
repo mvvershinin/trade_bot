@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import date, time
 
 from engine import TradingWindow, windows_of_day
-from engine.window import ExtraWindow, extra_windows_refusal, minutes_of_day
+from engine.window import ExtraWindow, SkippedWindow, extra_windows_refusal, minutes_of_day
 
 __all__ = ["CLEARINGS", "Clearing", "clearing_of", "clearing_warning", "windows_to_check"]
 
@@ -84,8 +84,12 @@ def clearing_warning(windows: Iterable[TradingWindow]) -> str:
 
 def windows_to_check(
     planned: TradingWindow, extra: tuple[ExtraWindow, ...],
+    *, skipped: tuple[SkippedWindow, ...] = (),
 ) -> tuple[TradingWindow, ...]:
     """Все окна, какие соберёт робот: обычного дня и каждой даты с разовым временем.
+
+    Даты с убранным временем (`skipped`, 0075 п. 10) — тоже: убранное
+    плановое открывает конец повторяющегося, который слияние поглощало.
 
     Слияние — движка (`windows_of_day`): конец, поглощённый слиянием,
     концом окна не является и предупреждения не заслуживает. Окна обычного
@@ -98,6 +102,7 @@ def windows_to_check(
         return (planned,)
     repeating = tuple(window for window in extra if window.day is None)
     found = list(windows_of_day(date.min, planned, repeating))
-    for day in sorted({window.day for window in extra if window.day is not None}):
-        found.extend(windows_of_day(day, planned, extra))
+    dated = {window.day for window in extra if window.day is not None}
+    for day in sorted(dated | {window.day for window in skipped}):
+        found.extend(windows_of_day(day, planned, extra, skipped=skipped))
     return tuple(found)

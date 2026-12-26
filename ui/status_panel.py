@@ -11,6 +11,11 @@
 * **Красная отметка боевого режима.** Спутать симуляцию с боем нельзя (ТЗ §4.4 З).
 * **Знак прибыли за день.** Цвет и знак ставятся по числу, которое пришло;
   «−» рисуется типографским минусом, чтобы не читался как дефис.
+
+Слева от плашки режима — кнопка «ЧТО НА ГРАФИКЕ» (`legend_button`, просьба
+владельца счёта 25.12.2026): одна на все инструменты, открывает окно легенды;
+вид и размер — как у плашки режима (26.12.2026, `_style_legend_button`).
+Что она открывает, панель не знает — кнопку подключает главное окно.
 """
 
 from __future__ import annotations
@@ -18,12 +23,54 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ui.formatting import EMPTY, fmt_money, fmt_percent, fmt_price, fmt_volume
 from ui.models import Connection, LivePositionView, LiveView, RobotState, Side
 from ui.notices import Context, guard_note
-from ui.theme import Theme, current as current_theme, text_on
+from ui.theme import Theme, blend, current as current_theme, text_on
+
+#: Подпись кнопки окна легенды — заглавными, как «СИМУЛЯЦИЯ» рядом.
+LEGEND_BUTTON_TEXT = "ЧТО НА ГРАФИКЕ"
+#: На сколько заливка кнопки уходит к цвету надписи при наведении и нажатии.
+LEGEND_HOVER_SHARE = 0.14
+LEGEND_PRESSED_SHARE = 0.26
+
+
+#: Подпись ячейки результата дня: в бою — прибыль, в симуляции и на истории —
+#: расчёт. Владелец счёта 25.12.2026 принял расчёт симуляции за факт: «Прибыль
+#: за день» над прогоном без единой заявки брокеру — та же неправда, что «Факт»
+#: на метках симуляции (`Layer.label`).
+DAY_PROFIT_CAPTION = "Прибыль за день"
+DAY_ESTIMATE_CAPTION = "Расчёт за день"
+#: Ячейка реальных сделок счёта за сегодня — рядом с расчётом (F-004).
+ACCOUNT_DAY_CAPTION = "Счёт за день"
+ACCOUNT_DAY_HINT = (
+    "Что было на вашем счёте у брокера сегодня (МСК) по этому контракту: "
+    "пары «вход → выход» из сделок счёта — робота и не робота. Для сравнения "
+    "с «Расчётом за день» слева. Результат за вычетом комиссии по тарифу."
+)
+
+#: Подсказки к ячейке результата дня — в бою и в симуляции.
+_DAY_PROFIT_HINT = (
+    "Чистая прибыль: комиссия уже вычтена. Валовая прибыль результатом "
+    "не считается."
+)
+_DAY_ESTIMATE_HINT = (
+    "Расчёт симуляции, а не деньги на счёте: заявки брокеру не уходили. "
+    "Комиссия вычтена по тарифу из настроек. Валовая прибыль результатом "
+    "не считается."
+)
 
 
 class _Cell(QWidget):
@@ -66,6 +113,31 @@ _CONNECTION_COLORS: dict[Connection, str] = {
 }
 
 
+def _legend_button(font: QFont) -> QPushButton:
+    """Кнопка окна легенды: шрифт плашки режима, рука под мышью, высота строки.
+
+    Цвета ставит `StatusPanel._style_legend_button` — они меняются с темой.
+    """
+    button = QPushButton(f"  {LEGEND_BUTTON_TEXT}  ")
+    button.setAccessibleName(LEGEND_BUTTON_TEXT)
+    button.setCheckable(True)
+    button.setFont(font)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    # Высота — во всю строку панели, как у плашки (у `QLabel` вертикаль
+    # `Preferred`, у кнопки по умолчанию `Fixed` — она и была мельче).
+    button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
+    # Фокус — только с клавиатуры: щелчок мышью не оставляет рамку
+    # фокуса, которую легко спутать с «окно открыто».
+    button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+    button.setToolTip(
+        "Окно с объяснением всех значков графика: метки сделок,\n"
+        "линии, уровни и затенение — что каждое значит.\n"
+        "Окно двигается мышью за шапку и закрывается крестиком\n"
+        "или повторным нажатием этой кнопки."
+    )
+    return button
+
+
 def _connection_color(theme: Theme, connection: Connection) -> str:
     """Цвет состояния связи в текущей теме.
 
@@ -87,7 +159,10 @@ class StatusPanel(QFrame):
         self.connection = _Cell("Связь")
         self.mode = _Cell("Режим")
         self.position = _Cell("Позиция")
-        self.profit = _Cell("Прибыль за день")
+        self.profit = _Cell(DAY_PROFIT_CAPTION)
+        #: Реальные сделки счёта за сегодня — рядом с «Расчётом за день»,
+        #: только в симуляции: в бою «Прибыль за день» и есть деньги счёта.
+        self.account_day = _Cell(ACCOUNT_DAY_CAPTION)
         self.commission = _Cell("Комиссия за день")
         #: Позиция «факта» — то, что робот считает открытым у брокера. Видна
         #: только в бою (`apply_live`): в симуляции у брокера робот ничего
@@ -112,13 +187,21 @@ class StatusPanel(QFrame):
         font.setBold(True)
         self.regime.setFont(font)
 
+        #: Нажата — окно легенды на экране. Отжимается и крестиком окна:
+        #: состояние кнопки ведёт главное окно по самому окну. Вид — как
+        #: у плашки режима рядом (`_style_legend_button`).
+        self.legend_button = _legend_button(font)
+        self._style_legend_button()
+
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(0)
-        for cell in (self.instrument, self.connection, self.mode,
-                     self.position, self.fact, self.profit, self.commission):
+        for cell in (self.instrument, self.connection, self.mode, self.position,
+                     self.fact, self.profit, self.account_day, self.commission):
             layout.addWidget(cell)
         layout.addStretch(1)
+        layout.addWidget(self.legend_button)
+        layout.addSpacing(10)
         layout.addWidget(self.regime)
 
         #: Последний снимок состояния и «бой просили» из последнего снимка боя:
@@ -130,9 +213,38 @@ class StatusPanel(QFrame):
 
     def set_theme(self, theme: Theme) -> None:
         self._theme = theme
-        for cell in (self.instrument, self.connection, self.mode,
-                     self.position, self.fact, self.profit, self.commission):
+        for cell in (self.instrument, self.connection, self.mode, self.position,
+                     self.fact, self.profit, self.account_day, self.commission):
             cell.caption.setStyleSheet(f"color: {theme.text_dim};")
+        self._style_legend_button()
+        self._show_regime()
+
+    def _style_legend_button(self) -> None:
+        """Кнопка «ЧТО НА ГРАФИКЕ» — того же вида, что плашка режима справа.
+
+        Заливка, надпись, шрифт, скругление и размер — как у «СИМУЛЯЦИИ»
+        (`_show_regime`): серая мелкая кнопка рядом с крупной плашкой
+        выглядела чужой (владелец счёта 26.12.2026). Что это кнопка, говорят
+        рука под мышью, светлее заливка при наведении и рамка акцентом,
+        пока окно легенды открыто. Рамка в 2 пикселя есть всегда — цветом
+        заливки, поэтому отступ на 2 пикселя меньше, чем у плашки
+        (`4px 10px`): снаружи коробки одинаковые, и нажатие не дёргает
+        размер. Акцент — роль `Highlight` палитры, как у своих виджетов
+        (`ui.theme.shades`): меняется вместе с темой.
+        """
+        fill = self._theme.badge_quiet
+        ink = text_on(fill)
+        accent = QApplication.palette().color(QPalette.ColorRole.Highlight).name()
+        hover = blend(QColor(fill), QColor(ink), LEGEND_HOVER_SHARE).name()
+        pressed = blend(QColor(fill), QColor(ink), LEGEND_PRESSED_SHARE).name()
+        self.legend_button.setStyleSheet(
+            f"QPushButton {{ color: {ink}; background: {fill};"
+            f" border: 2px solid {fill}; border-radius: 3px; padding: 2px 8px; }}"
+            f" QPushButton:hover {{ background: {hover}; border-color: {hover}; }}"
+            f" QPushButton:focus {{ border: 2px dotted {ink}; }}"
+            f" QPushButton:pressed {{ background: {pressed}; }}"
+            f" QPushButton:checked {{ border: 2px solid {accent}; }}"
+        )
 
     def apply_state(self, state: RobotState) -> None:
         theme = self._theme
@@ -177,13 +289,35 @@ class StatusPanel(QFrame):
             if state.day_trades is not None:
                 text += f" · сделок {state.day_trades}"
             self.profit.set(text, color)
+        # Подпись — по тому же признаку, по которому справа «СИМУЛЯЦИЯ» или
+        # «БОЕВОЙ РЕЖИМ» (`RobotState.simulation`).
+        self.profit.caption.setText(
+            DAY_ESTIMATE_CAPTION if state.simulation else DAY_PROFIT_CAPTION
+        )
         self.profit.value.setToolTip(
-            "Чистая прибыль: комиссия уже вычтена. Валовая прибыль результатом "
-            "не считается."
+            _DAY_ESTIMATE_HINT if state.simulation else _DAY_PROFIT_HINT
         )
 
+        self._show_account_day()
         self.commission.set(fmt_money(state.day_commission_rub), theme.text_dim)
         self._show_regime()
+
+    def _show_account_day(self) -> None:
+        """«Счёт за день» — реальные сделки счёта сегодня; только в симуляции.
+
+        Нет числа — прочерк, а почему — в подсказке (`AccountDay.why`).
+        """
+        theme, state = self._theme, self._state
+        day = state.account_day
+        self.account_day.setVisible(state.simulation)
+        if day.net_rub is None:
+            self.account_day.set(EMPTY, theme.text_dim)
+        else:
+            self.account_day.set(
+                f"{fmt_money(day.net_rub, sign=True)} · сделок {day.trades}",
+                theme.success if day.net_rub >= 0 else theme.danger,
+            )
+        self.account_day.value.setToolTip(f"{ACCOUNT_DAY_HINT}\n\n{day.why}")
 
     def _assembling(self) -> bool:
         """Бой просили, а исполнителя ещё нет: собирается на закрытии свечи.

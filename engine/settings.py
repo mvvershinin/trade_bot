@@ -47,10 +47,13 @@ from engine.window import (
     NO_MARKS,
     DayMarks,
     ExtraWindow,
+    SkippedWindow,
     TradingWindow,
+    WorkingHours,
     extra_windows_label,
     extra_windows_refusal,
     minutes_of_day,
+    skipped_windows_label,
 )
 
 __all__ = [
@@ -322,6 +325,11 @@ class EngineSettings:
     #: бы образец без единой изменённой сделки. В журнал изменений и в снимок
     #: прогона поле попадает таблицей `_CHANGE_ROWS` и обходом полей.
     extra_windows: tuple[ExtraWindow, ...] = field(default=(), repr=False)
+    #: Время, убранное на даты (решение 0075, п. 10): плановое или
+    #: повторяющееся с теми же началом и концом снимается с даты до слияния.
+    #: Убрано всё — день не торговый (`DayRule.ALL_SKIPPED`). Пусто —
+    #: поведение прежнее. `repr=False` — по той же причине, что выше.
+    skipped_windows: tuple[SkippedWindow, ...] = field(default=(), repr=False)
     close_on_time_end: bool = True
     trade_in_weekend: bool = False
     volume: float = 1.0
@@ -584,6 +592,7 @@ class EngineSettings:
         self._check_calendar_fields()
         self._check_extra_windows()
         self._order_extra_windows()
+        self._check_skipped_windows()
         self._check_window_ends()
         self._check_bool_fields()
         self._check_volume()
@@ -650,6 +659,29 @@ class EngineSettings:
         """
         ordered = tuple(sorted(dict.fromkeys(self.extra_windows), key=_extra_order))
         object.__setattr__(self, "extra_windows", ordered)
+
+    def _check_skipped_windows(self) -> None:
+        """Убранное время: кортеж `SkippedWindow`, по порядку и без повторов.
+
+        Тип — та же причина, что у дополнительного времени: окна даты
+        кешируются, ключ обязан быть хешируемым. Порядок — та же причина,
+        что у `_order_extra_windows`: иначе «Готово» без правок писало бы
+        в журнал «Настройки изменены».
+        """
+        value = self.skipped_windows
+        if not isinstance(value, tuple) or not all(
+            isinstance(item, SkippedWindow) for item in value
+        ):
+            raise TypeError(
+                f"убранное время — кортеж engine.SkippedWindow, получено {value!r}"
+            )
+        ordered = tuple(sorted(dict.fromkeys(value), key=lambda one: (one.day, *one.span)))
+        object.__setattr__(self, "skipped_windows", ordered)
+
+    @property
+    def hours(self) -> WorkingHours:
+        """Плановое, дополнительное и убранное время — довод правила дня."""
+        return WorkingHours(self.window, self.extra_windows, self.skipped_windows)
 
     def _check_window_ends(self) -> None:
         """Конец окна — не позже 23:00 МСК (`LATEST_WINDOW_END`, слово владельца 25.12.2026)."""
@@ -1054,6 +1086,7 @@ _CHANGE_ROWS: tuple[tuple[str, str, bool, Callable[[Any], str]], ...] = (
     ("mode", "Режим", True, _label),
     ("window", "Торговое окно", False, _label),
     ("extra_windows", "Дополнительное время", False, extra_windows_label),
+    ("skipped_windows", "Время, убранное на даты", False, skipped_windows_label),
     ("close_on_time_end", "Закрывать в конце окна", False, _yes_no),
     ("trade_in_weekend", "Торговля в выходные", False, _yes_no),
     ("volume", "Объём", False, _volume),

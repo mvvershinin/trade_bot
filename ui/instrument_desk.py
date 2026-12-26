@@ -10,6 +10,10 @@
 Разделитель остаётся родителем графика: «Развернуть график» ищет соседа именно
 в нём (`ChartPanel._splitter`).
 
+В той же области — второе подокно, «Что на графике» (`LegendWindow`): легенда
+меток по кнопке в общей верхней панели (просьба владельца счёта 25.12.2026).
+Одно на программу, с крестиком, всегда поверх окна инструмента.
+
 Почему у подокна своя прослойка стиля
 -------------------------------------
 Развёрнутое подокно Qt прячет шапку и переносит её кнопки в угол строки меню,
@@ -28,10 +32,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
+    QHideEvent,
     QIcon,
     QMoveEvent,
     QPainter,
@@ -42,12 +49,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMdiArea,
     QMdiSubWindow,
     QProxyStyle,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QStyle,
     QStyleHintReturn,
@@ -60,10 +69,15 @@ from PySide6.QtWidgets import (
 from ui.models import RobotState
 from ui.theme import DARK_TITLE_BAR, contrast, is_dark
 
+if TYPE_CHECKING:
+    from ui.chart_panel import LegendPanel
+
 __all__ = [
     "DESK_TITLE",
+    "LEGEND_TITLE",
     "DeskArea",
     "InstrumentDesk",
+    "LegendWindow",
     "desk_label",
     "desk_title",
     "fit_inside",
@@ -75,6 +89,9 @@ DESK_TITLE = "График и журналы"
 STRIP_NOTE = "Свёрнуто:"
 #: Наименьший контраст белого заголовка на шапке — WCAG AA для обычного текста.
 TITLE_CONTRAST = 4.5
+LEGEND_TITLE = "Что на графике"
+#: Отступ окна легенды от края области при первом показе, в точках.
+LEGEND_GAP = 8
 UNFOLD_HINT = (
     "Развернуть окно графика и журналов. Пока оно свёрнуто, робот работает "
     "как обычно, а свечи и сделки продолжают приходить."
@@ -88,6 +105,15 @@ _FLAGS = (
     | Qt.WindowType.WindowTitleHint
     | Qt.WindowType.WindowMinimizeButtonHint
     | Qt.WindowType.WindowMaximizeButtonHint
+)
+#: Шапка окна легенды: заголовок и крестик. Крестик Qt рисует по признаку
+#: системного меню, без него кнопки закрытия в шапке нет.
+_LEGEND_FLAGS = (
+    Qt.WindowType.SubWindow
+    | Qt.WindowType.CustomizeWindowHint
+    | Qt.WindowType.WindowTitleHint
+    | Qt.WindowType.WindowSystemMenuHint
+    | Qt.WindowType.WindowCloseButtonHint
 )
 
 
@@ -172,6 +198,28 @@ class _KeepTitle(QProxyStyle):
         super().drawComplexControl(control, option, painter, widget)
 
 
+def _keep_title(window: QMdiSubWindow) -> None:
+    """Подокну — прослойка стиля `_KeepTitle` поверх нынешнего стиля программы.
+
+    Базовый стиль — тот, что у программы сейчас (Fusion в тёмной теме),
+    а не системный по умолчанию, который подставил бы пустой QProxyStyle.
+    По имени, а не готовым объектом, и с родителем-подокном: тогда базу
+    и прослойку удаляет Qt вместе с подокном. Объект стиля, отданный
+    из Python, сборщик мусора удалял бы из-под живого окна — падение
+    процесса на прогоне проверок 22.12.2026.
+    """
+    style = _KeepTitle(QApplication.style().name())
+    style.setParent(window)
+    window.setStyle(style)
+
+
+def _hide_icon(window: QMdiSubWindow) -> None:
+    """Пустой значок вместо значка программы в левом углу шапки."""
+    blank = QPixmap(16, 16)
+    blank.fill(Qt.GlobalColor.transparent)
+    window.setWindowIcon(QIcon(blank))
+
+
 class InstrumentDesk(QMdiSubWindow):
     """Подокно «График и журналы»: свернуть в кнопку, уменьшить, вернуть."""
 
@@ -181,15 +229,7 @@ class InstrumentDesk(QMdiSubWindow):
     def __init__(self, chart: QWidget, journals: QWidget) -> None:
         super().__init__()
         self.setObjectName("instrument_desk")
-        # Базовый стиль — тот, что у программы сейчас (Fusion в тёмной теме),
-        # а не системный по умолчанию, который подставил бы пустой QProxyStyle.
-        # По имени, а не готовым объектом, и с родителем-подокном: тогда базу
-        # и прослойку удаляет Qt вместе с подокном. Объект стиля, отданный
-        # из Python, сборщик мусора удалял бы из-под живого окна — падение
-        # процесса на прогоне проверок 22.12.2026.
-        self._style = _KeepTitle(QApplication.style().name())
-        self._style.setParent(self)
-        self.setStyle(self._style)
+        _keep_title(self)
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.addWidget(chart)
         self.splitter.addWidget(journals)
@@ -220,9 +260,7 @@ class InstrumentDesk(QMdiSubWindow):
         поверх заданных, и крестик возвращается.
         """
         self.setWindowFlags(_FLAGS)
-        blank = QPixmap(16, 16)
-        blank.fill(Qt.GlobalColor.transparent)
-        self.setWindowIcon(QIcon(blank))
+        _hide_icon(self)
 
     def show_state(self, state: RobotState) -> None:
         """Заголовок по снимку состояния — `desk_title`."""
@@ -342,6 +380,122 @@ class InstrumentDesk(QMdiSubWindow):
             self.normal_place = QRect(fitted)
 
 
+class LegendWindow(QMdiSubWindow):
+    """Подокно «Что на графике»: легенда меток, одно на программу.
+
+    Двигается мышью только внутри области, закрывается крестиком. Закрытие
+    прячет, а не удаляет: саму легенду строит и держит в согласии с галочками
+    окно графика (`ChartPanel.legend`), и следующее нажатие кнопки показывает
+    её же. Поверх окна инструмента — всегда (`DeskArea.eventFilter`): иначе
+    первый же щелчок по графику прятал бы легенду под развёрнутое окно,
+    и это выглядело бы как пропавшая легенда.
+
+    Размер — по содержимому: при каждом открытии и при каждой пересборке
+    легенды (сняли галочку «Прогноз» — строк меньше). Не влезает в область —
+    ужимается до неё, остальное уходит под полосу прокрутки. Первый раз окно
+    встаёт в правый верхний угол области, под кнопку, которая его открыла;
+    дальше — туда, где его оставили. Между запусками место не помнится.
+    """
+
+    #: `True` — окно показали, `False` — закрыли. Кнопка в панели идёт следом.
+    shown = Signal(bool)
+
+    def __init__(self, legend: LegendPanel) -> None:
+        super().__init__()
+        self.setObjectName("legend_window")
+        _keep_title(self)
+        self._legend = legend
+        self.pane = QScrollArea()
+        self.pane.setWidget(legend)
+        self.pane.setWidgetResizable(True)
+        self.pane.setFrameShape(QFrame.Shape.NoFrame)
+        self.pane.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(self.pane)
+        self.setWindowTitle(LEGEND_TITLE)
+        #: Окно уже ставили в угол: дальше оно открывается там, где оставили.
+        self._placed = False
+        self._fitting = False
+        legend.rebuilt.connect(self.fit_to_content)
+
+    def dress(self) -> None:
+        """Шапка с крестиком, без «свернуть» и «развернуть». После `addSubWindow`."""
+        self.setWindowFlags(_LEGEND_FLAGS)
+        _hide_icon(self)
+
+    def set_open(self, wanted: bool) -> None:
+        """Кнопка в панели: нажата — окно на экране, отжата — закрыто."""
+        if not wanted:
+            self.close()
+            return
+        self.show()
+        self.fit_to_content()
+        parent = self.parentWidget()
+        if not self._placed and parent is not None and not parent.rect().isEmpty():
+            self._placed = True
+            self.move(QPoint(parent.width() - self.width() - LEGEND_GAP, LEGEND_GAP))
+        self.raise_()
+        area = self.mdiArea()
+        if area is not None:
+            area.setActiveSubWindow(self)
+
+    def fit_to_content(self) -> None:
+        """Ширина — по шрифту легенды, высота — её строки при этой ширине."""
+        if not self.isVisible():
+            return
+        width = self._legend.preferred_width()
+        wanted = self._legend.heightForWidth(width)
+        height = wanted if wanted > 0 else self._legend.sizeHint().height()
+        # Шапка и рамка — разница между подокном и его содержимым: свои
+        # размеры Qt не отдаёт, а у разных стилей и масштабов они разные.
+        chrome = self.size() - self.pane.size()
+        self.resize(QSize(width, height) + chrome)
+        self.keep_inside()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # имя метода задано Qt
+        """Крестик прячет окно.
+
+        Не обычным закрытием подокна: Qt закрывает заодно и содержимое,
+        и при следующем открытии окно оказалось бы пустой рамкой.
+        """
+        event.ignore()
+        self.hide()
+
+    def showEvent(self, event: QShowEvent) -> None:  # имя метода задано Qt
+        """Показали — кнопка нажата. Развернули всю программу — не в счёт."""
+        super().showEvent(event)
+        if not event.spontaneous():
+            self.shown.emit(True)
+
+    def hideEvent(self, event: QHideEvent) -> None:  # имя метода задано Qt
+        """Спрятали — кнопка отжимается. Свернули всю программу — не в счёт."""
+        super().hideEvent(event)
+        if not event.spontaneous():
+            self.shown.emit(False)
+
+    def moveEvent(self, event: QMoveEvent) -> None:  # имя метода задано Qt
+        """Окно потянули к краю — оно останавливается на краю."""
+        super().moveEvent(event)
+        self.keep_inside()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # имя метода задано Qt
+        """Окно растянули — не дальше края области."""
+        super().resizeEvent(event)
+        self.keep_inside()
+
+    def keep_inside(self) -> None:
+        """Окно целиком внутри области; область меньше окна — окно ужимается."""
+        parent = self.parentWidget()
+        if self._fitting or not self.isVisible() or parent is None or parent.rect().isEmpty():
+            return
+        fitted = fit_inside(self.geometry(), parent.rect())
+        if fitted != self.geometry():
+            self._fitting = True
+            try:
+                self.setGeometry(fitted)
+            finally:
+                self._fitting = False
+
+
 class _Area(QMdiArea):
     """Область окон: при её изменении обычное окно остаётся целиком внутри.
 
@@ -354,6 +508,9 @@ class _Area(QMdiArea):
     def __init__(self) -> None:
         super().__init__()
         self.setBackground(self.palette().alternateBase())
+        # Щелчок по легенде, пока окно инструмента развёрнуто, по умолчанию
+        # развернул бы и легенду во всю область.
+        self.setOption(QMdiArea.AreaOption.DontMaximizeSubWindowOnActivation, True)
 
     def changeEvent(self, event: QEvent) -> None:  # имя метода задано Qt
         super().changeEvent(event)
@@ -363,19 +520,28 @@ class _Area(QMdiArea):
     def resizeEvent(self, event: QResizeEvent) -> None:  # имя метода задано Qt
         super().resizeEvent(event)
         for window in self.subWindowList():
-            if isinstance(window, InstrumentDesk):
+            if isinstance(window, InstrumentDesk | LegendWindow):
                 window.keep_inside()
 
 
 class DeskArea(QWidget):
-    """Место окна инструмента под панелями: область окон и полоса свёрнутых."""
+    """Место окна инструмента под панелями: область окон и полоса свёрнутых.
 
-    def __init__(self, chart: QWidget, journals: QWidget) -> None:
+    В той же области — окно легенды (`legend_window`), закрытое при запуске.
+    """
+
+    def __init__(self, chart: QWidget, journals: QWidget, legend: LegendPanel) -> None:
         super().__init__()
         self.mdi = _Area()
         self.desk = InstrumentDesk(chart, journals)
         self.mdi.addSubWindow(self.desk)
         self.desk.dress()
+        self.legend_window = LegendWindow(legend)
+        self.mdi.addSubWindow(self.legend_window)
+        self.legend_window.dress()
+        self.legend_window.hide()
+        self.legend_window.shown.connect(self._legend_shown)
+        self.desk.installEventFilter(self)
         self.unfold_button = QPushButton(DESK_TITLE)
         self.unfold_button.setToolTip(UNFOLD_HINT)
         self.unfold_button.clicked.connect(self.desk.unfold)
@@ -395,6 +561,27 @@ class DeskArea(QWidget):
 
     def _show_strip(self, folded: bool) -> None:
         self.strip.setVisible(folded)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # имя метода задано Qt
+        """Окно инструмента подняли — легенда снова над ним.
+
+        Qt поднимает окно инструмента при щелчке по нему, при развороте
+        из кнопки и при возврате размера. Признак «поверх остальных»
+        внутри области Qt не соблюдает (проверено 25.12.2026), поэтому
+        легенда поднимается следом сама.
+        """
+        if (
+            watched is self.desk
+            and event.type() == QEvent.Type.ZOrderChange
+            and self.legend_window.isVisible()
+        ):
+            self.legend_window.raise_()
+        return super().eventFilter(watched, event)
+
+    def _legend_shown(self, shown: bool) -> None:
+        """Легенду закрыли — активным снова окно инструмента, клавиши идут графику."""
+        if not shown and self.isVisible() and self.desk.isVisible():
+            self.mdi.setActiveSubWindow(self.desk)
 
     def show_state(self, state: RobotState) -> None:
         """Заголовок окна и подпись его кнопки — по снимку состояния."""

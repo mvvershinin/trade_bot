@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 from PySide6.QtCore import QObject, QTimer, Signal, SignalInstance
 
 from app import contract_view, convert, debug_feed, live_history, paper_report, stitched_view
+from app.beside_trades import Anchor, Beside, Costs, Shown, pieces_of, read_beside
 from app.fact import (
     FactDesk,
     FactDesks,
@@ -138,7 +139,7 @@ from market import (
 from market import (
     DecisionLevel as JournalLevel,
 )
-from market.contracts import monthly_assets
+from market.contracts import LegCatchUp, catch_up_legs, monthly_assets
 from market.sync import contiguous_ranges
 from ui.formatting import fmt_datetime, fmt_level, fmt_money
 from ui.models import (
@@ -174,6 +175,7 @@ from ui.models import (
     TimeExitKind,
     TradePath,
     TradeRow,
+    TradesLoad,
     TradesSummary,
     live_limit_rule,
     switch_blocked_reason,
@@ -186,11 +188,13 @@ if TYPE_CHECKING:  # только для проверки типов: в ран�
     from _typeshed import DataclassInstance
 
     from app.ownership import Unsplit
+    from broker.account import Holdings
 
 __all__ = [
     "HistoryPort",
     "NO_LIVE",
     "NO_GUARDS",
+    "POINT_RETRY",
     "POINT_VALUE_GAP",
     "STUCK_AFTER",
     "STUCK_AFTER_ONLINE",
@@ -291,6 +295,26 @@ _NO_FUNDS = (
     "не уходит, в журнале выше сказано, почему брокер не ответил про счёт."
 )
 
+#: Почему бой не включается при закрытой бирже (владелец счёта 26.12.2026).
+_MARKET_CLOSED = (
+    "Биржа закрыта — бой включается после открытия торгов. Включение начинается "
+    "со сверки с брокером, а сверка вправе снять заявки робота, ещё стоящие "
+    "у брокера; при закрытой бирже этого не делаем. Кнопка станет доступна сама, "
+    "когда торги откроются и поток подключится."
+)
+
+#: Почему новое включение боя ждёт связи (`D-212`, 26.12.2026). Без живого
+#: потока программа не знает, идут ли торги: расписание брокера может
+#: не ответить, и тогда поток переподключается, а не говорит «биржа закрыта».
+_NOT_ONLINE = (
+    "Поток котировок ещё не подключился или переподключается: бой включается "
+    "поверх живого потока, а без него программа не знает, идут ли торги. "
+    "Включение начинается со сверки с брокером, которая вправе снять заявки "
+    "робота; без потока она могла бы пройти при закрытой бирже. Кнопка станет "
+    "доступна сама, когда поток подключится. Уже включённый бой короткий "
+    "обрыв связи не выключает."
+)
+
 #: Почему «Стоп» без боя ничего не делает. «Старт» с 16.11.2026 — то же,
 #: что «Включить бой» (`HistoryPort.start`), и этого отказа больше не говорит.
 NO_LIVE = (
@@ -346,6 +370,18 @@ NO_GUARDS = (
 #: с запасом на случай, когда окно сдвинут, и стоят одного запроса к бирже
 #: в десять минут — 0,9 с и ни одного байта в базу (замер 05.09.2026).
 POINT_VALUE_GAP = 600.0
+
+#: Через сколько секунд повторить запрос карточки, на который биржа **не
+#: ответила**: после первого отказа подряд, второго, третьего и всех
+#: следующих (последнее число). Удачный ответ — снова `POINT_VALUE_GAP`.
+#:
+#: Путь владельца 26.12.2026: при запуске iss.moex.com не разрешался,
+#: запрос упал, а следующий разрешался только через десять минут от запроса
+#: и только на проходе прогона — плашка «биржа ещё не сообщила шаг цены»
+#: и серая «Включить бой» простояли больше десяти минут при живой сети.
+#: Пять минут на хвосте — чтобы мёртвая сеть не занимала поток сети
+#: (до 169 с на запрос: четыре попытки по 40 с) чаще, чем он свободен.
+POINT_RETRY: tuple[float, ...] = (60.0, 120.0, 300.0)
 
 #: Сколько кругов делает `HistoryPort.wait`. Разбор — в её докстринге.
 _WAIT_ROUNDS = 4
@@ -851,6 +887,19 @@ class _Live:
     #: раньше, чем закрывается ход (`app/main.py::_close_live`), и позицию,
     #: оставшуюся у брокера, читать уже нечем — и показывать некому (B-124).
     exiting: bool = False
+    #: Что было на счёте рядом с показанным прогоном (`_read_beside`, решение
+    #: 0076): строки «Сделок» вне итога и метки слоя «Факт» сделок счёта.
+    beside: Beside = dataclasses.field(default_factory=Beside)
+    #: Почему они не прочитаны, словами — сказанное однажды (правило 13).
+    #: Пусто — прочитаны.
+    beside_trouble: str = ""
+    #: Сверка сделок робота «по номеру, по признакам», последней записанная
+    #: в технический лог (`_say_matching`): строка — при смене, а не на проход.
+    matched: tuple[int, int] | None = None
+    #: Портфель у брокера, сверенный со списком сделок (`account_holdings`):
+    #: позиция до первой сделки счёта. Не сбрасывается при обрыве: позиция
+    #: на тот момент верна и потом. `None` — сверенного чтения ещё не было.
+    anchor: Anchor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,6 +1161,15 @@ class _Point:
     #: Контракты склейки, про чей неизвестный шаг журнал уже сказал.
     guessed: set[str] = dataclasses.field(default_factory=set)
     filed: float = 0.0
+    #: Отказов биржи подряд по карточке текущего инструмента (`POINT_RETRY`).
+    misses: int = 0
+    #: Повтор после отказа — таймер Qt, а не `call_later`: тот же под `qasync`
+    #: заводит таймер Qt, который `aclose` не снимает (`_Stuck.timer`).
+    retry: QTimer | None = None
+    retry_for: str = ""
+    #: Почему шага нет, словами для плашки: биржа не ответила и когда повтор.
+    #: Пусто — биржа ответила (или ещё не спрашивали).
+    waiting: str = ""
 
 
 @dataclass(slots=True)
@@ -1268,6 +1326,15 @@ class HistoryPort(TerminalPort):
     #: Последний прогон по склейке (решение 0061) — ради подписи сделки
     #: на стыке и разбивки итога по контрактам. `None` — прогон одним рядом.
     _stitched: stitched_view.StitchedRun | None = None
+    #: Расчёт прежних контрактов склейки при живом ходе — только показ, до
+    #: рубежа текущего (`_earlier_of`). Ключ — от чего он посчитан: старые
+    #: контракты не меняются, и пересчёт на каждой свече был бы впустую.
+    _earlier: ChartData | None = None
+    #: Тот же расчёт строками «Прогноза» в «Сделках» (`_forecast_rows`).
+    _earlier_rows: tuple[TradeRow, ...] = ()
+    _earlier_cache: (
+        tuple[tuple[object, ...], ChartData | None, tuple[TradeRow, ...]] | None
+    ) = None
     #: «Считается на: …» последнего прогона по склейке (B-069) — в шапку
     #: отчёта и в «Отчёты». Пусто — прогон одним рядом.
     _basis: str = ""
@@ -1506,6 +1573,25 @@ class HistoryPort(TerminalPort):
         или близкий конец срока по ответу брокера (жёлтая) — и что делать.
         """
         self._send(self.token_changed, text, refused)
+
+    def account_trades_heard(self, state: TradesLoad) -> None:
+        """Загружаются ли сделки счёта — строка под «Сделками» (`account_trades_changed`).
+
+        Зовёт опрос сделок счёта (`AccountTradesWatch.tell_state_to`) на каждом
+        новом состоянии: заход удался, брокер отказал, связь снята. Правило 13 —
+        отказ брокера виден в окне, а не только строкой журнала.
+        """
+        self._send(self.account_trades_changed, state)
+
+    def account_holdings(self, at: datetime, holdings: Holdings) -> None:
+        """Портфель у брокера прочитан — позиция до первой сделки счёта для пар (F-004).
+
+        Зовёт опрос сделок счёта (`AccountTradesWatch._anchor`) — не на каждом
+        чтении, а с чтением до загрузки списка, рядом с которым нет сделки.
+        Без него продажа, закрывшая давний лонг, читалась бы входом в шорт,
+        и все строки дальше шли бы со сдвигом. Пересчёт — следующим проходом.
+        """
+        self._live.anchor = Anchor(at, holdings)
 
     def follow_settings(self, listener: Callable[[], None]) -> None:
         """Звать `listener` после каждого принятого применения настроек. Зовётся при сборке.
@@ -3190,6 +3276,7 @@ class HistoryPort(TerminalPort):
             self._release_sync()
             if term.catching:
                 await self._say_not_caught_up(symbol, today, error)
+                await self._say_legs_not_caught_up(symbol, today, error)
             return
         term.failed = ""
         term.synced = today
@@ -3208,6 +3295,9 @@ class HistoryPort(TerminalPort):
         оставила бы окно пустым на всё своё время (замер 29.09.2026 на копии
         базы владельца счёта: 51 с до первого графика). Связь при запуске
         ждёт её конца (`_sync`, ворота `catching`).
+
+        Новый код грузится с рубежа, и хвост прежнего контракта до рубежа
+        при запуске догружается следом (B-056: MXZ6 14.12–16.12 не грузил никто).
         """
         if self._task is not None:
             await _quiet(self._task)
@@ -3215,6 +3305,8 @@ class HistoryPort(TerminalPort):
         self._history.candles = 0
         self._history.pages = 0
         await self._load_contract(HistoryLoadRequest(symbol=switched), chain_around(switched))
+        if self._history.term.catching:
+            await self._fetch_missed_legs(switched, self._clock())
 
     async def _catch_up(self, symbol: str, now: datetime) -> None:
         """Догрузить с биржи пропущенные дни по вчера и открыть ворота связи (B-116).
@@ -3231,6 +3323,7 @@ class HistoryPort(TerminalPort):
             await _quiet(self._task)
         if not self._expiry(symbol).kind.refused:
             await self._fetch_missed(symbol, now)
+            await self._fetch_missed_legs(symbol, now)
         self._caught_up()
 
     async def _fetch_missed(self, symbol: str, now: datetime) -> None:
@@ -3378,6 +3471,107 @@ class HistoryPort(TerminalPort):
             "после непроверенного места в решениях не участвует. Догрузится "
             "при следующем запуске программы или кнопкой «Загрузить историю» — "
             "бесплатно и без токена.",
+            DecisionLevel.WARNING,
+        )
+
+    async def _fetch_missed_legs(self, symbol: str, now: datetime) -> None:
+        """Пропущенные дни прежних контрактов склейки — с биржи, каждый в его периоде (B-056).
+
+        Без этого хвост прежнего контракта от последнего запуска до рубежа
+        не грузил никто: догрузка при запуске знает только код из настроек,
+        переход грузит новый код с его рубежа. На склейке оставалась дыра
+        в днях, и реальным сделкам этих дней не на что было встать (MXZ6
+        14.12–16.12). Связь при запуске ждёт и этого: поток данных один,
+        а загрузка в бою откладывала бы проходы «факта» (решение 0066).
+        """
+        today = in_moscow(now).date()
+        depth = self._days
+        try:
+            wanted = await self._worker.call(
+                lambda store: catch_up_legs(store, symbol, today, depth_days=depth)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # дни не прочитаны — сказать без дат
+            log.exception("дни прежних контрактов не прочитаны", extra={"panel": False})
+            self._say_leg_missed(
+                symbol, f"{symbol}: дни прежних контрактов склейки не проверены — "
+                f"{_plain(error)}",
+            )
+            return
+        written = False
+        for leg in wanted:
+            written = await self._fetch_leg(leg, symbol, now) or written
+        if written:
+            # Просьба, отложенная на время загрузки, исполняется этим прогоном.
+            self._history.after_load = ""
+            self.refresh("история прежнего контракта догружена с биржи")
+
+    async def _fetch_leg(self, leg: LegCatchUp, symbol: str, now: datetime) -> bool:
+        """Один прежний контракт: минуты с биржи и что не подтвердилось. `True` — записано."""
+        self._history.chunk = None
+        self._history.candles = self._history.pages = 0
+        named = _named_days(leg.days)
+        self._send(self.busy_changed, True, f"Догружаю с биржи {leg.symbol} за {named}…")
+        try:
+            report = await self._filling(self._worker.sync(
+                leg.symbol, market=FUTURES, since=leg.since, until=leg.until, now=now,
+                proof_until=leg.proof_until,
+                progress=lambda result: self._load_tick(leg.since, leg.until, result),
+            ))
+            unproven = await self._worker.call(
+                lambda store: store.days_to_request(leg.symbol, leg.since, leg.until)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # бой не запрещается, но и тишины нет
+            log.exception("прежний контракт не догружен с биржи", extra={"panel": False})
+            self._say_leg_missed(
+                symbol, f"{leg.symbol} {named} не загружены с биржи: {_plain(error)}", leg.since
+            )
+            return False
+        finally:
+            self._send(self.busy_changed, False, "")
+        written = report.inserted + report.updated
+        if written:
+            self.note("Догружен прежний контракт",
+                      f"{leg.symbol} {named}: с биржи записано минуток — {written}. Это "
+                      f"дни до перехода на {symbol}, на склейке они больше не пусты.")
+        if unproven:
+            self._say_leg_missed(
+                symbol, f"{leg.symbol} {_named_days(unproven)} не загружены с биржи: "
+                "она не отдала их минуты целиком — ответ мог оборваться", unproven[0],
+            )
+        return bool(written)
+
+    async def _say_legs_not_caught_up(self, symbol: str, today: date, error: Exception) -> None:
+        """Уточнение не удалось — дни прежних контрактов не грузятся, но называются (B-056)."""
+        depth = self._days
+        try:
+            wanted = await self._worker.call(
+                lambda store: catch_up_legs(store, symbol, today, depth_days=depth)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # дни не прочитаны; отказ уточнения уже сказан строкой выше
+            log.exception("дни прежних контрактов не прочитаны", extra={"panel": False})
+            return
+        for leg in wanted:
+            self._say_leg_missed(
+                symbol, f"{leg.symbol} {_named_days(leg.days)} не загружены с биржи: не "
+                f"удалось уточнить у биржи контракты ({_plain(error)})", leg.since,
+            )
+
+    def _say_leg_missed(self, current: str, what: str, since: date | None = None) -> None:
+        """«История не догружена» о прежнем контракте склейки: что, чем грозит, как догрузить."""
+        self.note(
+            "История не догружена",
+            f"{what}. Это дни до перехода на {current}: на склейке за них нет ни "
+            "свечей, ни расчёта, и реальные сделки этих дней сравнить не с чем. "
+            "Программа попробует снова при следующем запуске; сразу — «Загрузить "
+            "историю…» в меню «Программа»"
+            + (f" с {since:%d.%m.%Y}" if since is not None else "")
+            + ", бесплатно и без токена.",
             DecisionLevel.WARNING,
         )
 
@@ -4026,6 +4220,8 @@ class HistoryPort(TerminalPort):
         self._history.after_load = ""
         if self._history.term.daily is not None:
             self._history.term.daily.stop()
+        if self._point.retry is not None:
+            self._point.retry.stop()
         # ⚠️ Идущей загрузке истории сначала говорится «остановись», и только
         # потом снимается задача: поток данных занят ею целиком, и отмена
         # `await` не прерывает работу, которая уже идёт в потоке (`market.worker`).
@@ -4335,12 +4531,15 @@ class HistoryPort(TerminalPort):
                 self._context = contract_view.ChartContext(seams=tuple(
                     (seam.time, seam.symbol, seam.previous) for seam in stitch.seams
                 ))
+                # Сделки счёта и робота — и рядом с прогоном по склейке: без связи
+                # программа стартует именно им, и сохранённых сделок счёта
+                # не было видно вовсе (снимок 26.12.2026, 205 сделок в базе).
+                await self._read_beside(symbol, timeframe, candles)
             else:
                 self._stitched = None
                 run = await self._advance(frame, symbol, candles)
-                await self._read_live_history()
-                await self._read_fill_times()
-                self._context = await self._contract_context(symbol, timeframe, candles)
+                await self._read_around(symbol, timeframe, candles)
+                self._earlier = await self._earlier_of(frame, symbol, timeframe, candles)
             self._run = run
             self._show(frame, symbol, timeframe, candles, run)
             self._report(candles, run)
@@ -4397,6 +4596,9 @@ class HistoryPort(TerminalPort):
 
         Передышка отсчитывается от **запроса**, а не от удачного ответа:
         иначе молчащая биржа опрашивалась бы на каждом проходе подряд.
+        Отказ биржи повторяется не проходом, а своим таймером и скоро
+        (`POINT_RETRY`, `_point_missed`): ждать десять минут и прохода при
+        уже живой сети — путь владельца 26.12.2026.
         """
         if self._point.ask is None:
             return
@@ -4445,12 +4647,105 @@ class HistoryPort(TerminalPort):
                 f"биржа не ответила про {symbol}: {error}. Стоимость пункта "
                 "осталась той, что стояла в настройках"
             )
+            self._point_missed(symbol, str(error))
+            self._restate_step()
         else:
-            self._learn_step(symbol, answer)
-            if answer.rubles is None:
-                self._point_trouble(answer.told)
-            self._point_taken(symbol, answer.rubles, answer.told)
+            self._card_answered(symbol, answer)
         await self._piece_steps(ask)
+
+    def _card_answered(self, symbol: str, answer: PointValue) -> None:
+        """Ответ карточки текущего инструмента — применить сразу и показать сразу.
+
+        Шаг и стоимость пункта уходят в настройки (`_point_taken`), отказ
+        биржи заводит скорый повтор (`_point_missed`), и снимок окна
+        переотправляется **тут же** (`_restate_step`): плашка «биржа ещё
+        не сообщила шаг» и серая «Включить бой» не ждут ни прохода,
+        ни закрытия бара.
+        """
+        self._learn_step(symbol, answer)
+        if answer.rubles is None:
+            self._point_trouble(answer.told)
+        self._point_taken(symbol, answer.rubles, answer.told)
+        if answer.reached:
+            self._point.misses = 0
+            self._point.waiting = ""
+            if self._point.retry is not None:
+                self._point.retry.stop()
+        else:
+            self._point_missed(symbol, answer.told)
+        self._restate_step()
+
+    def _point_missed(self, symbol: str, cause: str) -> None:
+        """Биржа не ответила про карточку: повтор скоро (`POINT_RETRY`), а не через десять минут.
+
+        Передышка отсчитывается от **отказа**: запрос на мёртвой сети идёт
+        до 169 с, и повтор «через минуту от запроса» случился бы сразу.
+        Человеку — плашкой, когда повтор (`_step_words`); в технический лог —
+        строкой: неудачный запрос строки httpx не оставляет, и разбор
+        26.12.2026 по логу не видел ни одной попытки порта.
+        """
+        delays = POINT_RETRY or (POINT_VALUE_GAP,)
+        delay = delays[min(self._point.misses, len(delays) - 1)]
+        self._point.misses += 1
+        self._point.asked_at[symbol] = time.monotonic()
+        if self._point.retry is None:
+            self._point.retry = QTimer(self)
+            self._point.retry.setSingleShot(True)
+            self._point.retry.timeout.connect(self._retry_point)
+        self._point.retry_for = symbol
+        self._point.retry.start(max(round(delay * 1000), 1))
+        when = in_moscow(self._clock() + timedelta(seconds=delay)).strftime("%H:%M")
+        self._point.waiting = (
+            "Биржа не ответила на запрос шага цены — нет связи с биржей "
+            f"или она недоступна; повторю в {when}."
+        )
+        log.warning(
+            "карточка %s от биржи не получена (%s); повтор через %g с",
+            symbol, cause, delay, extra={"panel": False},
+        )
+
+    def _retry_point(self) -> None:
+        """Таймер повтора сработал: спросить карточку, если инструмент тот же.
+
+        Передышка снимается — пришло время повтора. Занят поток карточек —
+        спросить, как только он освободится, а не «на следующем проходе»:
+        прохода без живого потока может не быть вовсе.
+        """
+        symbol = self._point.retry_for
+        try:
+            shown = convert.instrument_of(self._values.instrument)
+        except convert.SettingsRefused:
+            return
+        if shown != symbol or self._point.ask is None:
+            return
+        self._point.asked_at.pop(symbol, None)
+        task = self._point.task
+        if task is not None and not task.done():
+            task.add_done_callback(
+                lambda done: None if done.cancelled() else self._ask_point_value(symbol)
+            )
+            return
+        self._ask_point_value(symbol)
+
+    def _step_words(self) -> str:
+        """Плашка ожидания шага: что подменено и, если биржа не ответила, когда повтор."""
+        said = step_wait(self._values)
+        return f"{said} {self._point.waiting}" if said and self._point.waiting else said
+
+    def _restate_step(self) -> None:
+        """Снимок окна с плашкой шага по текущим настройкам — сейчас же, без прохода.
+
+        Тот же приём, что `restate` со связью: всё остальное в снимке
+        принадлежит последнему прогону. Вместе со снимком уходит и состояние
+        боя (`_publish_state`), то есть «дождитесь шага цены» у «Включить бой»
+        снимается тем же движением.
+        """
+        if self._last_state is None:
+            self._publish_live()
+            return
+        self._publish_state(
+            dataclasses.replace(self._last_state, step_wait=self._step_words())
+        )
 
     def _learn_step(self, symbol: str, answer: PointValue) -> bool:
         """Запомнить шаг цены из карточки. Истина — шаг новый или сменился."""
@@ -4466,6 +4761,12 @@ class HistoryPort(TerminalPort):
 
         Новый шаг пересчитывает прогон: кусок, посчитанный с шагом соседнего
         контракта, иначе так и остался бы посчитанным с чужим.
+
+        ⚠️ Текущий инструмент — тоже кусок склейки, и его карточка идёт
+        путём текущего инструмента (`_card_answered`). Иначе шаг ложился бы
+        только в `_point.steps`, мимо настроек, плашка и «Включить бой» ждали
+        бы его дальше, а отметка запроса откладывала бы `_point_value`
+        на десять минут.
         """
         learned = False
         while self._point.wanted:
@@ -4477,6 +4778,9 @@ class HistoryPort(TerminalPort):
                 raise
             except Exception:  # шаг этого куска остаётся взятым у соседа, вслух
                 log.exception("карточка контракта склейки не прочитана (%s)", symbol)
+                continue
+            if symbol == self._values.instrument.strip():
+                self._card_answered(symbol, answer)
                 continue
             learned = self._learn_step(symbol, answer) or learned
         if learned:
@@ -5198,7 +5502,7 @@ class HistoryPort(TerminalPort):
         if desk.halted and desk is self._live.desk:
             self._halt_fact(desk.halted)
 
-    def _live_blockers(self) -> tuple[str, ...]:
+    def _live_blockers(self, *, granted: bool = False) -> tuple[str, ...]:
         """Почему бой нельзя включить, не спрашивая брокера, — каждая причина фразой.
 
         Цепочка проверок списком (правило 9): условие и его слова рядом,
@@ -5208,12 +5512,26 @@ class HistoryPort(TerminalPort):
 
         Закреплённого отрезка истории здесь нет (владелец 18.11.2026): включение
         снимает его само (`_unpin_for_live`), а не отказывает.
+
+        `granted` — просьба боя уже принята, идёт сборка (`_open_fact`):
+        «биржа закрыта» и «нет связи» запрещают только новое включение
+        (владелец 26.12.2026, `D-212`), а пересборку идущего боя вечером или
+        при коротком обрыве («Применить», отложенная пересборка, «Возобновить»)
+        не выключают. Новое включение — только при `ONLINE`: расписание брокера
+        может не ответить, и тогда закрытая биржа выглядит как переподключение.
         """
         # Первая строка — что нажать (B-101): окно показывает её у кнопки,
         # целиком — в подсказке (`ui.formatting.headline`).
         checks = (
             (not self._watch.observing, "нажмите «Подключиться»\n"
              "Нет потока котировок: бой идёт поверх живого потока, сначала «Подключиться»."),
+            # Состояние ставит поток по расписанию брокера (`LiveFeed._wait_out`).
+            (self._watch.observing and not granted
+             and self.connection is Connection.MARKET_CLOSED,
+             f"дождитесь открытия торгов\n{_MARKET_CLOSED}"),
+            (self._watch.observing and not granted
+             and self.connection not in (Connection.ONLINE, Connection.MARKET_CLOSED),
+             f"дождитесь связи с биржей\n{_NOT_ONLINE}"),
             (self._watch.observing and self._live.funds is None,
              f"подождите до 30 с: счёт у брокера ещё не прочитан\n{_NO_FUNDS}"),
             (bool(self._halt.reason), "нажмите «Возобновить работу»\n"
@@ -5772,7 +6090,7 @@ class HistoryPort(TerminalPort):
         журнала команд заявка не уходит (С5).
         """
         desks = self._live.desks
-        reasons = self._live_blockers()
+        reasons = self._live_blockers(granted=True)
         if desks is None or reasons:
             self._live_refused(" ".join(reasons))
             return None
@@ -6988,6 +7306,69 @@ class HistoryPort(TerminalPort):
             log.exception("стыки контрактов не прочитаны (%s)", symbol)
             return contract_view.ChartContext()
 
+    async def _earlier_of(
+        self, frame: _Frame, symbol: str, timeframe: Timeframe, candles: list[MarketCandle]
+    ) -> ChartData | None:
+        """Расчёт прежних контрактов при живом ходе — прогоном по склейке, только показ.
+
+        Просьба владельца счёта 25.12.2026: при включённом потоке на отрезке
+        MXZ6 были одни свечи, и сравнить расчёт с реальными сделками старого
+        контракта было не с чем. Прежние куски считаются тем же прогоном
+        по склейке, что без потока (`stitched_view`: прогрев — период средней,
+        закрытие на стыке, контракт только в своём периоде — 0061), текущий
+        остаётся живому наблюдателю. Результат идёт **только в показ**: на график
+        и строками «Прогноз» в «Сделки» вне итога (`_earlier_rows`, 26.12.2026),
+        но не в наблюдателя и не в журнал (0033, 0049 §3).
+
+        Пересчёт — только когда сменилось то, от чего он зависит: настройки,
+        прежние свечи на графике, шаги цены контрактов. Старые контракты
+        не меняются, и прогон на каждой закрытой свече был бы впустую.
+        """
+        context = self._context
+        if not self._watch.observing or context.since is None or not context.earlier:
+            self._earlier_rows = ()
+            return None
+        key = (
+            frame.values, frame.engine, symbol, timeframe, context.since,
+            context.earlier[0].time, context.earlier[-1].time, len(context.earlier),
+            tuple(sorted(self._point.steps.items())),
+        )
+        if self._earlier_cache is not None and self._earlier_cache[0] == key:
+            self._earlier_rows = self._earlier_cache[2]
+            return self._earlier_cache[1]
+        last = candles[-1].time
+        since = min(candles[0].time, last - timedelta(days=self._days - 1)) \
+            if self._days > 0 else None
+        shown = None
+        rows: tuple[TradeRow, ...] = ()
+        try:
+            stitch = await self._stitch(
+                frame, timeframe, (since, last + timeframe.delta), (symbol, symbol), candles
+            )
+            older = None if stitch is None else stitched_view.before_current(stitch)
+            if older is not None:
+                stitched = await stitched_view.run(
+                    older, frame.values, frame.engine,
+                    steps=self._piece_steps_for(frame, symbol, older),
+                )
+                history = stitched_view.as_history(stitched, convert.run_costs(frame.values))
+                shown = stitched_view.shown_before(older, history, frame.engine, timeframe)
+                rows = stitched_view.rows_before(older, stitched, until=context.since)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # показ прежних контрактов не роняет живой ход
+            log.exception("расчёт прежних контрактов не построен (%s)", symbol)
+            self.note(
+                "Расчёт прежних контрактов не построен",
+                f"{_plain(error)}. Живой ход идёт как прежде; на отрезке прежних "
+                "контрактов на графике только свечи.",
+                DecisionLevel.WARNING,
+            )
+        # Отказ тоже запоминается: повтор на каждой свече дал бы ту же строку.
+        self._earlier_cache = (key, shown, rows)
+        self._earlier_rows = rows
+        return shown
+
     def _show(
         self,
         frame: _Frame,
@@ -7002,9 +7383,10 @@ class HistoryPort(TerminalPort):
         прогона поля могли смениться, и кадр вышел бы смешанный.
 
         `self._context` — прежние контракты и стыки (решение 0061), прочитаны
-        прямо перед этим вызовом (`_contract_context`). На график они
-        идут **только свечами**: прогон шёл по одному контракту, и его метки
-        до рубежа этого контракта не рисуются — там показан другой.
+        прямо перед этим вызовом (`_contract_context`). Метки этого прогона
+        до рубежа его контракта не рисуются — там показан другой; при живом
+        ходе туда ложится расчёт прежних контрактов прогоном по склейке
+        (`self._earlier`, `_earlier_of`) — слоем «Прогноз», только показ.
         """
         pending = _pending_of(pinned=self._back.span is not None, halted=self.halted)
         forecast = self._forecast_shown()
@@ -7012,7 +7394,7 @@ class HistoryPort(TerminalPort):
         markers, paths = (
             convert.markers_and_paths(
                 run, pairs(run, ruble_per_point=rubles), reversal_entries(run.deals), timeframe,
-                pending=pending,
+                pending=pending, simulation=self._live.desk is None,
             )
             if forecast is None
             else _live_overlay(
@@ -7030,12 +7412,15 @@ class HistoryPort(TerminalPort):
         # Бой: сделки прежних заходов — тем же списком, что у таблицы (B-100).
         live = self._live.shown = self._live_trades(run, symbol, timeframe)
         if live is not None:
-            markers, paths = markers + live.markers, paths + live.paths
+            # Бой: исполнения у брокера и прежние заходы — сделки робота,
+            # галочка «Робот», а не «Симуляция» (`ui.models.Layer.source`).
+            markers = _as_robot(markers + live.markers)
+            paths = _as_robot(paths + live.paths)
         before = self._edge
         context = self._context
         drawn, seams = contract_view.split_shown(context, candles)
         shown = tuple(convert.window_candle(candle) for candle in drawn)
-        self._send(self.chart_replaced, contract_view.trim_before(context.since, ChartData(
+        self._send(self.chart_replaced, _with_account(self._live.beside, ChartData(
             instrument=symbol,
             timeframe=frame.values.timeframe,
             candles=shown,
@@ -7049,7 +7434,7 @@ class HistoryPort(TerminalPort):
             shades=convert.shades_of(candles, frame.engine),
             seams=seams,
             basis=self._basis,
-        )))
+        ), since=context.since, earlier=self._earlier_shown(own)))
         self._keep_forming(
             before, _Edge(symbol, frame.values.timeframe, shown[-1].opens_at, None)
         )
@@ -7066,6 +7451,17 @@ class HistoryPort(TerminalPort):
         self._say_result(frame, named, candles, run)
         self._publish_journal(run)
         self._publish_state(self._state(frame, symbol, candles, own))
+
+    def _earlier_shown(self, own: HistoryRun | None) -> ChartData | None:
+        """Расчёт прежних контрактов на график — или ничего.
+
+        Прогон по склейке (`_stitched`) рисует прежние контракты сам. Бой
+        просили, а «факт» не собран (`own is None`, решение 0070) — расчётов
+        на графике нет никаких, и прежних контрактов тоже.
+        """
+        if own is None or self._stitched is not None:
+            return None
+        return self._earlier
 
     def _sim_in_combat(self) -> bool:
         """Бой просили, а показан не «факт»: прогон по истории или наблюдение (0070)."""
@@ -7163,12 +7559,125 @@ class HistoryPort(TerminalPort):
         self, run: HistoryRun, live: live_history.LiveTrades | None
     ) -> tuple[tuple[TradeRow, ...], TradesSummary]:
         """Строки «Сделок» и итог: в бою — все заходы, иначе — прогон. Плюс открытая позиция."""
+        # Строки вне итога (`_read_beside`) — после итога и мимо него: итог
+        # считается по своему прогону, и «С биржи» в нём соврала бы на чужую
+        # сделку (решение 0076).
+        beside = self._live.beside.rows + self._forecast_rows()
+        info = self._live.beside.info
         if live is not None:
-            return live.rows + self._live.open_row, live.summary
+            return (
+                live.rows + self._live.open_row + beside,
+                dataclasses.replace(live.summary, beside=info),
+            )
         rows = self._seam_rows(
             tuple(convert.trade_row(deal, origin=self._origin) for deal in run.deals)
         )
-        return rows + self._live.open_row, convert.trades_summary(run)
+        return (
+            rows + self._live.open_row + beside,
+            dataclasses.replace(convert.trades_summary(run), beside=info),
+        )
+
+    def _forecast_rows(self) -> tuple[TradeRow, ...]:
+        """Строки «Прогноза» — расчёт прежних контрактов, когда он на графике (`_earlier_shown`).
+
+        Без строк галочка «Прогноз» таблицу не фильтровала бы ничем: расчёт
+        прежнего контракта был только метками (владелец счёта 26.12.2026).
+        """
+        if self._sim_in_combat() or self._stitched is not None:
+            return ()
+        return self._earlier_rows
+
+    async def _read_around(
+        self, symbol: str, timeframe: Timeframe, candles: list[MarketCandle]
+    ) -> None:
+        """Чтения базы вокруг прогона: прежние заходы боя, исполнения, стыки, счёт.
+
+        Стыки контрактов (`_contract_context`) — раньше счёта: сделки счёта
+        подбираются по контракту каждого отрезка склейки графика.
+        """
+        await self._read_live_history()
+        await self._read_fill_times()
+        self._context = await self._contract_context(symbol, timeframe, candles)
+        await self._read_beside(symbol, timeframe, candles)
+
+    async def _read_beside(
+        self, symbol: str, timeframe: Timeframe, candles: list[MarketCandle]
+    ) -> None:
+        """Что было на счёте рядом с прогоном: строки вне итога и метки «Факта» (0076).
+
+        В любом режиме — бой, симуляция, история: владелец счёта сравнивает
+        расчёт с тем, что было на самом деле. По контракту каждого отрезка
+        склейки графика (`pieces_of`), за весь видимый период: у живого хода —
+        до сейчас, у прогона по истории — до конца последней свечи. Счёт —
+        тот, по которому программа связана с брокером (`account_read`), без
+        связи — счёт последней сохранённой сделки (`read_beside`).
+
+        Отказ базы — не пустота молча (правило 13): строка журнала один раз
+        на причину, восстановление — тоже строкой.
+        """
+        live = self._live
+        if not candles:
+            live.beside = Beside()
+            return
+        combat = self._origin is RunOrigin.LIVE or self._sim_in_combat()
+        drawn, seams = contract_view.split_shown(self._context, candles)
+        chart_end = drawn[-1].close_time
+        end = self._clock() if combat or self._watch.observing else chart_end
+        shown = Shown(
+            pieces_of(drawn[0].time, seams, symbol, max(end, chart_end)), timeframe,
+            chart_end=chart_end, combat=combat,
+            # Рубли пары — теми же числами, что у сделок симуляции (настройки).
+            costs=Costs(self._values.ruble_per_point, self._values.commission_per_side_rub),
+            anchor=live.anchor,
+            today=in_moscow(self._clock()).date(),
+        )
+        account = (live.funds[0] or None) if live.funds is not None else None
+        try:
+            found = await self._worker.call(
+                lambda store: read_beside(store, shown, account=account)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.exception("сделки счёта для «Сделок» не прочитаны", extra={"panel": False})
+            why = f"база {self._worker.path} не ответила: {_plain(error)}."
+            if why != live.beside_trouble:
+                self.note(
+                    "Сделки счёта не прочитаны",
+                    f"Причина: {why} В «Сделках» и на графике нет того, что было "
+                    "на счёте: строк «С биржи», боевых сделок рядом с расчётом и меток "
+                    "«Факт»; чтение повторится на следующем проходе.",
+                    DecisionLevel.WARNING,
+                )
+            live.beside, live.beside_trouble = Beside(), why
+            return
+        if live.beside_trouble:
+            self.note(
+                "Сделки счёта прочитаны",
+                "База ответила: сделки счёта снова в «Сделках» и на графике.",
+            )
+        live.beside, live.beside_trouble = found, ""
+        self._say_matching(found)
+
+    def _say_matching(self, found: Beside) -> None:
+        """Как сверились сделки робота со списком счёта — строкой в технический лог.
+
+        Проверка догадки `broker.orders.trade_number_of`: пока у сделок робота
+        есть сверенные по признакам, номер из ключа исполнения сошёлся
+        не везде. Строка — при смене чисел, а не на каждый проход: проход
+        в бою идёт на закрытии каждой свечи.
+        """
+        if not found.by_likeness:
+            return
+        counts = (found.by_number, found.by_likeness)
+        if counts == self._live.matched:
+            return
+        self._live.matched = counts
+        log.info(
+            "сделки робота в списке сделок счёта: по номеру из ключа исполнения %d, "
+            "по признакам %d — догадка trade_number_of сошлась не у всех",
+            *counts, extra={"panel": False},
+        )
 
     async def _read_live_history(self) -> None:
         """Закрытые боевые сделки всех прогонов — из базы, один раз на заход (B-100).
@@ -7368,10 +7877,12 @@ class HistoryPort(TerminalPort):
             settings_field=self._trouble[1],
             # Считается из состояния, а не запоминается: шаг пришёл — плашка
             # ушла сама, без того, чтобы её кто-то снимал.
-            step_wait=step_wait(self._values),
+            step_wait=self._step_words(),
             day_profit_rub=day.net_profit if day is not None else None,
             day_commission_rub=day.commission if day is not None else None,
             day_trades=day.trades if day is not None else None,
+            # Реальные сделки счёта за сегодня — рядом с «Расчётом за день».
+            account_day=self._live.beside.day,
             # ⚠️ `note` намеренно не заполняется. Поле в `ui/models.py` есть,
             # но ни один виджет окна его не читает: заполнить его значит
             # положить предупреждение туда, где его никто не увидит.
@@ -7379,6 +7890,37 @@ class HistoryPort(TerminalPort):
             # каждом старте (`announce`) и строкой на каждое изменение
             # их полей (`apply_settings`).
         )
+
+
+def _with_account(
+    beside: Beside, data: ChartData, *, since: datetime | None, earlier: ChartData | None = None,
+) -> ChartData:
+    """График без меток прогона до рубежа контракта — и с метками «Факта» сделок счёта.
+
+    Метки прогона раньше рубежа показанного контракта снимаются
+    (`contract_view.trim_before`): там свечи другого контракта. На их место
+    ложится расчёт прежних контрактов (`earlier`, живой ход — `_earlier_of`).
+    Метки сделок счёта (решение 0076) добавляются **после** снятия: они
+    подобраны по контракту каждого отрезка и на прежнем контракте стоят
+    по его ценам.
+    """
+    trimmed = contract_view.add_before(since, contract_view.trim_before(since, data), earlier)
+    return dataclasses.replace(
+        trimmed, markers=trimmed.markers + beside.marks, paths=trimmed.paths + beside.robot_paths
+    )
+
+
+def _as_robot[Drawn: (Marker, TradePath)](drawn: tuple[Drawn, ...]) -> tuple[Drawn, ...]:
+    """Метки и линии боевого хода — слоем «Робот»: в бою залитые метки — сделки робота.
+
+    Ход «факта» и прежние заходы рисуются слоем `Layer.FACT`, как любой прогон;
+    в бою это исполнения у брокера, и подчиняться они обязаны галочке «Робот»
+    (владелец счёта 26.12.2026), а не «Симуляции», которой в бою нет.
+    """
+    return tuple(
+        dataclasses.replace(one, layer=Layer.ROBOT) if one.layer is Layer.FACT else one
+        for one in drawn
+    )
 
 
 def _live_overlay(
@@ -8242,6 +8784,14 @@ def _asset_or_empty(symbol: str) -> str:
         return asset_of(symbol)
     except ContractError:
         return ""
+
+
+def _named_days(days: Sequence[date]) -> str:
+    """Дни отрезками коротко: «14.12–16.12, 18.12»."""
+    return ", ".join(
+        f"{first:%d.%m}" if first == last else f"{first:%d.%m}–{last:%d.%m}"
+        for first, last in contiguous_ranges(days)
+    )
 
 
 def _short_tail(unproven: list[date], yesterday: date) -> bool:

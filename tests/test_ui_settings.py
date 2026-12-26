@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QWidget
 
 import ui.main_window
 import ui.settings_dialog
-from engine.window import ExtraWindow
+from engine.window import ExtraWindow, SkippedWindow
 from market import redact
 from ui.models import (
     AfterTakeProfit,
@@ -2301,6 +2301,7 @@ SAMPLE = Settings(
         ExtraWindow(time(18, 0), time(19, 0)),
         ExtraWindow(time(14, 0), time(15, 30), date(2026, 12, 28)),
     ),
+    skipped_windows=(SkippedWindow(date(2026, 12, 25), time(18, 0), time(19, 0)),),
 )
 
 

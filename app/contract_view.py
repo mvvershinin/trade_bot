@@ -14,9 +14,10 @@
 * **Не меняется торгуемый тикер.** Решение 0016: переход в бою ручной.
   `ContractNotice` — только сведения; кнопку перехода окно проводит через
   обычное подтверждение правки настроек.
-* **Не режется прогон.** Движок по-прежнему идёт по одному контракту —
-  тому, что стоит в настройках. Прогон по склейке с закрытием на стыке —
-  фаза Ф3. Прежние контракты на графике — **только свечи**, без сделок.
+* **Не режется прогон.** Живой ход идёт по одному контракту — тому, что
+  стоит в настройках. Метки прежних контрактов при живом ходе — расчёт
+  прогоном по склейке (`app/stitched_view.py`), только для показа
+  (`add_before`): в живой ход и в бой он не попадает.
 * **Цены на стыке не подгоняются** (0049 §2): скачок виден как есть.
 """
 
@@ -51,6 +52,7 @@ from ui.models import ChartData, ContractNotice, ContractSeam, HistoryLoadOutcom
 
 __all__ = [
     "ChartContext",
+    "add_before",
     "asked_text",
     "chart_context",
     "legs_done",
@@ -378,6 +380,32 @@ def trim_before(since: datetime | None, data: ChartData) -> ChartData:
         shades=tuple(
             replace(shade, start=max(shade.start, since))
             for shade in data.shades if shade.end > since
+        ),
+    )
+
+
+def add_before(since: datetime | None, data: ChartData, earlier: ChartData | None) -> ChartData:
+    """Положить до рубежа показанного контракта расчёт прежних — пара к `trim_before`.
+
+    `trim_before` снимает до рубежа метки живого хода текущего контракта,
+    здесь туда кладётся расчёт прежних контрактов прогоном по склейке
+    (`stitched_view.shown_before`) — **только** раньше рубежа: после него
+    считает и показывает текущий контракт живой ход (решение 0033). Это
+    показ, а не счёт: в прогон, журнал и сделки расчёт прежних не попадает.
+    """
+    if since is None or earlier is None:
+        return data
+    return replace(
+        data,
+        average=(*(point for point in earlier.average if point.time < since), *data.average),
+        markers=(*(marker for marker in earlier.markers if marker.time < since), *data.markers),
+        paths=(*(path for path in earlier.paths if path.entry_time < since), *data.paths),
+        shades=(
+            *(
+                replace(shade, end=min(shade.end, since))
+                for shade in earlier.shades if shade.start < since
+            ),
+            *data.shades,
         ),
     )
 

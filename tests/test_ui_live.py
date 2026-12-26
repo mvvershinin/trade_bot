@@ -24,8 +24,9 @@
 * оговорка порта о позиции (`position_note`) видна под позицией в шапке,
   целиком — в подсказке, и стоит в вопросах; без уровня тейка вопросы
   живой тейк не обещают;
-* подпись слоя «Факт», легенда и вкладки журнала — по данным
-  (`fact_origin`, `origin` строки), а не по режиму окна (`D-172`);
+* слой залитых меток зовётся «Факт» только в бою, в симуляции — «Симуляция»,
+  по `RobotState.simulation`, как плашка в шапке; вкладки журнала —
+  по `origin` строки, а не по режиму окна (`D-172`);
 * подсказки шести полей «Бой» говорят, когда значение действует.
 
 Снимок — настоящий `app.fact.LiveStatus`: окно читает его через протокол
@@ -46,7 +47,6 @@ from app.fact import FactPosition, LiveStatus
 from engine import Side as EngineSide
 from market import redact
 from ui.journals import REAL_MONEY_MARK, JournalTabs
-from ui.legend import FACT_MEANING
 from ui.live_control import (
     LIVE_OFF_LABEL,
     LIVE_OFF_TAIL,
@@ -463,30 +463,39 @@ def test_the_header_shows_the_fact_position_only_in_combat(setup) -> None:
 # ------------------------------------------------------------- прогноз и факт
 
 
-def test_the_fact_layer_is_named_by_the_data_and_not_by_the_mode(setup) -> None:
-    """Подпись «Факт» и легенда — из `fact_origin` снимка, а не из режима окна.
+def test_the_calculation_is_never_named_as_a_deal_at_the_broker(setup) -> None:
+    """Расчёт зовётся «Симуляция» и про заявки брокеру говорит «не было»; в бою — «Робот».
 
-    Снимок с `fact_origin=PAPER` при включённом «факте» нарочно противоречит
-    «бою»: подпись обязана сказать то, что в данных, — иначе она
-    выводится из режима, а не берётся из данных.
+    Сломается — человек примет расчёт за сделку на счёте: владелец счёта
+    25.12.2026 снял «Прогноз», оставил «Факт» и прочёл расчётную сделку
+    11:45–12:00 (+1 298 ₽) как сделку с биржи. С 26.12.2026 галочек четыре:
+    «Прогноз», «Симуляция», «Счёт», «Робот» — у расчёта своё имя, и в бою
+    его галочка недоступна, а включён «Робот» — сделки у брокера.
     """
     window, _port, _asked = setup
     chart = window.chart
 
+    def legend() -> list[str]:
+        return [text.text() for _icon, text in chart.legend.rows]
+
+    assert [box.text() for box in chart.source_boxes.values()] == [
+        "Прогноз", "Симуляция", "Счёт", "Робот",
+    ]
+    assert "Заявок брокеру не было" in chart.sim_box.toolTip(), chart.sim_box.toolTip()
+    assert not any("Факт" in text for text in legend()), legend()
+
     _show(window, _combat())
-    assert RunOrigin.LIVE.label in chart.fact_box.text()
-    texts = [text.text() for _icon, text in chart.legend.rows]
-    assert any(FACT_MEANING[RunOrigin.LIVE] in text for text in texts), texts
-    assert not any(MarkerKind.WAITING.label in text for text in texts), (
+    assert chart.robot_box.isChecked() and not chart.sim_box.isEnabled()
+    assert any(">Робот</b>" in text for text in legend()), legend()
+    chart.plan_box.setChecked(True)  # строка «заявка подана» живёт на слое «Прогноз»
+    assert not any(MarkerKind.WAITING.label in text for text in legend()), (
         "в бою легенда обещает «исполнится по открытию следующей свечи» (D-172)"
     )
 
-    _show(window, _combat(origin=RunOrigin.PAPER))
-    assert RunOrigin.PAPER.label in chart.fact_box.text()
-    assert RunOrigin.LIVE.label not in chart.fact_box.text()
-
     _show(window, LiveStatus(available=True))
-    assert chart.fact_box.text() == "Факт", "без боя подпись утверждает происхождение"
+    assert chart.sim_box.isEnabled() and chart.sim_box.isChecked(), (
+        "бой выключили, а «Симуляция» осталась недоступной"
+    )
 
 
 def test_the_forecast_is_hidden_in_combat_until_the_owner_turns_it_on(setup) -> None:

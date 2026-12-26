@@ -324,7 +324,8 @@ def test_the_fact_lines_are_broker_deals_and_the_forecast_lines_shadow_deals(
     fact, forecast = loop.run_until_complete(go())
     assert fact is not None and forecast is not None and fact.deals and forecast.deals
     paths = charts[-1].paths
-    done = sorted((one.entry_price, one.exit_price) for one in paths if one.layer is Layer.FACT)
+    # Боевые линии — на слое «Робот» (26.12.2026): «Симуляция» в бою недоступна.
+    done = sorted((one.entry_price, one.exit_price) for one in paths if one.layer is Layer.ROBOT)
     planned = sorted((one.entry_price, one.exit_price) for one in paths if one.layer is Layer.PLAN)
     assert done == sorted((deal.entry_price, deal.exit_price) for deal in fact.deals), done
     assert planned == sorted((deal.entry_price, deal.exit_price) for deal in forecast.deals)
