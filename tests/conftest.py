@@ -18,8 +18,8 @@
 как проверенный. Поэтому пропуски выводятся отдельной строкой в сводке,
 без ключа `-rs`.
 
-Три сторожа прогона в целом
----------------------------
+Четыре сторожа прогона в целом
+------------------------------
 **Сеть закрыта** (`no_internet`, `D-020`). 05.09.2026 первая редакция отката
 догрузки молча скачала 55 настоящих минуток MXU6 с биржи — при зелёном
 прогоне. Тест, тихо сходивший в интернет, проверяет не то, что написано
@@ -42,6 +42,13 @@
 строк вида `/tmp/pytest-of-mvv/...` **вытесняют ротацией** настоящие записи,
 и разобрать по логу нечего.
 
+**База владельца счёта закрыта** (`OWNERS_DATA`, `owners_database_stays_closed`).
+25.12.2026 в 23:06 МСК повседневный прогон открыл `userdata/candles.sqlite3`
+новой сборкой и поднял её схему — два теста окна шаблонов дошли до створки
+по умолчанию (`app/runs.py`). Теперь `sqlite3.connect` по любому файлу
+в `userdata/` рабочей копии отказывает до открытия; копию (`shutil.copy2`)
+сторож не трогает.
+
 Уборка за Qt
 ------------
 **Отложенные удаления исполняются** (`deferred_deletions_are_carried_out`,
@@ -61,9 +68,12 @@ import importlib
 import os
 import pathlib
 import socket
+import sqlite3
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final
 
 import pytest
@@ -689,6 +699,178 @@ def logs_go_to_a_temporary_folder(tmp_path_factory) -> Iterator[pathlib.Path]:
         patch.setattr(importlib.import_module(name), "userdata_dir", lambda: home)
     yield home
     patch.undo()
+
+
+# ------------------------------------------ база владельца счёта закрыта
+
+#: Кому можно открыть базу в папке владельца счёта — поимённо, с причиной.
+#: При обычном прогоне список **пуст**. Единственное разрешение открывается
+#: тем же ключом, что и сеть (`FILLING_THE_CACHE`): наполнение кэша минуток
+#: для сверки пишет в рабочую базу намеренно — в этом смысл ключа.
+#: Сама сверка читает **копию** (`shutil.copy2`), и копирование сторож
+#: не трогает.
+OWNERS_DATA_ALLOWED: Final[dict[str, str]] = {
+    "tests/test_market_reference_parity.py": (
+        "наполнение рабочей базы минутками с биржи под сверку с эталоном; "
+        "включается руками через TERMINAL_ISS_NETWORK=1"
+    ),
+} if FILLING_THE_CACHE else {}
+
+
+class TouchedTheOwnersDatabase(BaseException):
+    """Тест открыл базу в папке данных владельца счёта.
+
+    Наследник `BaseException` по той же причине, что `WentOutside`: широкие
+    `except Exception` в разбираемом коде проглотили бы отказ. Проглоченный
+    всё равно не пропадёт — попытка записана, и тест роняет
+    `owners_database_untouched` после его конца.
+    """
+
+
+def database_file(database: object, *, uri: bool) -> pathlib.Path | None:
+    """Файл, который откроет `sqlite3.connect(database, uri=uri)`.
+
+    `None` — база в памяти или имя, из которого файла не получить: такое
+    `sqlite3` откажет и сам. Путь — после `resolve()`, как его увидит
+    файловая система: относительный считается от текущей папки, ссылка
+    раскрывается. Иначе `userdata/../userdata/candles.sqlite3` или
+    ссылка на боевую базу прошли бы мимо сравнения строк.
+    """
+    if not isinstance(database, (str, bytes, os.PathLike)):
+        return None
+    name = os.fsdecode(database)
+    if uri and name.startswith("file:"):
+        parts = urllib.parse.urlsplit(name)
+        if "mode=memory" in parts.query:
+            return None
+        name = urllib.request.url2pathname(parts.path)
+    if name in ("", ":memory:"):
+        return None
+    return pathlib.Path(name).resolve()
+
+
+class OwnersData:
+    """Папка данных владельца счёта и попытки прогона открыть там базу.
+
+    Папка — атрибут, а не константа, ради одного: сторож проверяется
+    в `tests/test_conftest_guards.py` **на временной папке**. Проверка
+    на настоящей означала бы, что сломанный сторож создаёт файл рядом
+    с журналом сделок владельца счёта.
+    """
+
+    def __init__(self, root: pathlib.Path) -> None:
+        self.root = root
+        #: Тест, который идёт сейчас (`pytest_runtest_setup`): фикстура модуля
+        #: открывает базу раньше функциональных фикстур теста.
+        self.nodeid = ""
+        #: Попытки, ещё не предъявленные тесту. Пусто — норма.
+        self.touched: list[str] = []
+
+    def holds(self, database: object, *, uri: bool) -> pathlib.Path | None:
+        """Файл базы, если он в папке владельца счёта; иначе `None`."""
+        file = database_file(database, uri=uri)
+        if file is None:
+            return None
+        root = self.root.resolve()
+        return file if file == root or root in file.parents else None
+
+
+#: Папка из исходников — та, что `market.paths.default_db_path()` даёт
+#: без тестовой подмены: база, журнал сделок, `chain.sqlite3`, копии
+#: перед подъёмом схемы. Собрана руками, как `_owners_log` в сторожах:
+#: спросить `market.paths` в прогоне значит спросить то, что прогон мог
+#: подменить. Совпадение с программой стережёт `tests/test_conftest_guards.py`.
+OWNERS_DATA: Final[OwnersData] = OwnersData(
+    pathlib.Path(__file__).resolve().parent.parent / "userdata"
+)
+
+
+def _refuse_the_owners_database(
+    connect: Callable[..., sqlite3.Connection],
+) -> Callable[..., sqlite3.Connection]:
+    """`sqlite3.connect`, отказывающий базам из папки владельца счёта.
+
+    Подпись `sqlite3.connect` берётся как есть: сторож смотрит только
+    на имя базы и `uri`, всё прочее передаёт нетронутым. `uri` восьмой
+    по счёту, если его передали не по имени.
+    """
+
+    def guarded_connect(*args: object, **named: object) -> sqlite3.Connection:
+        database = named["database"] if "database" in named else args[0]
+        uri = named["uri"] if "uri" in named else len(args) > 7 and args[7]
+        found = OWNERS_DATA.holds(database, uri=bool(uri))
+        if found is not None and not named_in(OWNERS_DATA.nodeid, OWNERS_DATA_ALLOWED):
+            who = OWNERS_DATA.nodeid or "вне теста"
+            OWNERS_DATA.touched.append(f"{who}: {found}")
+            raise TouchedTheOwnersDatabase(
+                f"тест открыл боевую базу владельца: {found}; подайте временную "
+                f"базу ({who}). Открытие поднимает схему, а подъём односторонний: "
+                "так 25.12.2026 прогон молча поднял боевую базу владельца счёта "
+                "до новой схемы. Временная база — `tmp_path / \"candles.sqlite3\"`, "
+                "ключ `--db`, своя створка `ui.backend.use(...)`; читать боевые "
+                "данные — с копии (`shutil.copy2`), её сторож не трогает."
+            )
+        return connect(*args, **named)
+
+    return guarded_connect
+
+
+_owners_data_patch = pytest.MonkeyPatch()
+
+
+def pytest_configure() -> None:
+    """Поставить сторожа базы владельца счёта на весь процесс.
+
+    Хук, а не фикстура: он срабатывает и в каждом процессе `xdist`
+    (обвязка грузится в каждом), и **до сбора** — модуль, открывший
+    базу при импорте, тоже получит отказ.
+
+    ⚠️ Стоит на `sqlite3.connect`, а не на `CandleStore`: базу открывает
+    не только он — `market/contracts.py` (перенос цепочки), `backtest`
+    (копия перед прогоном), тесты сами. Все берут `sqlite3.connect`
+    через модуль (`import sqlite3`), и подмена доезжает до каждого.
+
+    **Чего сторож не закрывает, сказано вслух.** Отдельный процесс:
+    ребёнку `child_environment` переносит папку данных, и умолчание
+    у него временное, но ребёнок, которому назвали боевую базу ключом
+    (`--db userdata/…`), откроет её мимо сторожа.
+    """
+    _owners_data_patch.setattr(sqlite3, "connect", _refuse_the_owners_database(sqlite3.connect))
+
+
+def pytest_unconfigure() -> None:
+    """Снять сторожа базы — вернуть процессу настоящий `sqlite3.connect`."""
+    _owners_data_patch.undo()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Запомнить идущий тест до всех его фикстур — для отказа и разрешения."""
+    OWNERS_DATA.nodeid = item.nodeid
+
+
+def owners_database_untouched(nodeid: str) -> None:
+    """Уронить тест, если в его время кто-то пытался открыть базу владельца.
+
+    Отказ в момент открытия может проглотить поток или `except
+    BaseException` в разбираемом коде — тогда тест зеленел бы, а попытка
+    оставалась бы молчаливой (правило 13). Громким её делает этот список.
+    """
+    touched = list(OWNERS_DATA.touched)
+    OWNERS_DATA.touched.clear()
+    assert not touched, (
+        f"{nodeid}: в прогоне открывали базу в папке владельца счёта "
+        f"{OWNERS_DATA.root} (отказ мог быть проглочен):\n" + "\n".join(touched)
+        + "\nПодайте временную базу: `tmp_path / \"candles.sqlite3\"`, "
+        "ключ `--db`, своя створка `ui.backend.use(...)`."
+    )
+
+
+@pytest.fixture(autouse=True)
+def owners_database_stays_closed(request: pytest.FixtureRequest) -> Iterator[None]:
+    """После каждого теста — проверить, что база владельца не открывалась."""
+    yield
+    owners_database_untouched(request.node.nodeid)
 
 
 def _take_the_debug_feed_down() -> None:

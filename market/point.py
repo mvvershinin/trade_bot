@@ -65,12 +65,19 @@ class PointValue:
     подсказана: …» окна настроек), без числа — почему его нет. Пустым
     не бывает: молчание здесь означало бы, что владелец счёта видит
     в отчёте деньги и не знает, на чём они посчитаны.
+
+    `reached` — ответ биржи **получен**. Ложь — только когда биржа не ответила
+    (нет сети, сбой, негодное тело): такой запрос вызывающий повторяет скоро,
+    а не через обычную передышку (`app/port.py`, `POINT_RETRY`). «Такого
+    тикера нет» — ответ, и `reached` у него истина: от повтора через минуту
+    тикер не появится.
     """
 
     symbol: str
     rubles: float | None
     told: str
     spec: InstrumentSpec | None = None
+    reached: bool = True
 
     @property
     def confirmed(self) -> bool:
@@ -106,7 +113,7 @@ def ask_point_value(
         except IssUnknownInstrument:
             continue
         except IssError as trouble:
-            return PointValue(secid, None, _silent(market, trouble))
+            return PointValue(secid, None, _silent(market, trouble), reached=False)
         return _answer(secid, spec)
     return PointValue(secid, None, _nowhere(secid, markets))
 

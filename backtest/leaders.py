@@ -80,7 +80,7 @@ from backtest.sweep import (
     refuse_foreign_strategy,
 )
 from backtest.table import plural
-from engine import MSK, EngineSettings, Reversal, TradingWindow, in_moscow
+from engine import MSK, EngineSettings, Reversal, TradingWindow, extra_windows_for, in_moscow
 from market.aggregate import build_bars
 from market.candles import M5, Candle
 from market.chain import daily_volume, legs_of_chain
@@ -178,12 +178,18 @@ class Recipe:
 def point_of(
     recipe: Recipe, engine: EngineSettings, strategy: MaReverseAlwaysSettings
 ) -> Point:
-    """Рецепт → сочетание для прогона. Всё остальное берётся у поданной основы."""
+    """Рецепт → сочетание для прогона. Всё остальное берётся у поданной основы.
+
+    Дополнительное время (решение 0075) — тоже у основы: рецепт двигает
+    только плановое. Точке «весь день» оно не нужно (`extra_windows_for`).
+    """
+    window = TradingWindow(start=recipe.window_start, end=recipe.window_end)
     return Point(
         label=recipe.label,
         engine=replace(
             engine,
-            window=TradingWindow(start=recipe.window_start, end=recipe.window_end),
+            window=window,
+            extra_windows=extra_windows_for(window, engine.extra_windows),
             take_profit=recipe.take_on,
             take_profit_percent=recipe.take_percent,
             reversal=Reversal.SAME_BAR if recipe.same_bar_reversal else Reversal.THROUGH_BAR,

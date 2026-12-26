@@ -51,7 +51,7 @@ from broker.account import AccountSnapshot
 from broker.candles import HistoricalCandle, HistoryIncomplete
 from broker.clock import ClockWatch
 from broker.errors import BrokerError, NoConnection, OutcomeUnknown, TokenFileError
-from broker.session import READ_ENDPOINTS, REPEATABLE
+from broker.session import READ_ENDPOINTS, REPEATABLE, WRITE_ENDPOINTS
 from market import MSK, MarketWorker
 from ui.models import Connection, DecisionLevel
 
@@ -302,7 +302,7 @@ def _poll_once(failure: BrokerError) -> tuple[list[tuple[str, str]], list[Any]]:
         cast("Any", _Account(failure)),  # подставной счёт, предмет проверки — сам опрос
         ticker="MXU6",
         watchers=live_feed.FundsWatchers(
-            funds=lambda money: None,
+            funds=lambda _account, _money: None,
             say=lambda event, why, level: said.append((event, why, level)),
             halt=lambda event, why: halts.append((event, why)),
             # Подставной порт: остановлен ровно тогда, когда `halt` уже
@@ -406,7 +406,7 @@ def test_the_account_poll_is_wired_to_ask_the_port_about_the_halt(
     владелец счёта «позиция под управлением» или «закройте её руками»,
     не была закреплена ничем.
 
-    Предмет здесь — `LiveLink._funds_watchers`: ни сессии брокера, ни файла
+    Предмет здесь — `LiveLink.funds_watchers`: ни сессии брокера, ни файла
     токена, ни сети. Порт подставной и ведёт себя как настоящий: сказали
     `halt` — `halted` перестал быть пустым.
     """
@@ -418,7 +418,7 @@ def test_the_account_poll_is_wired_to_ask_the_port_about_the_halt(
         ticker="MXU6",
         class_code="SPBFUT",
     )
-    watchers = link._funds_watchers(lambda money: None)  # noqa: SLF001 — предмет проверки
+    watchers = link.funds_watchers(lambda _account, _money: None)
     assert not watchers.halted(), (
         "опрос счёта считает робота остановленным до всякой остановки: "
         "жалоба про счёт станет гнать человека в терминал брокера без повода"
@@ -520,6 +520,12 @@ class _Reporter:
 
     def halt(self, event: str, reason: str) -> None:
         self.halts.append((event, reason))
+
+    def backfilled(self, symbol: str) -> None:
+        return None
+
+    def position_read(self, ticker: str, signed: int) -> None:
+        """Позиция из снимка счёта (`B-097`): проводке опроса нужен получатель."""
 
     @property
     def halted(self) -> str:
@@ -653,4 +659,29 @@ def test_no_reading_endpoint_of_the_broker_can_raise_an_unknown_outcome() -> Non
         "в `changes_the_account` с объяснением, и в `REPEATABLE` не вносите: "
         "повтор такой команды может подать её дважды. Только читает — "
         "тогда внесите его в `REPEATABLE`"
+    )
+
+
+def test_no_command_to_the_broker_is_ever_repeated() -> None:
+    """Пишущая пара не стоит в `REPEATABLE` — ни наша, ни названная документацией.
+
+    Обратная сторона храповика выше. Тот стережёт, чтобы чтение не
+    останавливало робота; этот — чтобы команда не уходила дважды: потеря
+    ответа на подаче должна поднять «исход неизвестен», а не повтор (`B-002`).
+
+    Две половины, и вторая не тавтология: пары подачи, изменения и отмены
+    взяты со страниц снимка документации (`ORDER_ENDPOINTS` сверяется
+    со снимком в `tests/test_broker_session.py`), а не из `broker/session.py`.
+    Мутация: внести `("POST", ORDERS_PATH)` в `REPEATABLE`.
+    """
+    from tests.test_broker_session import ORDER_ENDPOINTS
+
+    ours = set(WRITE_ENDPOINTS) & set(REPEATABLE)
+    assert not ours, f"пишущая пара {ours} повторяется: потерянный ответ — вторая заявка"
+    documented = set(ORDER_ENDPOINTS) & set(REPEATABLE)
+    assert not documented, (
+        f"торговый адрес брокера {documented} повторяется: потерянный ответ — вторая заявка"
+    )
+    assert set(WRITE_ENDPOINTS) <= set(ORDER_ENDPOINTS), (
+        "в пишущем списке пара, которой нет среди торговых адресов документации"
     )

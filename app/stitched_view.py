@@ -34,18 +34,30 @@ from typing import cast
 from app import convert
 from app.minutes import minute_plan
 from app.stitched import StitchRequest, basis_line, load_pieces
-from backtest import HistoryRun
+from backtest import Deal, HistoryRun, Pair, pairs, reversal_entries
 from backtest.execution import Costs, LimitExits
 from backtest.stitched import Piece, StitchedRun, replay_pieces, stitched_lines
-from engine import EngineSettings
+from engine import EngineSettings, ExitReason, OrderAction, Side
 from market import MSK, MarketWorker, Timeframe
 from market import Candle as MarketCandle
-from ui.models import ContractSeam, Settings, TradeRow
+from ui.formatting import fmt_date, fmt_datetime, fmt_level, fmt_money, fmt_result, fmt_time
+from ui.models import (
+    ChartData,
+    ContractSeam,
+    Layer,
+    Marker,
+    Settings,
+    TradePath,
+    TradeRow,
+)
+from ui.models import Side as ChartSide
 
 __all__ = [
     "Stitch",
     "StitchedRun",
     "as_history",
+    "before_current",
+    "shown_before",
     "lines",
     "live_series",
     "period",
@@ -247,6 +259,161 @@ def as_history(stitched: StitchedRun, costs: Costs) -> HistoryRun:
         # Ждущие заявки — только у последнего куска и только без стыка: стык
         # закрывает позицию, и заявки прежних кусков не исполнятся никогда.
         waiting=_waiting(stitched),
+    )
+
+
+def before_current(stitch: Stitch) -> Stitch | None:
+    """Куски до текущего контракта — расчёт для показа при живом ходе. `None` — их нет.
+
+    Текущий контракт (последний кусок) ведёт живой наблюдатель, один
+    непрерывный движок (решение 0033), и его здесь не считают. От его куска
+    остаётся одна первая свеча — только чтобы прежний кусок закрылся
+    на стыке по правилу прогона по истории (0061 §6: закрытие — по закрытию
+    последнего бара старого контракта, при наличии следующего непустого
+    куска). Решения на этой свече лежат после рубежа, и показ их снимает
+    (`contract_view.add_before`).
+    """
+    *older, current = stitch.pieces
+    if not current.body or not any(piece.body for piece in older):
+        return None
+    return Stitch(
+        pieces=(*older, replace(current, body=current.body[:1])),
+        notes=tuple(note for note in stitch.notes if note[0] < _midnight(current.since)),
+    )
+
+
+def shown_before(
+    stitch: Stitch, history: HistoryRun, engine: EngineSettings, timeframe: Timeframe
+) -> ChartData:
+    """Что рисовать от расчёта прежних контрактов: метки, линии, средняя, затенение.
+
+    Слой — «Прогноз» целиком: это расчёт, по склейке не торгуют (0049 §3),
+    и исполнения модели второй меткой не рисуются — «Факт» на старом
+    контракте только сделки счёта (решение 0076). Метка — полая фигура
+    своего вида (`Marker.shaped`), а не окружность, как у живого прогноза:
+    исполнения рядом нет, и окружность не говорила бы ни стороны, ни входа
+    или выхода (просьба владельца счёта 25.12.2026 — сравнить расчёт
+    со сделками счёта на глаз). Исполнение модели и итог в рублях —
+    в подсказке (`_tip`). Линия сделки — пунктир от метки входа до метки
+    выхода цветом результата (`_plan_path`). Затенение — по свечам прежних
+    кусков, без первой свечи текущего (`before_current`).
+    """
+    found = pairs(history, ruble_per_point=engine.ruble_per_point)
+    markers, _ = convert.markers_and_paths(
+        history, found, reversal_entries(history.deals), timeframe,
+        pending=convert.Unfilled.MISSED, simulation=True,
+    )
+    by_order = {pair.order_id: pair for pair in found}
+    deals = {
+        order_id: deal for deal in history.deals
+        for order_id in (deal.entry_order_id, deal.exit_order_id)
+    }
+    older = [cast(MarketCandle, bar) for piece in stitch.pieces[:-1] for bar in piece.body]
+    return ChartData(
+        markers=tuple(
+            replace(marker, shaped=True, tooltip=_tip(
+                marker, by_order.get(marker.pair_id or ""), deals.get(marker.pair_id or ""),
+                _symbol_at(stitch, marker.time),
+            ))
+            for marker in markers if marker.layer is Layer.PLAN
+        ),
+        paths=tuple(_plan_path(deal, by_order, timeframe) for deal in history.deals),
+        average=convert.average_line(history.average, timeframe),
+        shades=convert.shades_of(older, engine) if older else (),
+    )
+
+
+def rows_before(
+    stitch: Stitch, stitched: StitchedRun, *, until: datetime
+) -> tuple[TradeRow, ...]:
+    """Сделки расчёта прежних контрактов → строки «Прогноз» в «Сделках», вне итога.
+
+    Те же сделки, что полыми фигурами на графике (`shown_before`): без строк
+    галочка «Прогноз» таблицу не фильтровала бы ничем (владелец счёта
+    26.12.2026). Только входы до рубежа текущего контракта (`until`) — дальше
+    ведёт живой наблюдатель. Сделка на стыке подписана «смена контракта»,
+    как у прогона по склейке.
+    """
+    rows = relabel(
+        tuple(convert.trade_row(deal) for deal in stitched.deals), seam_reason(stitched)
+    )
+    return tuple(
+        replace(row, forecast=True, symbol=_symbol_at(stitch, row.entry_time))
+        for row in rows
+        if row.entry_time < until
+    )
+
+
+#: Сторона словами: вход, выход, сделка.
+_SIDE_WORDS: Mapping[Side, tuple[str, str, str]] = {
+    Side.LONG: ("Вход в лонг", "Выход из лонга", "лонг"),
+    Side.SHORT: ("Вход в шорт", "Выход из шорта", "шорт"),
+}
+
+
+def _symbol_at(stitch: Stitch, moment: datetime) -> str:
+    """Контракт, на чьём отрезке стоит метка: последний кусок, начавшийся не позже неё."""
+    symbol = stitch.pieces[0].symbol
+    for piece in stitch.pieces:
+        if _midnight(piece.since) <= moment:
+            symbol = piece.symbol
+    return symbol
+
+
+def _tip(marker: Marker, pair: Pair | None, deal: Deal | None, symbol: str) -> str:
+    """Подсказка метки расчёта на старом контракте: сторона, исполнение модели, итог.
+
+    На живом отрезке сторону показывает залитая метка исполнения рядом
+    с полой; на старом её нет, и полая окружность без подсказки говорит
+    только «здесь было решение». Владельцу счёта для сравнения со сделкой
+    счёта нужны сторона, время и цена исполнения и результат сделки
+    в рублях — комиссия отдельно (правило 4). Метка без сделки (расчёт без
+    исполнения) оставляет подсказку `convert`.
+    """
+    if pair is None or pair.plan is None or pair.fill is None or deal is None:
+        return marker.tooltip
+    entry, exit_, side = _SIDE_WORDS[deal.side]
+    what = entry if pair.plan.action is OrderAction.OPEN else exit_
+    reason = "смена контракта" if deal.exit_reason is ExitReason.SERIES_END \
+        else deal.exit_reason.label
+    money = f"{fmt_result(deal.gross)}, комиссия не задана" if deal.net is None \
+        else f"{fmt_result(deal.net)}, комиссия {fmt_money(deal.commission)} учтена"
+    points = ("+" if deal.points > 0 else "−" if deal.points < 0 else "") \
+        + fmt_level(abs(deal.points))
+    till = fmt_time(deal.exit_time) if fmt_date(deal.exit_time) == fmt_date(deal.entry_time) \
+        else fmt_datetime(deal.exit_time)
+    return (
+        f"Расчёт по истории {symbol} — заявок по нему не было\n"
+        f"{what} (исполнение модели): {fmt_datetime(pair.fill.at)}, "
+        f"{fmt_level(pair.fill.price)}\n"
+        f"Сделка {side} {fmt_datetime(deal.entry_time)} → {till}: {points} пунктов, "
+        f"{money}. Выход: {reason}"
+    )
+
+
+def _plan_path(deal: Deal, by_order: Mapping[str, Pair], timeframe: Timeframe) -> TradePath:
+    """Линия сделки от метки входа до метки выхода, цветом результата после комиссии.
+
+    Цвет — то, чего нет у пунктира живого прогноза: там результат показывает
+    линия исполнения, здесь её нет. Конец без решения движка — закрытие
+    на стыке (0061 §6, `_seam_deal`) —
+    ставится по исполнению модели: иначе последняя сделка старого контракта
+    осталась бы входом без выхода.
+    """
+
+    def end(order_id: str, moment: datetime, price: float) -> tuple[datetime, float]:
+        pair = by_order.get(order_id)
+        if pair is None or pair.plan is None:
+            return convert.bar_open(moment, timeframe), price
+        return convert.chart_time(pair.plan.decided_at, timeframe), pair.plan.price
+
+    entry_time, entry_price = end(deal.entry_order_id, deal.entry_time, deal.entry_price)
+    exit_time, exit_price = end(deal.exit_order_id, deal.exit_time, deal.exit_price)
+    return TradePath(
+        entry_time=entry_time, entry_price=entry_price,
+        exit_time=exit_time, exit_price=exit_price,
+        side=ChartSide(deal.side.value), layer=Layer.PLAN,
+        profitable=(deal.net if deal.net is not None else deal.gross) > 0,
     )
 
 

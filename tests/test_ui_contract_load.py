@@ -50,6 +50,8 @@ from market import (
 from market import (
     Candle as MarketCandle,
 )
+from market.account_trades import AccountTrade
+from market.commands import CommandSide
 from market.journal import redact
 from ui.models import (
     BacktestOptions,
@@ -61,6 +63,7 @@ from ui.models import (
     DecisionRow,
     HistoryLoadOutcome,
     HistoryLoadRequest,
+    Layer,
     Settings,
     TradeRow,
 )
@@ -740,6 +743,51 @@ def test_the_main_window_run_does_not_trade_on_the_warmup_day(loop, tmp_path) ->
     assert warm not in days, f"сделка в день прогрева {warm}: {days}"
 
 
+def test_without_a_connection_the_saved_account_trades_show_on_the_stitched_chart(
+    loop, tmp_path
+) -> None:
+    """Сохранённые заявки счёта видны без связи — в таблице и на графике склейки.
+
+    Сломается (прогон по склейке снова сбросит сделки счёта, как до 26.12.2026) →
+    после запуска без связи с брокером в «Сделках» и на графике ни одной
+    сохранённой заявки, хотя в базе они есть: владелец видит пустой «Счёт»
+    и решает, что сделок не было.
+    """
+    database = tmp_path / "base.sqlite3"
+    _seed_mxu6(database, (9, 8, 7))
+    bought = datetime.combine(TODAY - timedelta(days=ROLL_BACK - 1), time(10, 30), MSK)
+    with CandleStore(database) as store:
+        store.record_account_trades([
+            AccountTrade(
+                trade_num=1, order_num=7, ticker="MXZ6", side=CommandSide.BUY, volume=2,
+                price=500.0, at=bought, account="SAVED-ACCOUNT",
+            ),
+            AccountTrade(
+                trade_num=2, order_num=8, ticker="MXZ6", side=CommandSide.SELL, volume=2,
+                price=510.0, at=bought + timedelta(minutes=30), account="SAVED-ACCOUNT",
+            ),
+        ])
+    chain = Chain(TODAY)
+
+    async def work(port: HistoryPort, heard: Heard) -> None:
+        port.load_history(HistoryLoadRequest(symbol="MXZ6"))
+        await _settle(heard)
+        heard.trades.clear()
+        heard.charts.clear()
+        port.refresh("проверка")
+        await port.wait()
+
+    _, heard = _run(loop, database, chain, work, instrument="MXZ6")
+
+    assert heard.trades and heard.charts, "таблица или график не пришли"
+    orders = [row for row in heard.trades[-1] if row.from_account]
+    assert [(row.entry_time, row.side_text) for row in orders] == [
+        (bought, "Покупка"), (bought + timedelta(minutes=30), "Продажа"),
+    ], heard.trades[-1]
+    marks = [mark for mark in heard.charts[-1].markers if mark.layer is Layer.ACCOUNT]
+    assert len(marks) == 2, heard.charts[-1].markers
+
+
 def test_the_tester_runs_a_period_across_the_seam(loop, tmp_path) -> None:
     """Тестер гонит период, а не тикер: MXU6, стык, MXZ6 — и строка стыка.
 
@@ -1383,3 +1431,70 @@ def test_a_check_the_exchange_refused_is_said_and_the_load_is_not_clean(
     assert "Пропуски в базе не проверены" in outcome.trouble, outcome.trouble
     with CandleStore(database) as store:
         assert date(2026, 9, 16) in store.trading_days("MXU6"), "минуты пропали вместе со сверкой"
+
+
+def test_with_the_stream_on_the_old_contract_gets_the_forecast_of_the_stitched_run(
+    loop, tmp_path
+) -> None:
+    """Поток включён — на отрезке MXU6 метки «Прогноза» прогона по склейке, живой ход цел.
+
+    Просьба владельца счёта 25.12.2026. Сломается → при включённом потоке
+    на старом контракте одни свечи, и сравнить расчёт с реальными сделками
+    старого контракта не с чем. Метки до рубежа — только слой «Прогноз»:
+    исполнений робота на старом контракте не было (0049 §3). Сломается
+    фигура → на старом контракте снова кружки, по графику не понять, лонг
+    или шорт, вход или выход. Сломается цвет пунктира → не видно, в плюс
+    сделка или в минус. Сломается подсказка → не узнать исполнения и итога
+    в рублях. Сломается
+    граница «только показ» → расчёт склейки попал в живой ход: в таблице
+    сделок живого хода появляются сделки MXU6 до рубежа. С 26.12.2026 они
+    в таблице есть по праву — строками «Прогноз · MXU6» вне итога (галочка
+    «Прогноз»); сломается пометка → расчёт старого контракта ляжет в итог
+    живого хода.
+    """
+    from ui.models import Layer
+
+    database = tmp_path / "base.sqlite3"
+    _seed_mxu6(database, (9, 8, 7), wave=30.0)
+    chain = Chain(TODAY, wave=30.0)
+
+    async def work(port: HistoryPort, heard: Heard) -> None:
+        port.load_history(HistoryLoadRequest(symbol="MXZ6"))
+        await _settle(heard)
+        port.attach_stream(lambda on: None)  # подключение «удалось»
+        port.stream(True)
+        await port.wait()
+        heard.charts.clear()
+        heard.trades.clear()
+        port.refresh("закрылся бар")
+        await port.wait()
+
+    _, heard = _run(loop, database, chain, work, instrument="MXZ6")
+
+    border = datetime.combine(TODAY - timedelta(days=ROLL_BACK), time(0), MSK)
+    chart = [one for one in heard.charts if one.candles][-1]
+    assert [(seam.previous, seam.symbol) for seam in chart.seams] == [("MXU6", "MXZ6")]
+    old = [marker for marker in chart.markers if marker.time < border]
+    assert old, "на отрезке MXU6 при включённом потоке нет ни одной метки расчёта"
+    assert {marker.layer for marker in old} == {Layer.PLAN}, old
+    # Исполнения рядом на старом контракте нет: окружность не скажет стороны.
+    assert all(marker.shaped for marker in old), "на старом контракте снова кружки без стороны"
+    assert all(
+        ("лонг" in marker.tooltip or "шорт" in marker.tooltip) and "₽" in marker.tooltip
+        for marker in old
+    ), [marker.tooltip for marker in old]
+    lines = [path for path in chart.paths if path.entry_time < border]
+    assert lines and all(path.profitable is not None for path in lines), (
+        "пунктир сделок старого контракта без цвета результата"
+    )
+    assert [point for point in chart.average if point.time < border], "средней MXU6 нет"
+    rows = heard.trades[-1] if heard.trades else ()
+    own = [row for row in rows if not row.forecast]
+    assert own, "сделок живого хода нет вовсе — проверка «расчёт не в живом ходе» пуста"
+    assert all(row.entry_time >= border for row in own), (
+        "расчёт прежних контрактов попал в сделки живого хода"
+    )
+    earlier = [row for row in rows if row.entry_time < border]
+    assert earlier and all(
+        row.forecast and row.outside_total and row.symbol == "MXU6" for row in earlier
+    ), "расчёт старого контракта не стоит строками «Прогноз · MXU6» вне итога"

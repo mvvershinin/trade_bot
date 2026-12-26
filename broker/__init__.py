@@ -15,9 +15,12 @@
 читающие, ответ живёт в памяти, а «брокер не ответил» означает «не знаем»,
 а не «биржа закрыта».
 
-**Чего здесь нет:** подачи, изменения и снятия заявок. Это этап 2. Метод
-`BrokerSession.read` отказывается обращаться к торговым адресам вовсе.
-Потока котировок реального времени тоже нет — это задача Э1-5.
+**Заявки (Э4, шаг 1, 27.10.2026):** подача и снятие — `BrokerSession.create_order`
+и `cancel_order`, статус и списки — `order_status`, `search_orders`,
+`search_trades`, типы и разбор — `broker/orders.py`. Фасадом **не выставлены**
+нарочно: их берёт прямым импортом боевой исполнитель в `app/`, и пока его нет,
+ничто в продукте их не вызывает. `BrokerSession.read` к пишущим адресам
+не обращается вовсе. Изменения заявки нет (план Э4 §2.8).
 
 Плюс два ответа на вопросы, из-за которых торговля вставала на ровном месте
 (05.09.2026): **ГО под контракт до первого входа** — у брокера такого поля нет
@@ -62,7 +65,6 @@ from broker.errors import (
     ServerFailure,
     Throttled,
     Timeout,
-    TokenExpired,
     TokenFileError,
     TokenRefused,
     UnexpectedAnswer,
@@ -101,12 +103,8 @@ from broker.throttle import Throttle
 from broker.token_store import StoredToken, TokenStore
 from broker.tokens import (
     ACCESS_LIFETIME,
-    REFRESH_LIFETIME,
-    WARN_BEFORE,
     AccessToken,
-    NoticeLevel,
     RefreshToken,
-    TokenNotice,
     TokenScope,
 )
 
@@ -142,8 +140,6 @@ __all__ = [
     "FOREIGN_LOGGERS",
     "LOGGER_NAME",
     "MASK",
-    "REFRESH_LIFETIME",
-    "WARN_BEFORE",
     "Account",
     "AccountSnapshot",
     "AccessToken",
@@ -166,7 +162,6 @@ __all__ = [
     "Money",
     "NoConnection",
     "NotFound",
-    "NoticeLevel",
     "Outage",
     "OutcomeUnknown",
     "Position",
@@ -181,9 +176,7 @@ __all__ = [
     "Throttle",
     "Throttled",
     "Timeout",
-    "TokenExpired",
     "TokenFileError",
-    "TokenNotice",
     "TokenRefused",
     "TokenScope",
     "TokenStore",
