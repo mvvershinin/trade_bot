@@ -502,7 +502,7 @@ def test_text_on_picks_the_readable_ink_not_the_habitual_one() -> None:
     from ui.theme import DARK, INK, LIGHT, text_on
 
     assert text_on(DARK.warning) == INK, "белым по светлому оранжевому — 1,73:1"
-    assert text_on(DARK.danger) == INK, "белым по #ef5350 — 3,49:1 против 5,31:1"
+    assert text_on(DARK.danger) == INK, "белым по #ff4f60 — 3,21:1 против 5,76:1"
     assert text_on(DARK.level_take) == INK, "белым по #66bb6a — 2,36:1"
     assert text_on(DARK.level_trailing) == INK, "белым по #4dd0e1 — 1,84:1"
     assert text_on(LIGHT.danger) == "#ffffff", "тёмным по #c62828 — 3,29:1"
@@ -531,22 +531,26 @@ def test_the_live_badge_reads_at_least_as_well_as_the_simulation_one(window) -> 
     белым по `danger` безусловно: в тёмной теме это 3,49:1, тогда как
     «СИМУЛЯЦИЯ» идёт по `badge_quiet` (до 05.10.2026 — `text_dim`)
     и даёт 7,06:1. Безопасное состояние читалось лучше опасного.
+
+    С палитры 25.12.2026 (решение 0075 п. 7) отметка боя залита тревожным
+    `alarm`, а не `danger`: лососевая заливка совпала бы с коралловым
+    акцентом окна, и боевой режим выглядел бы кнопкой.
     """
     from ui.theme import DARK, LIGHT, contrast, text_on
 
     for theme in (LIGHT, DARK):
-        live = contrast(text_on(theme.danger), theme.danger)
-        simulated = contrast(theme.background, theme.badge_quiet)
+        live = contrast(text_on(theme.alarm), theme.alarm)
+        simulated = contrast(text_on(theme.badge_quiet), theme.badge_quiet)
         assert live >= 4.5, f"отметка боевого режима нечитаема: {live:.2f}"
         assert live >= simulated * 0.75, (
             f"боевой режим читается заметно хуже симуляции: {live:.2f} против "
             f"{simulated:.2f}"
         )
 
-    # ⚠️ Проверка идёт в **тёмной** теме, и это не придирка: в светлой белая
-    # надпись на `#c62828` как раз верна (5,62:1), и захардкоженный белый
-    # прошёл бы незамеченным. Разница видна только там, где верный ответ
-    # не белый.
+    # ⚠️ Проверка идёт в **тёмной** теме, и это не придирка: в светлой
+    # `alarm` и `danger` — один цвет `#c62828`, и заливка цветом убытка
+    # вместо тревожного прошла бы незамеченной. Разница видна только там,
+    # где они разные.
     from PySide6.QtGui import QColor, QPalette
 
     original = QPalette(qapp_of(window).palette())
@@ -559,10 +563,13 @@ def test_the_live_badge_reads_at_least_as_well_as_the_simulation_one(window) -> 
 
         window.apply_state(synthetic.state(simulation=False))
         sheet = window.status_panel.regime.styleSheet()
-        assert f"color: {text_on(DARK.danger)}" in sheet, (
+        assert f"background: {DARK.alarm}" in sheet, (
+            f"боевой режим залит не тревожным цветом — рядом с коралловыми "
+            f"кнопками он читается как ещё одна кнопка: {sheet!r}"
+        )
+        assert f"color: {text_on(DARK.alarm)}" in sheet, (
             f"цвет надписи не считается по заливке: {sheet!r}"
         )
-        assert "#ffffff" not in sheet, f"в тёмной теме отметка снова белая: {sheet!r}"
     finally:
         qapp_of(window).setPalette(original)
         qapp_of(window).processEvents()
@@ -585,9 +592,9 @@ def test_theme_change_repaints_what_is_already_on_screen(window, qapp) -> None:
 
     from ui.theme import DARK, LIGHT
 
-    window.apply_state(synthetic.state(token_days_left=6))
+    window.port.token_changed.emit("Брокер не принял токен: токен не действует.", True)
     assert window.token_banner.isVisibleTo(window)
-    assert LIGHT.warning in window.token_banner.styleSheet()
+    assert LIGHT.alarm in window.token_banner.styleSheet()
 
     original = QPalette(qapp.palette())
     try:
@@ -597,7 +604,7 @@ def test_theme_change_repaints_what_is_already_on_screen(window, qapp) -> None:
         qapp.processEvents()
 
         assert window.theme.dark, "смена темы не перехвачена"
-        assert DARK.warning in window.token_banner.styleSheet(), (
+        assert DARK.alarm in window.token_banner.styleSheet(), (
             "плашка осталась в цветах прежней темы"
         )
     finally:
@@ -613,12 +620,32 @@ def test_read_only_token_blocks_start_with_explanation(window) -> None:
     assert "только на чтение" in window.start_action.toolTip()
 
 
-def test_expiring_token_is_shouted_not_whispered(window) -> None:
-    window.apply_state(synthetic.state(token_days_left=6))
-    assert window.token_banner.isVisibleTo(window)
-    assert "6" in window.token_banner.text()
-    window.apply_state(synthetic.state(token_days_left=40))
-    assert not window.token_banner.isVisibleTo(window)
+def test_a_refused_token_is_shouted_not_whispered(window) -> None:
+    """Отказ брокера по токену — красной плашкой над графиком, текстом порта как есть.
+
+    Стережёт проводку `token_changed` → `show_token_notice` (B-120): до неё
+    отказ брокера жил строкой журнала, и робот заказчика стоял молча. Снимок
+    состояния плашку не смывает, пустой текст — снимает.
+    """
+    from ui.theme import LIGHT
+
+    refused = "Брокер не принял токен: токен не действует — срок истёк или токен отозван."
+    window.port.token_changed.emit(refused, True)
+    assert window.token_banner.isVisibleTo(window), "отказ брокера не показан"
+    assert window.token_banner.text() == refused, "окно переписало текст порта"
+    assert LIGHT.danger in window.token_banner.styleSheet(), "отказ брокера не красный"
+
+    window.apply_state(synthetic.state())
+    assert window.token_banner.isVisibleTo(window), "снимок состояния снял плашку"
+
+    # Близкий конец срока по ответу брокера (B-121) — жёлтая, текстом порта как есть.
+    soon = "Срок токена брокера кончится через 7 дн. (17.12.2026 по МСК)."
+    window.port.token_changed.emit(soon, False)
+    assert window.token_banner.text() == soon
+    assert LIGHT.warning in window.token_banner.styleSheet(), "предупреждение о сроке не жёлтое"
+
+    window.port.token_changed.emit("", False)
+    assert not window.token_banner.isVisibleTo(window), "пустой текст плашку не снял"
 
 
 def test_live_mode_is_marked_red(window) -> None:
@@ -1056,7 +1083,10 @@ def _menu_titles(window) -> list[str]:
 #: Меню окна по названию. Через поля окна, а не через `action.menu()`:
 #: обёртка Python у меню, взятого из строки меню, умирает вместе с прежним
 #: окном и на заново занятом адресе даёт «Internal C++ object already deleted».
-_MENUS = {"Программа": "program_menu", "Настройки": "settings_menu", "Справка": "help_menu"}
+_MENUS = {
+    "Программа": "program_menu", "Настройки": "settings_menu",
+    "Вид": "view_menu", "Справка": "help_menu",
+}
 
 
 def _items(window, title: str) -> list[str]:
@@ -1071,7 +1101,7 @@ def test_the_menu_bar_has_a_settings_menu_of_its_own(window) -> None:
     и там по пунктам уже». Складывать настроечные окна вперемешку с выходом
     и выгрузкой значит их прятать.
     """
-    assert _menu_titles(window) == ["Программа", "Настройки", "Справка"]
+    assert _menu_titles(window) == ["Программа", "Настройки", "Вид", "Справка"]
 
 
 def test_every_settings_menu_item_ends_with_an_ellipsis(window) -> None:
@@ -1086,7 +1116,7 @@ def test_every_settings_menu_item_ends_with_an_ellipsis(window) -> None:
     """
     items = _items(window, "Настройки")
     assert items[:3] == [
-        "Параметры робота…", "Календарь нерабочих дней…", "Шаблоны настроек…",
+        "Параметры робота…", "Торговые дни и доп. время…", "Шаблоны настроек…",
     ]
     assert all(item.endswith("…") for item in items), (
         f"пункт меню «Настройки» без многоточия обещает действие, а не окно: {items}"

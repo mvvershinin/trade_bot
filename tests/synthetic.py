@@ -14,6 +14,7 @@ from __future__ import annotations
 import random
 from dataclasses import replace
 from datetime import datetime, timedelta
+from typing import Any, cast
 
 from ui.formatting import MSK
 from ui.models import (
@@ -212,6 +213,6 @@ def state(**changes: object) -> RobotState:
         day_commission_rub=84.0,
         day_trades=3,
         token_read_only=False,
-        token_days_left=6,
     )
-    return replace(base, **changes) if changes else base
+    # Поля снимка разных типов: проверку типов отдельных полей делает вызывающий.
+    return replace(base, **cast("dict[str, Any]", changes)) if changes else base

@@ -60,32 +60,15 @@ def _load_demo_data():
 
 
 def _use_dark_palette(application) -> None:
-    """Тёмная палитра для машины со светлой системной темой.
+    """Тёмная палитра программы — та же, что у `app/main.py`, а не своя копия.
 
-    Своей темы у программы нет: окно берёт системную (`ui/theme.py` только
-    читает палитру). Здесь палитра подменяется, чтобы посмотреть тёмный вид
-    там, где система светлая.
+    Своя копия здесь была и разъехалась: после смены палитры (решение 0075
+    п. 7) показ остался бы в прежних цветах, и снимок врал бы про программу.
     """
-    from PySide6.QtGui import QColor, QPalette  # noqa: PLC0415 — как в app/main.py:
+    from app.main import _use_dark_palette as dress  # noqa: PLC0415 — как в app/main.py:
     # Qt поднимается после QT_QPA_PLATFORM, а не при разборе ключей
 
-    palette = QPalette()
-    ink, paper, panel = QColor("#e8e6e1"), QColor("#141317"), QColor("#1b1a20")
-    for role in (QPalette.ColorRole.Window, QPalette.ColorRole.Base):
-        palette.setColor(role, paper)
-    palette.setColor(QPalette.ColorRole.AlternateBase, panel)
-    palette.setColor(QPalette.ColorRole.Button, panel)
-    for role in (
-        QPalette.ColorRole.WindowText, QPalette.ColorRole.Text,
-        QPalette.ColorRole.ButtonText, QPalette.ColorRole.ToolTipText,
-    ):
-        palette.setColor(role, ink)
-    palette.setColor(QPalette.ColorRole.ToolTipBase, panel)
-    palette.setColor(QPalette.ColorRole.Mid, QColor("#8a8590"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#d9a441"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, paper)
-    application.setStyle("Fusion")
-    application.setPalette(palette)
+    dress(application)
 
 
 def main(argv: list[str] | None = None) -> int:

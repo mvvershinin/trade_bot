@@ -57,6 +57,7 @@ import re
 from typing import Any, Callable, Final, Mapping
 
 from broker.redaction import quotable, scrub
+from broker.tokens import RENEW_HINT
 
 #: Сколько символов описания отказа (`error_description`) цитируется дословно.
 MAX_DESCRIPTION: Final[int] = 300
@@ -75,8 +76,12 @@ def body_details(body: str) -> str:
     поперёк значения оставила бы половину токена, которую ни один образец
     `redaction` уже не узнает, — а требование ТЗ §4.1 говорит «ни целиком,
     ни частично».
+
+    Через `quotable`, а не один `scrub` (13.11.2026): `scrub` узнаёт токен только
+    целиком, а тело с 13.11 пишется в WARNING — кусок токена в нём (эхо
+    `Invalid refresh token …`) снимает тело целиком, как и описание.
     """
-    return scrub(body)[:MAX_DETAILS]
+    return quotable(body, MAX_DETAILS)
 
 
 class BrokerError(Exception):
@@ -226,26 +231,16 @@ class OutcomeUnknown(BrokerError):
 
 
 class AuthFailed(BrokerError):
-    """401: брокер не принял токен."""
+    """401/403: брокер не принял токен.
+
+    Что делать — `RENEW_HINT`: токен читается из файла, поля для него в окне нет.
+    """
 
     def __init__(self, technical: str = "") -> None:
         super().__init__(
-            "Брокер не принял токен. Так бывает, если срок токена кончился, "
-            "если токен удалён в личном кабинете или если при вставке в него "
-            "попал лишний пробел. Выпустите новый токен в личном кабинете БКС "
-            "и вставьте его в настройках.",
-            technical,
-        )
-
-
-class TokenExpired(BrokerError):
-    """Срок токена личного кабинета (90 дней) вышел — по нашему счёту."""
-
-    def __init__(self, technical: str = "") -> None:
-        super().__init__(
-            "Срок токена брокера истёк. Робот торговать не может: брокер "
-            "не примет ни один запрос. Выпустите новый токен в личном кабинете "
-            "БКС (Профиль → счёт → «Токены API») и вставьте его в настройках.",
+            "Брокер не принял токен. Так бывает, если срок токена кончился, если "
+            "токен удалён в личном кабинете или если при вставке в него попал лишний "
+            f"пробел. {RENEW_HINT}",
             technical,
         )
 
@@ -328,10 +323,13 @@ class TokenRefused(AuthFailed):
         words = refusal_words(description).rstrip(".")
         reason = f": {words}" if words else ""
         # Мимо `AuthFailed.__init__`: у того текст постоянный.
+        # Слова брокера — дословно рядом с переводом: по ним разбирают отказ,
+        # а перевод узнанного описания мог и ошибиться (`KEYCLOAK_WORDS`).
+        said = description.strip().rstrip(".")
+        quoted = f" (ответ брокера: «{said}»)" if said and said != words.strip() else ""
         BrokerError.__init__(
             self,
-            f"Брокер не принял токен{reason}. Проверьте токен в кабинете БКС; "
-            "если он действующий — сообщите нам строку из технического лога.",
+            f"Брокер не принял токен{reason}{quoted}. {RENEW_HINT}",
             technical,
         )
 

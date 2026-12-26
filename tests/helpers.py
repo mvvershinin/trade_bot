@@ -53,6 +53,12 @@ class RecordingPort(TerminalPort):
     def show_recent(self) -> None:
         self.calls.append(("show_recent", None))
 
+    def start_from_zero(self) -> None:
+        self.calls.append(("start_from_zero", None))
+
+    def confirm_adoption(self) -> None:
+        self.calls.append(("confirm_adoption", None))
+
 
 def settle_qt(qapp) -> None:
     """Догасить очередь Qt, **включая отложенные удаления**.

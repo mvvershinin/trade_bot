@@ -553,6 +553,9 @@ class Reporter(Protocol):
     def refresh(self, why: str = "") -> None:  # pragma: no cover - подпись
         """Пересчитать прогон и перерисовать график целиком."""
 
+    def backfilled(self, symbol: str) -> None:  # pragma: no cover - подпись
+        """Заход догрузки кончился — успехом или отказом: ход можно собирать (B-116)."""
+
     def halt(self, event: str, reason: str) -> None:  # pragma: no cover - подпись
         """Остановить робота: событие и причина человеческим языком.
 
@@ -830,6 +833,10 @@ class Backfiller:
                 "следующем подключении. Подробность — в выводе программы.",
                 DecisionLevel.WARNING,
             )
+        # Отчёт — после любого исхода, кроме снятия (смена инструмента, выход):
+        # первый ход подключения ждёт его, чтобы прогрев лёг на догруженный
+        # ряд (B-116, `HistoryPort.backfilled`). Причину отказа заход уже сказал.
+        self._say.backfilled(self._ticker)
 
     async def run(self, boundary: datetime) -> LoadReport:
         """Один заход догрузки. Отдаёт отчёт — тот же, что уходит в журнал.
@@ -856,8 +863,11 @@ class Backfiller:
         edge = min(floor_to_minute(boundary), floor_to_minute(now))
         window = edge - self.max_span
         known = await self._worker.minutes(self._ticker, window, edge)
+        # Отметки дней — опора, когда своих минут в окне нет (B-116):
+        # праздники, подтверждённые биржей при запуске, — не потеря истории.
         proposal = plan(
-            [candle.time for candle in known], boundary=edge, max_span=self.max_span
+            [candle.time for candle in known], boundary=edge, max_span=self.max_span,
+            settled=await self._worker.settled_days(self._ticker),
         )
         report = LoadReport(
             symbol=self._ticker,
@@ -999,8 +1009,10 @@ class Backfiller:
             return
         self._tell(
             "Догрузка пропущенного",
-            f"Догрузка не запускалась: {refusal}. Загрузить историю с биржи "
-            "можно отдельно — она бесплатна и не требует токена.",
+            f"Догрузка не запускалась: {refusal}. Догрузить с биржи: перезапуск "
+            "программы после начала торгов (квартальный фьючерс догружается "
+            "при запуске сам) или кнопка «Загрузить историю» — бесплатно "
+            "и без токена.",
             DecisionLevel.WARNING,
         )
         _note(report, refusal)

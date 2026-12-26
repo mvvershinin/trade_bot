@@ -22,11 +22,15 @@ from engine import (
     MSK,
     DayMarks,
     DayRule,
+    ExtraWindow,
+    SkippedWindow,
     TradingWindow,
+    WorkingHours,
     day_verdict,
     in_moscow,
     is_trading_day,
     minutes_of_day,
+    verdict_of_day,
 )
 
 UTC = timezone.utc
@@ -342,15 +346,52 @@ def test_the_order_of_the_day_rules_is_the_one_from_the_document() -> None:
 
     assert [rule for rule, _, _ in _DAY_RULES] == [
         DayRule.EXCHANGE_CLOSED,
+        DayRule.EXTRA_ONCE,
         DayRule.OWNER_OFF,
+        DayRule.ALL_SKIPPED,
         DayRule.OWNER_ON,
         DayRule.EXCHANGE_OPEN,
         DayRule.WEEKEND,
         DayRule.ORDINARY,
     ]
     assert [trading for _, trading, _ in _DAY_RULES] == [
-        False, False, True, True, False, True
+        False, True, False, False, True, True, False, True
     ]
+
+
+
+def test_a_date_with_all_time_removed_is_not_a_trading_day() -> None:
+    """Убрано всё время даты — день не торговый, даже помеченный «торгуем».
+
+    Сломается правило → день без единого окна считается торговым: журнал
+    пишет «вне окна» вместо причины, а позиция накануне не закрывается
+    перед днём, в котором робот её закрыть не сможет. Разовое время этой
+    даты день снова делает торговым — оно не убирается, а удаляется.
+    """
+    friday = date(2026, 6, 19)
+    planned = TradingWindow(time(10, 5), time(11, 0))
+    evening = ExtraWindow(time(18, 0), time(19, 0))
+    gone = (SkippedWindow(friday, time(10, 5), time(11, 0)),
+            SkippedWindow(friday, time(18, 0), time(19, 0)))
+    marked = DayMarks.of({friday: True})
+
+    bare = verdict_of_day(
+        friday, trade_in_weekend=False, calendar=marked,
+        hours=WorkingHours(planned, (evening,), gone),
+    )
+    assert (bare.trading, bare.rule) == (False, DayRule.ALL_SKIPPED), bare
+    assert "всё время убрано" in bare.why
+
+    half = verdict_of_day(
+        friday, trade_in_weekend=False, hours=WorkingHours(planned, (evening,), gone[:1]),
+    )
+    assert half.trading, half
+
+    once = ExtraWindow(time(14, 0), time(15, 0), friday)
+    kept = verdict_of_day(
+        friday, trade_in_weekend=False, hours=WorkingHours(planned, (evening, once), gone),
+    )
+    assert (kept.trading, kept.rule) == (True, DayRule.EXTRA_ONCE), kept
 
 
 def test_a_moment_of_time_is_not_a_day() -> None:

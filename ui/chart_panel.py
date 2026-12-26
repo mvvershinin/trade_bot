@@ -11,12 +11,21 @@
 
 Три решения, принятые здесь и названные вслух
 ---------------------------------------------
-1. **Легенда раскрыта по умолчанию.** Владелец счёта сейчас не может прочитать
-   собственный график («это максимально запутано и непонятно мне», 05.09.2026);
-   легенда, спрятанная за кнопкой, — это легенда, которую он не найдёт.
-   Она сворачивается кнопкой и место графику возвращает, но первым делом
-   человек видит объяснение, а не догадывается.
-2. **Оба слоя меток включены, ни одна метка с графика не убрана.** Было
+1. **Легенду панель строит, но не показывает.** До 25.12.2026 легенда была
+   раскрыта над свечами по умолчанию и отъедала у графика высоту. Владелец
+   счёта 25.12.2026: кнопка «Что на графике» — в общей верхней панели, рядом
+   с «СИМУЛЯЦИЯ», одна на все инструменты, легенда — в плавающем окне,
+   которое двигается и закрывается, как окно графика. Окно держит область
+   окон (`ui.instrument_desk.LegendWindow`); панель держит саму легенду
+   (`legend`) в согласии с галочками слоёв, темой и происхождением «факта».
+2. **Четыре галочки «Слоёв меток» — четыре источника сделок** (`TradeSource`,
+   владелец счёта 26.12.2026): «Прогноз», «Симуляция», «Счёт», «Робот».
+   Каждая управляет сразу метками графика, строками «Сделок», блоком
+   разбора участка и строкой под таблицей — одним значением `SourceFilter`
+   (`sources_changed`). «Счёт» и «Робот» вместе не включаются: сделки робота
+   есть в обоих. Вне боя по умолчанию — прогноз, симуляция и счёт.
+   В бою «Прогноз» снят по умолчанию (решение 0070, `set_combat`): там на
+   графике — сделки брокера, и полые метки модели читались как заявки. Было
    предложено гасить «Прогноз» по умолчанию — шесть видов меток сразу и есть
    причина жалобы, — и владелец счёта это отклонил прямо: «точки, где сделки,
    с графика не убирай, оставь, но сделай понятней» (05.09.2026). Значит
@@ -44,7 +53,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -62,11 +71,17 @@ from PySide6.QtWidgets import (
 from ui.chart import create_surface
 from ui.chart.glyphs import GlyphStyle, draw_area_sample, draw_line_sample
 from ui.chart.protocol import ChartSurface
-from ui.fit_scroll import FitScrollArea
+from ui.export import (
+    ACCOUNT_TITLE,
+    SPAN_FIELDS,
+    SpanTotals,
+    account_totals,
+    span_totals,
+)
 from ui.formatting import (
     EMPTY,
     PRICE_FIELDS,
-    SUMMARY_FIELDS,
+    fmt_date,
     fmt_datetime,
     fmt_level,
     fmt_money,
@@ -78,6 +93,7 @@ from ui.formatting import (
     to_msk,
 )
 from ui.legend import (
+    SOURCE_HINTS,
     LegendItem,
     LineSample,
     MarkerSample,
@@ -95,8 +111,10 @@ from ui.models import (
     Marker,
     PriceLevel,
     Shade,
+    SourceFilter,
     TradePath,
     TradeRow,
+    TradeSource,
 )
 from ui.theme import Theme
 from ui.theme import current as current_theme
@@ -124,14 +142,17 @@ LAST_CANDLE_NOTE = "последняя свеча"
 
 #: Значок легенды в логических пикселях. Высоты хватает самой крупной метке —
 #: кругу «сделка вне расчёта» радиусом `MARKER_SIZE + 3`, то есть 18 точкам
-#: с запасом на обводку. Больше делать нельзя: легенда стоит над графиком
-#: и каждая её точка по высоте отнята у свечей.
+#: с запасом на обводку.
 SWATCH_WIDTH = 26
 SWATCH_HEIGHT = 20
 
-#: Сколько строк легенды в ряду. Три — чтобы объяснение помещалось в одну-две
-#: строки на окне обычной ширины и легенда не съедала высоту графика.
-LEGEND_COLUMNS = 3
+#: Сколько строк легенды в ряду. Одна: легенда живёт в плавающем окне
+#: (25.12.2026), и узкий столбец в углу закрывает меньше свечей, чем
+#: широкая полоса в несколько колонок.
+LEGEND_COLUMNS = 1
+#: Ширина объяснения в средних знаках шрифта: длинные строки таблицы
+#: `ui/legend.py` — около 60 знаков, они переносятся не больше чем на две строки.
+LEGEND_TEXT_CHARS = 60
 
 #: Потолок размеров окна разбора. Дальше содержимое прокручивается: сделок
 #: в выделенном отрезке может оказаться много, а окно, вылезшее за экран,
@@ -389,10 +410,14 @@ class LegendPanel(QWidget):
     её и раскладывает по трём колонкам; строка, забытая в таблице, не появится
     ни здесь, ни где-либо ещё, и это ловит проверка полноты.
 
-    Строки слоя «Прогноз» показываются, только когда слой включён: легенда
-    объясняет то, что **может появиться** на экране, а не всё, что бывает
-    на свете.
+    Строки каждого источника показываются, только когда включена его
+    галочка: легенда объясняет то, что **может появиться** на экране,
+    а не всё, что бывает на свете.
     """
+
+    #: Легенду собрали заново — число строк могло смениться, и окно,
+    #: в котором она лежит, подгоняет высоту.
+    rebuilt = Signal()
 
     def __init__(
         self, surface: ChartSurface, theme: Theme, parent: QWidget | None = None
@@ -400,7 +425,8 @@ class LegendPanel(QWidget):
         super().__init__(parent)
         self._surface = surface
         self._theme = theme
-        self._plan = False
+        #: Что включено галочками «Слоёв меток» — по нему отбираются строки.
+        self._shown = SourceFilter.default()
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(10, 2, 10, 4)
         self._grid.setHorizontalSpacing(14)
@@ -414,11 +440,11 @@ class LegendPanel(QWidget):
         paint_background(self, theme)
         self.rebuild()
 
-    def set_plan_visible(self, visible: bool) -> None:
-        """Слой «Прогноз» включили или выключили — легенда идёт следом."""
-        if visible == self._plan:
+    def set_filter(self, shown: SourceFilter) -> None:
+        """Галочки «Слоёв меток» сменились — легенда идёт следом."""
+        if shown == self._shown:
             return
-        self._plan = visible
+        self._shown = shown
         self.rebuild()
 
     def set_theme(self, theme: Theme) -> None:
@@ -431,14 +457,18 @@ class LegendPanel(QWidget):
 
         Целиком, а не по изменившемуся: строк полтора десятка, а частичное
         обновление оставляет значок прошлой темы рядом с текстом новой.
+        Прежние строки прячутся сразу, а удаляются потом: до удаления они
+        оставались на экране поверх новых, на своих старых местах.
         """
         while self._grid.count():
             taken = self._grid.takeAt(0)
             widget = taken.widget() if taken is not None else None
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
         self.rows = []
-        for number, item in enumerate(legend_items(plan=self._plan)):
+        shown = legend_items(self._shown)
+        for number, item in enumerate(shown):
             row, column = divmod(number, LEGEND_COLUMNS)
             icon = QLabel()
             icon.setPixmap(swatch(item, self._theme, self._surface, self))
@@ -452,7 +482,28 @@ class LegendPanel(QWidget):
             text.setToolTip(item.hint)
             self._grid.addWidget(icon, row, column * 2)
             self._grid.addWidget(text, row, column * 2 + 1)
+            # Сразу, а не очередью Qt: строку, добавленную в показанную
+            # легенду, Qt показывает позже, и до того раскладка её не считает —
+            # окно легенды по `rebuilt` ужалось бы до одной шапки.
+            icon.show()
+            text.show()
             self.rows.append((icon, text))
+        self.rebuilt.emit()
+
+    def preferred_width(self) -> int:
+        """Ширина, при которой объяснение строки — в одну-две строки текста.
+
+        Считается от шрифта, а не числом точек: со шрифтом ×1,2 и на экране
+        150 % те же слова шире.
+        """
+        margins = self._grid.contentsMargins()
+        spacing = self._grid.horizontalSpacing()
+        text = self.fontMetrics().averageCharWidth() * LEGEND_TEXT_CHARS
+        column = SWATCH_WIDTH + spacing + text
+        return (
+            margins.left() + margins.right()
+            + LEGEND_COLUMNS * column + (LEGEND_COLUMNS - 1) * spacing
+        )
 
 
 def trades_in_span(span: ChartSpan, trades: Sequence[TradeRow]) -> list[TradeRow]:
@@ -489,111 +540,31 @@ class SpanFacts:
     """
 
     span: ChartSpan
+    #: Все строки «Сделок» — по блокам их раскладывает `shown`.
     trades: tuple[TradeRow, ...] = ()
     markers: tuple[Marker, ...] = ()
     shades: tuple[Shade, ...] = ()
+    #: Галочки «Слоёв меток»: блок разбора — на каждую включённую.
+    shown: SourceFilter = SourceFilter.default()
 
 
-#: Какие числа итога показывает разбор участка.
-#:
-#: Подмножество общей таблицы (`SUMMARY_FIELDS`) и в её порядке: отбор здесь,
-#: подписи и порядок — там. Профит-фактор, максимальная просадка и число
-#: переворотов сюда не взяты намеренно: их считает прогон по всему периоду,
-#: и на куске в восемь сделок под теми же подписями стояли бы другие числа.
-SPAN_SUMMARY_KEYS = (
-    "trades",
-    "profitable_share",
-    "gross_profit_rub",
-    "commission_rub",
-    "net_profit_rub",
-)
-
-SPAN_FIELDS = tuple(field for field in SUMMARY_FIELDS if field.key in SPAN_SUMMARY_KEYS)
+def source_rows(facts: SpanFacts, source: TradeSource) -> list[TradeRow]:
+    """Строки одного источника, задевшие участок (`trades_in_span`)."""
+    return trades_in_span(facts.span, [row for row in facts.trades if row.source is source])
 
 
-@dataclass(frozen=True, slots=True)
-class SpanTotals:
-    """Итог выделенного участка: сложение чисел, которые уже посчитаны.
+def span_summary(
+    facts: SpanFacts, source: TradeSource = TradeSource.SIMULATION
+) -> SpanTotals | None:
+    """Итог участка по одному источнику или `None`, если складывать нечего.
 
-    Имена полей совпадают с полями `TradesSummary` не случайно. Обе итоговые
-    строки — под журналом сделок и здесь — собираются по одной таблице
-    подписей обращением к полю по имени, поэтому совпадение слов и порядка
-    держится на коде, а не на памяти того, кто правит одно из двух мест.
-
-    `counted` подписью на экран не выходит: это служебное «по скольким
-    сделкам результат вообще известен». Когда оно меньше `trades`, разбор
-    говорит об этом отдельной строкой — итог по половине сделок, показанный
-    как итог по всем, есть ровно то враньё, ради которого окно и открывали.
+    Строка открытой позиции из журнала окна (выхода нет, результат плавающий,
+    `app/port.py::_open_row`) — не сделка: в деньги участка она не идёт
+    (ревью 13.11.2026). У «Отчётов» её нет вовсе (`JournalTabs.closed_trades`).
+    Каждый источник — своим итогом: боевая сделка рядом с симуляцией в итог
+    симуляции не входит, и наоборот (решение 0076).
     """
-
-    trades: int
-    profitable_share: float | None
-    gross_profit_rub: float | None
-    commission_rub: float | None
-    net_profit_rub: float | None
-    counted: int
-
-
-def span_totals(rows: Sequence[TradeRow]) -> SpanTotals:
-    """Сложить готовые числа сделок участка. Ничего не пересчитывать.
-
-    Складываются два столбика, которые уже посчитал прогон: `profit_rub`
-    и `commission_rub`. Ни цены, ни объёма, ни стороны сделки здесь нет —
-    прибыль считает `engine/`, и второй её версии в окне не заводится.
-
-    Валовая получается обратным ходом того самого равенства, которым прогон
-    получил чистую: «чистая = валовая − комиссия» (`DOMAIN.md` §5). Это
-    перестановка слагаемых в уже посчитанном, а не второй расчёт прибыли;
-    совпадение с `backtest.summarise` на одних и тех же сделках стережёт
-    отдельная проверка.
-
-    Три случая с комиссией разведены, потому что означают разное:
-
-    * тариф известен у всех — `profit_rub` у всех чистый, известны все три
-      числа;
-    * тариф не известен ни у одной — `profit_rub` у всех валовый, известна
-      валовая, а чистой нет. `None`, а не ноль: ноль объявил бы участок
-      окупившим комиссию;
-    * тариф известен у части — в одном столбике вперемешку чистые
-      и валовые, складывать нечего. Пусты все три числа, и разбор говорит
-      об этом словами.
-
-    ⚠️ **Доля прибыльных в смешанном случае тоже пуста**, и это не мелочь.
-    Она считалась по тому же смешанному столбику: сделка с валовыми +10 ₽
-    попадала в «прибыльные», хотя комиссия обеих сторон на контракт — 28 ₽,
-    то есть на счёте это убыток. Слово «прибыльная» в двух половинах столбика
-    означает разное, и доля по такой смеси — число ни о чём.
-
-    В однородных случаях доля остаётся: при заданном тарифе она считается
-    по чистым, при незаданном — по валовым, то есть по той же базе, что
-    и показанные рядом деньги.
-    """
-    results: list[float] = []
-    fees: list[float | None] = []
-    for row in rows:
-        if row.profit_rub is None:
-            continue
-        results.append(row.profit_rub)
-        fees.append(row.commission_rub)
-    if not results:
-        return SpanTotals(len(rows), None, None, None, None, 0)
-
-    share = sum(1 for value in results if value > 0) / len(results)
-    total = sum(results)
-    known = [fee for fee in fees if fee is not None]
-    if len(known) == len(fees):
-        commission = sum(known)
-        return SpanTotals(len(rows), share, total + commission, commission, total, len(results))
-    if not known:
-        return SpanTotals(len(rows), share, total, None, None, len(results))
-    # Смешанный случай: ни денег, ни доли — считать не из чего. Разбор
-    # говорит об этом словами (`_summary_notes`).
-    return SpanTotals(len(rows), None, None, None, None, len(results))
-
-
-def span_summary(facts: SpanFacts) -> SpanTotals | None:
-    """Итог участка или `None`, если складывать нечего: сделок здесь нет."""
-    picked = trades_in_span(facts.span, facts.trades)
+    picked = [row for row in source_rows(facts, source) if row.exit_time is not None]
     return span_totals(picked) if picked else None
 
 
@@ -629,8 +600,8 @@ def _summary_notes(facts: SpanFacts, totals: SpanTotals) -> list[str]:
     return notes
 
 
-def _summary_lines(facts: SpanFacts) -> list[str]:
-    """Итог участка одной строкой — до списка сделок, а не под ним.
+def _summary_lines(facts: SpanFacts, source: TradeSource) -> list[str]:
+    """Итог участка по источнику одной строкой — до списка сделок, а не под ним.
 
     Разбор открывают ради ответа «сколько», а не ради чтения восьми абзацев:
     «тут не хватает итоговой цифры — профит или проёб» (владелец счёта,
@@ -644,7 +615,8 @@ def _summary_lines(facts: SpanFacts) -> list[str]:
     «участок вышел в ноль», и в трёх случаях ниже такого утверждения у нас
     нет. Случаи разные и названы по-разному, потому что означают разное:
 
-    * сделок в окно не передавали вовсе — прогона ещё не было;
+    * сделок этого источника в окно не передавали вовсе — прогона ещё не было,
+      робот этого компьютера не торговал;
     * сделки есть, но не в этом участке;
     * сделки есть, а результат по ним прогон не передал.
 
@@ -654,11 +626,11 @@ def _summary_lines(facts: SpanFacts) -> list[str]:
     сделок там нет по построению, и затенение уже говорит об этом своей
     строкой.
     """
-    if not facts.trades:
-        return ["Итог участка: сделок в окно ещё не передавали — складывать нечего."]
-    totals = span_summary(facts)
+    if not any(row.source is source for row in facts.trades):
+        return [f"Итог участка: {_NOTHING_AT_ALL[source]}"]
+    totals = span_summary(facts, source)
     if totals is None:
-        return ["Итог участка: в этом участке сделок нет — складывать нечего."]
+        return [f"Итог участка: в этом участке сделок нет — {_nothing_here(facts, source)}"]
     if not totals.counted:
         return [
             f"Итог участка: сделок здесь {totals.trades}, но результата по ним "
@@ -666,6 +638,36 @@ def _summary_lines(facts: SpanFacts) -> list[str]:
         ]
     line = "Итог участка — " + " · ".join(summary_parts(totals, SPAN_FIELDS))
     return [line, *_summary_notes(facts, totals)]
+
+
+#: Почему у источника нет ни одной строки за весь показанный период.
+_NOTHING_AT_ALL: dict[TradeSource, str] = {
+    TradeSource.SIMULATION: "сделок в окно ещё не передавали — складывать нечего.",
+    TradeSource.ROBOT: (
+        "у робота этого компьютера сделок за показанный период нет. Сделки "
+        "робота с другого компьютера и ручные видны в «Счёте»."
+    ),
+    TradeSource.FORECAST: (
+        "отдельных сделок у прогноза нет: его полые метки — решения той же "
+        "модели, что «Симуляция», а сравнение расчёта с исполнением — в метках ниже."
+    ),
+    TradeSource.ACCOUNT: "",
+}
+
+
+def _nothing_here(facts: SpanFacts, source: TradeSource) -> str:
+    """Почему у источника нет сделок в участке, хотя в периоде они есть."""
+    if source is not TradeSource.ROBOT:
+        return "складывать нечего."
+    moments = sorted(
+        to_msk(row.exit_time or row.entry_time)
+        for row in facts.trades if row.source is source
+    )
+    return (
+        "у робота этого компьютера сделок за участок нет: его сделки в показанном "
+        f"периоде — с {fmt_date(moments[0])} по {fmt_date(moments[-1])}. Сделки "
+        "робота с другого компьютера и ручные видны в «Счёте»."
+    )
 
 
 def _head_lines(facts: SpanFacts) -> list[str]:
@@ -734,26 +736,84 @@ def _quiet_lines(facts: SpanFacts) -> list[str]:
     ]
 
 
-def _trade_section(facts: SpanFacts) -> list[str]:
-    """Сделки участка — со всеми числами, которые пришли из прогона.
+def _trade_section(facts: SpanFacts, source: TradeSource) -> list[str]:
+    """Сделки участка одного источника — со всеми числами, которые пришли готовыми.
 
     Три случая пустоты названы по-разному, и это не педантизм: «сделок
     не передавали вовсе», «сделки есть, но не здесь» и «здесь пропуск данных»
     означают разное, а молчание вместо любого из них читается как «сделок
-    не было».
+    не было». Почему пусто — уже сказано строкой итога над списком.
     """
-    if not facts.trades:
+    if source is TradeSource.SIMULATION and not facts.trades:
         return [
             "Сделок в окно ещё не передавали: разбор появится после прогона "
             "на истории или после первой сделки робота."
         ]
-    picked = trades_in_span(facts.span, facts.trades)
+    picked = source_rows(facts, source)
     if not picked:
-        return ["В этом участке сделок нет."]
+        return []
     lines = [f"Сделок в участке: {len(picked)}"]
     for number, row in enumerate(picked, start=1):
         lines.extend(trade_lines(number, row))
     return lines
+
+
+#: Заголовки блоков разбора — по одному на включённую галочку «Слоёв меток».
+#: Порядок — порядок блоков: что было на бирже — первым (владелец счёта
+#: 26.12.2026: «выделяю участок — на нём 2 сделки от биржи, а ты пишешь,
+#: что нет ничего»).
+BLOCK_TITLES: dict[TradeSource, str] = {
+    TradeSource.ACCOUNT: f"{ACCOUNT_TITLE} — заявки на вашем счёте («Счёт»)",
+    TradeSource.ROBOT: "Робот — сделки этого робота у брокера",
+    TradeSource.SIMULATION: "Симуляция — сделки расчёта, заявок брокеру не было",
+    TradeSource.FORECAST: "Прогноз — что предполагал алгоритм, заявок не было",
+}
+
+
+def _account_block(facts: SpanFacts) -> list[str]:
+    """«Сделки на бирже»: заявки счёта участка по времени заявки, их результат и каждая.
+
+    Результат — сумма результатов заявок, закрывших часть позиции
+    (`ui.export.account_totals`) — то же сложение, что в строке под таблицей.
+    """
+    title = BLOCK_TITLES[TradeSource.ACCOUNT]
+    if not any(row.from_account for row in facts.trades):
+        return [
+            title,
+            "Заявок на счёте за показанный период в программе нет: список сделок "
+            "счёта загружается у брокера, пока есть связь, — когда загружен, "
+            "сказано строкой под таблицей «Сделки».",
+        ]
+    picked = source_rows(facts, TradeSource.ACCOUNT)
+    totals = account_totals(picked)
+    if totals is None:
+        return [title, f"{ACCOUNT_TITLE} за участок: заявок на счёте здесь нет."]
+    lines = [title, f"{ACCOUNT_TITLE} за участок — " + " · ".join(totals.parts())]
+    if totals.guessed:
+        lines.append(
+            "   Позиция до первой загруженной сделки неизвестна — связи с брокером "
+            "с запуска не было; счёт ведётся от нулевой позиции."
+        )
+    for number, row in enumerate(picked, start=1):
+        lines.extend(trade_lines(number, row))
+    return lines
+
+
+def _source_sections(facts: SpanFacts) -> list[str]:
+    """Блок на каждую включённую галочку: заголовок, итог участка, сделки."""
+    lines: list[str] = []
+    for source, title in BLOCK_TITLES.items():
+        if not facts.shown.shows(source):
+            continue
+        if source is TradeSource.ACCOUNT:
+            lines.extend(_account_block(facts))
+            continue
+        lines.append(title)
+        lines.extend(_summary_lines(facts, source))
+        lines.extend(_trade_section(facts, source))
+    return lines or [
+        "Все галочки «Слоёв меток» над графиком сняты — сделок в разборе нет."
+    ]
 
 
 def _marker_section(facts: SpanFacts) -> list[str]:
@@ -785,10 +845,9 @@ def _marker_section(facts: SpanFacts) -> list[str]:
 #: месте, где перечислены все остальные.
 DIGEST_SECTIONS = (
     _head_lines,
-    _summary_lines,
     _hole_lines,
     _quiet_lines,
-    _trade_section,
+    _source_sections,
     _marker_section,
 )
 
@@ -798,14 +857,19 @@ def digest_lines(
     trades: Sequence[TradeRow],
     markers: Sequence[Marker] = (),
     shades: Sequence[Shade] = (),
+    shown: SourceFilter | None = None,
 ) -> list[str]:
     """Разбор выделенного отрезка — готовыми строками для человека.
 
     Ничего не считает. Причина выхода, цены, результат, комиссия и сравнение
     расчёта с фактом приходят готовыми из прогона; здесь они отбираются
-    по времени и раскладываются словами.
+    по времени и раскладываются словами — блоком на каждую включённую
+    галочку «Слоёв меток» (`shown`; `None` — как по умолчанию вне боя).
     """
-    facts = SpanFacts(span, tuple(trades), tuple(markers), tuple(shades))
+    facts = SpanFacts(
+        span, tuple(trades), tuple(markers), tuple(shades),
+        shown=SourceFilter.default() if shown is None else shown,
+    )
     lines: list[str] = []
     for section in DIGEST_SECTIONS:
         lines.extend(section(facts))
@@ -819,6 +883,8 @@ def trade_lines(number: int, row: TradeRow) -> list[str]:
     пропуск строки читался бы как «этого не было», хотя на деле «этого
     не передали» — разные вещи, и вторая означает недоделку, а не сделку.
     """
+    if row.from_account:
+        return _account_trade_lines(number, row)
     lines = [
         f"{number}. {row.side.label} · {fmt_volume(row.volume)} — "
         f"вход {fmt_datetime(row.entry_time)} по {fmt_level(row.entry_price)}",
@@ -837,9 +903,52 @@ def trade_lines(number: int, row: TradeRow) -> list[str]:
         # Не назвал — строки нет: «происхождение не названо» в каждой сделке
         # заняло бы место и не сказало бы ничего.
         lines.append(f"   Откуда: {row.origin.label}")
+    if row.beside:
+        lines.append(
+            f"   Кто делал: {row.maker_text}, боевой режим — в итог показанного "
+            "прогона не входит"
+        )
+    if row.forecast:
+        lines.append(
+            f"   Кто делал: {row.maker_text} — расчёт прежнего контракта, заявок "
+            "по нему не было; в итог не входит"
+        )
     if row.trade_id:
         lines.append(f"   Заявка у брокера: {row.trade_id}")
     return lines
+
+
+def _account_trade_lines(number: int, row: TradeRow) -> list[str]:
+    """Заявка счёта словами: время, покупка или продажа, объём, цена, позиция, результат.
+
+    Подробности (`TradeRow.note`) — готовые слова `app/`: исполнения заявки
+    с номерами сделок биржи, что стало с позицией, откуда комиссия.
+    """
+    ticker = f" {row.symbol}" if row.symbol else ""
+    result = (
+        f"   Результат закрытой части: {fmt_money(row.profit_rub, sign=True)}"
+        if row.profit_rub is not None
+        else "   Результата нет: заявка открыла или долила позицию — он будет "
+        "у заявки, которая её закроет"
+    )
+    lines = [
+        f"{number}. {fmt_datetime(row.entry_time, seconds=True)} · {row.side_text} "
+        f"{fmt_volume(row.volume)}{ticker} по {fmt_level(row.entry_price)} · "
+        f"позиция {row.exit_reason}",
+        f"{result} · {_order_fee_words(row)}",
+        f"   Кто делал: {row.maker_text}",
+    ]
+    lines.extend(f"   {line}" for line in row.note.splitlines())
+    return lines
+
+
+def _order_fee_words(row: TradeRow) -> str:
+    """Комиссия заявки счёта словами — с тем, откуда она: брокер или тариф."""
+    if row.commission_rub is None:
+        return "комиссия неизвестна"
+    if row.fee_from_broker:
+        return f"комиссия брокера за заявку {fmt_money(row.commission_rub)}"
+    return f"комиссия заявки по тарифу {fmt_money(row.commission_rub)} — брокер её не сообщил"
 
 
 def _result_line(row: TradeRow) -> str:
@@ -920,10 +1029,16 @@ class TradeDigest(QWidget):
 
     def show_span(self, facts: SpanFacts, at: QPoint) -> None:
         """Показать разбор отрезка рядом с точкой `at` (координаты экрана)."""
-        lines = digest_lines(facts.span, facts.trades, facts.markers, facts.shades)
-        head = lines[0]
-        rest = "<br>".join(_escape(line).replace("   ", "&nbsp;&nbsp;&nbsp;") for line in lines[1:])
-        self.body.setText(_stress_net(f"<b>{_escape(head)}</b><br>{rest}", facts, self._theme))
+        lines = digest_lines(
+            facts.span, facts.trades, facts.markers, facts.shades, shown=facts.shown
+        )
+        titles = {lines[0], *BLOCK_TITLES.values()}
+        markup = "<br>".join(
+            f"<b>{_escape(line)}</b>" if line in titles
+            else _escape(line).replace("   ", "&nbsp;&nbsp;&nbsp;")
+            for line in lines
+        )
+        self.body.setText(_stress_net(markup, facts, self._theme))
         self.body.adjustSize()
         width = min(max(self.body.sizeHint().width() + 30, 320), DIGEST_WIDTH)
         height = min(self.body.heightForWidth(width - 30) + 26, DIGEST_HEIGHT)
@@ -933,14 +1048,16 @@ class TradeDigest(QWidget):
 
 
 def _stress_net(markup: str, facts: SpanFacts, theme: Theme) -> str:
-    """Выделить чистую прибыль участка среди пяти одинаковых чисел.
+    """Выделить результат каждого блока участка среди соседних чисел.
 
-    Ради неё разбор и открывают, а в ряду «Сделок · Прибыльных · Валовая ·
-    Комиссия · Чистая прибыль» она ничем не отличается от соседей.
+    Ради него разбор и открывают, а в ряду «Сделок · Прибыльных · Валовая ·
+    Комиссия · Чистая прибыль» он ничем не отличается от соседей.
 
-    Кусок, который выделяется, строится тем же вызовом `SummaryField.part`,
-    что и сама строка. Разойтись со строкой он поэтому не может: не совпало —
-    ничего не выделено, а не выделено чужое место.
+    Кусок, который выделяется, строится тем же вызовом, что и сама строка
+    (`SummaryField.part`, `AccountTotals.parts`). Разойтись со строкой он
+    поэтому не может: не совпало — ничего не выделено, а не выделено чужое
+    место. Блоки идут по порядку, и поиск каждого куска начинается после
+    предыдущего: одинаковые суммы двух блоков не выделяются в одном месте.
 
     Цвет — по знаку, как в итоге под журналом сделок и в панели состояния:
     `success` на плюсе, `danger` на минусе. Знак при этом остаётся буквой
@@ -948,14 +1065,38 @@ def _stress_net(markup: str, facts: SpanFacts, theme: Theme) -> str:
     единственный, иначе минус исчезает на чёрно-белой печати и для того,
     кто плохо различает красное и зелёное.
     """
-    totals = span_summary(facts)
-    if totals is None or totals.net_profit_rub is None:
-        return markup
-    fragment = _escape(summary_field("net_profit_rub").part(totals.net_profit_rub))
-    if fragment not in markup:
-        return markup
-    colour = theme.success if totals.net_profit_rub >= 0 else theme.danger
-    return markup.replace(fragment, f'<b style="color:{colour}">{fragment}</b>', 1)
+    cursor = 0
+    for fragment, value in _nets(facts):
+        place = markup.find(fragment, cursor)
+        if place < 0:
+            continue
+        colour = theme.success if value >= 0 else theme.danger
+        stressed = f'<b style="color:{colour}">{fragment}</b>'
+        markup = markup[:place] + stressed + markup[place + len(fragment):]
+        cursor = place + len(stressed)
+    return markup
+
+
+def _nets(facts: SpanFacts) -> list[tuple[str, float]]:
+    """Результат каждого включённого блока — кусок разметки и число, по порядку блоков."""
+    found: list[tuple[str, float]] = []
+    for source in BLOCK_TITLES:
+        if not facts.shown.shows(source):
+            continue
+        if source is TradeSource.ACCOUNT:
+            orders = account_totals(source_rows(facts, source))
+            if orders is not None and orders.net_rub is not None:
+                found.append((
+                    _escape(f"результат {fmt_money(orders.net_rub, sign=True)}"), orders.net_rub,
+                ))
+            continue
+        totals = span_summary(facts, source)
+        if totals is not None and totals.net_profit_rub is not None:
+            found.append((
+                _escape(summary_field("net_profit_rub").part(totals.net_profit_rub)),
+                totals.net_profit_rub,
+            ))
+    return found
 
 
 def _escape(text: str) -> str:
@@ -981,8 +1122,21 @@ def _fit_on_screen(at: QPoint, width: int, height: int) -> QPoint:
     return QPoint(int(x), int(y))
 
 
+#: Галочки, которые вместе не включаются: одна сделка робота есть и в списке
+#: счёта, и в журнале робота.
+_RIVALS: dict[TradeSource, TradeSource] = {
+    TradeSource.ACCOUNT: TradeSource.ROBOT,
+    TradeSource.ROBOT: TradeSource.ACCOUNT,
+}
+
+
 class ChartPanel(QWidget):
     """График со строкой сведений, легендой, слоями меток и разбором сделок."""
+
+    #: Галочки «Слоёв меток» сменились — `SourceFilter`. Таблицу «Сделки»
+    #: фильтрует по нему главное окно (`JournalTabs.set_filter`): одно значение
+    #: на график, таблицу и разбор.
+    sources_changed = Signal(object)
 
     def __init__(self, parent: QWidget | None = None, surface: ChartSurface | None = None) -> None:
         super().__init__(parent)
@@ -999,7 +1153,7 @@ class ChartPanel(QWidget):
         #: здесь, чтобы разбор участка мог показать сравнение расчёта с фактом
         #: и назвать словами, почему на участке тихо. Своей второй правды
         #: панель не заводит: что нарисовано, то и разбирается.
-        self._markers: dict[Layer, list[Marker]] = {Layer.PLAN: [], Layer.FACT: []}
+        self._markers: dict[Layer, list[Marker]] = {layer: [] for layer in Layer}
         self._shades: list[Shade] = []
         #: Последняя свеча ряда и закрытие предыдущей. Не расчёт и не выбор:
         #: панель запоминает то, что через неё же и прошло, чтобы строке
@@ -1008,15 +1162,16 @@ class ChartPanel(QWidget):
         #: Курсор стоит на свече. Пока стоит — обновления ряда строку не трогают,
         #: иначе живая свеча перебивала бы то, что человек разглядывает.
         self._hovered = False
+        #: Бой просили (`set_combat`): «Прогноз» снимается при входе в бой
+        #: и возвращается при выходе. Между ними галочка — за человеком.
+        self._combat = False
 
         self.info_bar = CandleInfoBar(theme=self._theme)
+        #: Легенда — без родителя и вне раскладки панели: её показывает
+        #: плавающее окно «Что на графике» (`ui.instrument_desk.LegendWindow`,
+        #: решение 1 в докстринге модуля). Панель держит её в согласии
+        #: с галочками слоёв, темой и происхождением «факта».
         self.legend = LegendPanel(self._surface, self._theme)
-        # ⚠️ В прокрутке — по снимку 05.10.2026: с шрифтом ×1,2 описания
-        # легенды на экране 1280×800 переносятся в две строки, легенда
-        # требовала около двухсот точек как **наименьшую** высоту, главное
-        # окно вылезало за нижний край экрана, у графика пропадала ось
-        # времени, а строки легенды резались посередине.
-        self.legend_area = FitScrollArea(self.legend, min_lines=3)
         self.digest = TradeDigest(self, self._theme)
         self._build_controls()
         self._listen_to_surface()
@@ -1029,32 +1184,22 @@ class ChartPanel(QWidget):
         Подсказка есть у каждого управляющего элемента и написана обычными
         словами: программой пользуется владелец счёта, а не разработчик.
         """
-        self.plan_box = QCheckBox("Прогноз")
-        # Включена: с графика ничего не убираем (докстринг модуля, пункт 2).
-        self.plan_box.setChecked(True)
-        self.plan_box.setToolTip(
-            "Где робот должен был войти и выйти по расчёту.\n"
-            "Полые метки и пунктир поверх обычных: видно, насколько исполнение\n"
-            "разошлось с расчётом.\n"
-            "Снимите галочку, если хотите видеть только то, что произошло."
-        )
-        self.fact_box = QCheckBox("Факт")
-        self.fact_box.setChecked(True)
-        self.fact_box.setToolTip(
-            "Где сделка произошла на самом деле: цена исполнения у брокера\n"
-            "и фактическое время."
-        )
-        self.plan_box.toggled.connect(self._toggle_plan)
-        self.fact_box.toggled.connect(lambda on: self._surface.set_layer_visible(Layer.FACT, on))
-
-        self.legend_button = QPushButton("Что на графике ▴")
-        self.legend_button.setCheckable(True)
-        self.legend_button.setChecked(True)
-        self.legend_button.setToolTip(
-            "Показать или спрятать объяснение всех значков графика.\n"
-            "Спрятанная легенда возвращает место графику."
-        )
-        self.legend_button.toggled.connect(self._toggle_legend)
+        #: Галочки «Слоёв меток» — по одной на источник сделок (`TradeSource`).
+        #: Умолчание вне боя — прогноз, симуляция и счёт (`SourceFilter.default`).
+        self.source_boxes: dict[TradeSource, QCheckBox] = {}
+        start = SourceFilter.default()
+        for source in TradeSource:
+            box = QCheckBox(source.label)
+            box.setChecked(start.shows(source))
+            box.setToolTip(SOURCE_HINTS[source])
+            box.toggled.connect(lambda on, source=source: self._toggled(source, on=on))
+            self.source_boxes[source] = box
+        self.plan_box = self.source_boxes[TradeSource.FORECAST]
+        self.sim_box = self.source_boxes[TradeSource.SIMULATION]
+        self.account_box = self.source_boxes[TradeSource.ACCOUNT]
+        self.robot_box = self.source_boxes[TradeSource.ROBOT]
+        #: Раскладка галочек по умолчаниям боя идёт без промежуточных раздач.
+        self._quiet = False
 
         self.last_button = QPushButton("К последней свече")
         self.last_button.setToolTip(
@@ -1110,15 +1255,14 @@ class ChartPanel(QWidget):
         self._surface.set_span_handler(self.show_span)
         self._surface.set_expand_handler(self._expand_by_click)
         # Состояние галочек раздаётся сразу, а не только при переключении:
-        # у отрисовщика все слои видимы по умолчанию, у легенды — наоборот,
-        # и обе стороны обязаны узнать, как оно на самом деле. Иначе легенда
-        # молча объясняет не то, что нарисовано, — а именно на это
-        # и жаловался владелец счёта.
-        self._toggle_plan(self.plan_box.isChecked())
-        self._surface.set_layer_visible(Layer.FACT, self.fact_box.isChecked())
+        # у отрисовщика все слои видимы по умолчанию, у легенды — свои
+        # умолчания, и обе стороны обязаны узнать, как оно на самом деле.
+        # Иначе легенда молча объясняет не то, что нарисовано, — а именно
+        # на это и жаловался владелец счёта.
+        self._apply_filter()
 
     def _build_layout(self) -> None:
-        """Сверху вниз: полоса управления, легенда, строка сведений, график."""
+        """Сверху вниз: полоса управления, строка сведений, график."""
         #: Верхняя полоса. Публичная, как и остальные части панели: нарисованное
         #: в ней — всё её видимое состояние, и мерить контраст больше негде
         #: (`D-016`).
@@ -1127,10 +1271,9 @@ class ChartPanel(QWidget):
         top = QHBoxLayout(self.strip)
         top.setContentsMargins(8, 4, 8, 4)
         top.addWidget(self._layers_caption)
-        top.addWidget(self.plan_box)
-        top.addWidget(self.fact_box)
+        for box in self.source_boxes.values():
+            top.addWidget(box)
         top.addStretch(1)
-        top.addWidget(self.legend_button)
         top.addWidget(self.last_button)
         top.addWidget(self.all_button)
         top.addWidget(self.digest_button)
@@ -1144,7 +1287,6 @@ class ChartPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.strip)
-        layout.addWidget(self.legend_area)
         layout.addWidget(self.info_bar)
         layout.addWidget(self._surface.widget(), 1)
 
@@ -1152,7 +1294,7 @@ class ChartPanel(QWidget):
 
     def show_chart(self, data: ChartData) -> None:
         self._surface.show_chart(data)
-        for layer in (Layer.PLAN, Layer.FACT):
+        for layer in Layer:
             self._markers[layer] = [m for m in data.markers if m.layer is layer]
         self._shades = list(data.shades)
         self._set_tail(tail_info(data.candles))
@@ -1225,13 +1367,70 @@ class ChartPanel(QWidget):
         """
         for label in (self._layers_caption,):
             label.setStyleSheet(f"color: {self._theme.text_dim};")
-        for box in (self.plan_box, self.fact_box):
+        for box in self.source_boxes.values():
             box.setStyleSheet(f"color: {self._theme.text};")
 
-    def _toggle_plan(self, on: bool) -> None:
-        """Слой «Прогноз» включили или выключили: график и легенда идут вместе."""
-        self._surface.set_layer_visible(Layer.PLAN, on)
-        self.legend.set_plan_visible(on)
+    def source_filter(self) -> SourceFilter:
+        """Что включено галочками «Слоёв меток» сейчас."""
+        return SourceFilter(
+            frozenset(source for source, box in self.source_boxes.items() if box.isChecked()),
+            combat=self._combat,
+        )
+
+    def _toggled(self, source: TradeSource, *, on: bool) -> None:
+        """Галочку нажали: «Счёт» снимает «Робота» и наоборот, остальное — раздать.
+
+        Вместе они показали бы одну сделку робота дважды: она есть и в списке
+        счёта у брокера, и в журнале робота (владелец счёта 26.12.2026:
+        «одновременно может быть нажат или счёт, или робот»). Обе снятые —
+        можно.
+        """
+        if self._quiet:
+            return
+        rival = _RIVALS.get(source)
+        if on and rival is not None and self.source_boxes[rival].isChecked():
+            # Тихо: иначе на полпути ушёл бы лишний `sources_changed`.
+            self._quiet = True
+            try:
+                self.source_boxes[rival].setChecked(False)
+            finally:
+                self._quiet = False
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        """Галочки → слои графика, легенда и всем, кто фильтрует строки (`sources_changed`)."""
+        shown = self.source_filter()
+        for layer in Layer:
+            self._surface.set_layer_visible(layer, shown.shows_layer(layer))
+        self.legend.set_filter(shown)
+        self.sources_changed.emit(shown)
+
+    def set_combat(self, on: bool) -> None:
+        """Бой просили — галочки по умолчаниям боя; бой выключили — по умолчаниям вне боя.
+
+        В бою «Прогноз» снят (решение 0070: владелец счёта 13.11.2026 полые
+        метки модели не отличал от сделок брокера), «Робот» включён — это сам
+        бой, «Счёт» снят: вместе с «Роботом» он не включается. «Симуляции»
+        в бою нет — её галочка недоступна. Раскладывается только на **смене**
+        состояния боя: включил человек «Прогноз» в бою сам — следующий снимок
+        боя его не погасит.
+        """
+        if on == self._combat:
+            return
+        self._combat = on
+        defaults = SourceFilter.default(combat=on)
+        self._quiet = True
+        try:
+            for source, box in self.source_boxes.items():
+                box.setChecked(source in defaults.shown)
+        finally:
+            self._quiet = False
+        self.sim_box.setEnabled(not on)
+        self.sim_box.setToolTip(
+            SOURCE_HINTS[TradeSource.SIMULATION]
+            + ("\n\nСейчас бой: симуляции нет, сделки робота — галочка «Робот»." if on else "")
+        )
+        self._apply_filter()
 
     def event(self, event: QEvent) -> bool:
         """Панель переложили в другого родителя — кнопка разворота идёт следом.
@@ -1272,11 +1471,6 @@ class ChartPanel(QWidget):
         if self._splitter() is not None:
             self.wide_button.toggle()
 
-    def _toggle_legend(self, on: bool) -> None:
-        """Свернуть или развернуть легенду. Стрелка на кнопке показывает, куда."""
-        self.legend_area.setVisible(on)
-        self.legend_button.setText("Что на графике ▴" if on else "Что на графике ▾")
-
     # ------------------------------------------------------------------ сведения о свече
 
     def show_candle_info(self, info: CandleInfo | None) -> None:
@@ -1306,7 +1500,10 @@ class ChartPanel(QWidget):
             self.digest.hide()
             return
         self.digest.show_span(
-            SpanFacts(span, tuple(self._trades), self._shown_markers(), tuple(self._shades)),
+            SpanFacts(
+                span, tuple(self._trades), self._shown_markers(), tuple(self._shades),
+                shown=self.source_filter(),
+            ),
             QCursor.pos(),
         )
 
@@ -1314,13 +1511,17 @@ class ChartPanel(QWidget):
         """Метки видимых слоёв — те же, что человек видит на графике.
 
         Слой, снятый галочкой, в разбор не попадает: разбор объясняет
-        нарисованное, а не всё, что известно программе.
+        нарисованное, а не всё, что известно программе. Метки заявок счёта
+        в разбор не идут: каждая заявка уже стоит строкой блока «Сделки
+        на бирже», и вторая её запись только удлиняла бы разбор.
         """
-        shown: list[Marker] = []
-        for layer, box in ((Layer.PLAN, self.plan_box), (Layer.FACT, self.fact_box)):
-            if box.isChecked():
-                shown.extend(self._markers[layer])
-        return tuple(shown)
+        shown = self.source_filter()
+        return tuple(
+            marker
+            for layer in Layer
+            if layer is not Layer.ACCOUNT and shown.shows_layer(layer)
+            for marker in self._markers[layer]
+        )
 
     def _set_tail(self, info: CandleInfo | None) -> None:
         self._tail = info

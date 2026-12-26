@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QWidget
 
 import ui.main_window
 import ui.settings_dialog
+from engine.window import ExtraWindow, SkippedWindow
 from market import redact
 from ui.models import (
     AfterTakeProfit,
@@ -1516,7 +1517,7 @@ def test_all_four_forks_are_settings_not_constants() -> None:
     assert [kind.name for kind in AverageKind] == ["EMA", "SMA"]
     assert [moment.name for moment in ReversalMoment] == ["NEXT_BAR", "SAME_BAR"]
     assert [after.name for after in AfterTakeProfit] == [
-        "STOP_FOR_THE_DAY", "WAIT_FOR_SIGNAL", "RESTORE_AT_ONCE"
+        "STOP_FOR_THE_DAY", "WAIT_FOR_SIGNAL", "WAIT_THEN_STOP_ON_LOSS", "RESTORE_AT_ONCE"
     ]
 
     defaults = Settings()
@@ -1946,6 +1947,63 @@ def test_numbers_agree_with_their_words(kind: str, count: float, expected: str) 
     assert _agree(count, *words) == expected
 
 
+def test_a_planned_end_inside_the_midday_clearing_is_warned_about(dialog) -> None:
+    """Плановое время до 14:05 — строка про промежуточный клиринг; до 14:00 — нет.
+
+    Ответ владельца 25.12.2026 «предупреждать строкой», и на вкладке тоже.
+    Сломается → человек ставит конец 14:05 и ждёт выхода в 14:05, а выход
+    случается после клиринга, по цене после него.
+    """
+    dialog.tabs.setCurrentWidget(dialog.page_of("Торговое окно"))
+    dialog.window_start.setTime(time(12, 0))
+    dialog.window_end.setTime(time(14, 5))
+    assert dialog.clearing_note.isVisibleTo(dialog)
+    assert "Конец 14:05 — в промежуточном клиринге 14:00–14:05" in dialog.clearing_note.text()
+    assert dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled(), (
+        "предупреждение о клиринге — не отказ"
+    )
+    dialog.window_end.setTime(time(14, 0))
+    assert not dialog.clearing_note.isVisibleTo(dialog)
+
+
+def test_extra_time_ending_inside_the_evening_clearing_is_warned_about_on_the_tab(
+    make_dialog,
+) -> None:
+    """Доп. время 18:00–19:00 «по рабочим дням» — на вкладке строка про вечерний клиринг.
+
+    Пример из вопроса владельцу счёта, ответ 25.12.2026 «предупреждать
+    строкой» — в календаре **и на вкладке** (решение 0075, п. 9). Сломается
+    (вкладка смотрит только плановое время) → человек открывает настройки
+    со своим вечерним временем, видит чистую вкладку, жмёт «ОК» и ждёт
+    выхода в 19:00, а выход случается после клиринга, по цене после него.
+    """
+    evening = (ExtraWindow(time(18, 0), time(19, 0)),)
+    dialog = make_dialog(Settings(extra_windows=evening))
+    dialog.tabs.setCurrentWidget(dialog.page_of("Торговое окно"))
+    assert dialog.clearing_note.isVisibleTo(dialog)
+    assert "Конец 19:00 — в вечернем клиринге 18:45–19:05" in dialog.clearing_note.text()
+    assert dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled(), (
+        "предупреждение о клиринге — не отказ"
+    )
+
+
+def test_a_planned_end_after_23_greys_ok_with_the_engines_words(dialog) -> None:
+    """Конец планового 23:30 — отказ словами движка сразу, «ОК» погашено (0075 п. 8).
+
+    Сломается → человек ставит 22:00–23:30 и узнаёт об отказе только после
+    «ОК», строкой над вкладками; или не узнаёт вовсе, и позиция ночует.
+    """
+    from engine import TradingWindow, late_window_refusal
+
+    dialog.tabs.setCurrentWidget(dialog.page_of("Торговое окно"))
+    dialog.window_start.setTime(time(22, 0))
+    dialog.window_end.setTime(time(23, 30))
+    words = late_window_refusal(TradingWindow(time(22, 0), time(23, 30)), ())
+    assert words in dialog.extra_note.text()
+    assert dialog.extra_note.isVisibleTo(dialog)
+    assert not dialog.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled()
+
+
 def test_closing_at_the_window_end_has_a_field_and_a_price(dialog) -> None:
     """Галочка «закрывать в конце окна» есть, включена и называет цену снятия."""
     assert dialog.values().close_on_time_end is True, "умолчание изменилось"
@@ -2217,14 +2275,33 @@ SAMPLE = Settings(
     # Выход по концу окна (Ф3 задачи З8). Предельная форма — не умолчание
     # и годится второму алгоритму, которого требует (`_ALWAYS_DEMANDS`).
     time_exit_order=TimeExitKind.MARKET,
-    time_exit_limit_steps=7,
+    time_exit_limit_pct=3.5,
     time_exit_wait_bars=3,
+    # Р-10: «Заходить заново при обрыве связи», не умолчание.
+    reenter_after_disconnect=True,
+    # Ожидания боевого исполнителя (вкладка «Бой»).
+    live_stale_after_sec=90,
+    live_event_wait_sec=5,
+    live_fill_wait_sec=45,
+    live_cancel_wait_sec=20,
+    live_position_settle_sec=2.5,
+    live_reconnect_pauses_sec=(2, 4, 8),
+    # Решение 0067: отступ цены боевой заявки и ожидание планки биржи.
+    live_fok_pct=3.5,
+    live_band_wait_sec=12,
+    live_trailing_spread_pct=0.25,
     log_directory="/tmp/терминал-логи",
-    # ⚠️ Поля календаря в этом окне нет: его правят в своём окне, из меню
-    # «Настройки». Но пронести его через обмен окно обязано — иначе «Применить»
-    # стирало бы отметки, поставленные мышкой, и в журнале это выглядело бы
-    # как снятие календаря владельцем счёта.
+    token_warn_days=21,
+    # ⚠️ Полей календаря и дополнительного времени в этом окне нет: их правят
+    # в окне календаря. Но пронести их через обмен окно обязано — иначе
+    # «Применить» стирало бы отметки и время, поставленные мышкой, и в журнале
+    # это выглядело бы как их снятие владельцем счёта (решение 0075).
     calendar=(CalendarDay(day=date(2026, 6, 12), trading=False),),
+    extra_windows=(
+        ExtraWindow(time(18, 0), time(19, 0)),
+        ExtraWindow(time(14, 0), time(15, 30), date(2026, 12, 28)),
+    ),
+    skipped_windows=(SkippedWindow(date(2026, 12, 25), time(18, 0), time(19, 0)),),
 )
 
 
@@ -2289,6 +2366,7 @@ def test_the_unfinished_variant_is_shown_but_not_offered(dialog) -> None:
     assert offered == {
         AfterTakeProfit.STOP_FOR_THE_DAY: True,
         AfterTakeProfit.WAIT_FOR_SIGNAL: True,
+        AfterTakeProfit.WAIT_THEN_STOP_ON_LOSS: True,
         AfterTakeProfit.RESTORE_AT_ONCE: False,
     }, f"выбирается не то, что умеет робот: {offered}"
     index = box.findData(AfterTakeProfit.RESTORE_AT_ONCE)

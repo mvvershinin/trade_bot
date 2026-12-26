@@ -29,6 +29,8 @@ from typing import Literal
 
 import pytest
 
+from market.account_trades import AccountTrade
+from market.commands import CommandSide
 from market.journal import (
     BACKTEST_SESSIONS_KEPT,
     SECRET_MASK,
@@ -1183,6 +1185,15 @@ def test_the_whole_database_file_holds_no_token(tmp_path: pathlib.Path) -> None:
                 ),
             ),
         )
+        # Сделки счёта у брокера (решение 0076): три текстовые колонки чужого
+        # текста. Не прошли чистку — токен из ответа брокера лёг бы в файл,
+        # который владелец счёта отправит в переписку целиком.
+        store.record_account_trades([
+            AccountTrade(
+                trade_num=1, order_num=2, ticker=FAKE_JWT, side=CommandSide.BUY,
+                volume=1, price=100.0, at=at, account=FAKE_JWT, class_code=FAKE_JWT,
+            ),
+        ])
         store.finish_journal_session(session.id, now=at, note=FAKE_JWT)
 
     raw = path.read_bytes()
@@ -1192,7 +1203,8 @@ def test_the_whole_database_file_holds_no_token(tmp_path: pathlib.Path) -> None:
     # Двадцать два вхождения маски — двадцать одна текстовая колонка, которые
     # заполнил этот тест: шесть у прогона плюс заметка о конце, две у строки
     # решения, четыре у сделки, пять у заявки, две у отчёта о загрузке
-    # и сводка, где токен назван дважды. Новая колонка это число увеличит,
+    # и сводка, где токен назван дважды. Три колонки сделки счёта сверх того
+    # в пороге не стоят: порог — нижняя граница, см. ниже. Новая колонка это число увеличит,
     # поэтому сравнение «не меньше»: пересчитывать тест из-за каждого поля
     # не нужно, а вот поле, переставшее записываться, обязано его уронить.
     masked = raw.count(SECRET_MASK.encode("utf-8"))

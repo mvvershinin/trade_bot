@@ -31,13 +31,16 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Final, cast
+from uuid import uuid4
 
+import httpx
 import pytest
 
 from app import backfill, live_feed
+from app.account_trades import PortfolioRead
 from app.live_feed import LiveFeed, LiveLink, MinuteTally, Watchers, tally_after, to_minute
 from app.main import _arguments, _live_feed
-from broker.account import AccountSnapshot, Money
+from broker.account import AccountSnapshot, Holdings, Money
 from broker.account import Position as AccountPosition
 from broker.account import Side as AccountSide
 from broker.clock import ClockWatch
@@ -51,27 +54,43 @@ from broker.errors import (
     WrongAddress,
 )
 from broker.margin import MarginPerContract, MarginSource
+from broker.orders import OrderSide, TradeRecord, TradesPage
 from broker.redaction import FOREIGN_LOGGERS, MASK, RedactingFilter, RedactingSink
 from broker.schedule import DailySchedule, Schedule, SessionKind, TradingStatus
+from broker.secret import Secret
 from broker.session import (
     ADDRESS_SENSITIVE,
     CANDLES_PATH,
     DAILY_SCHEDULE_PATH,
+    ORDERS_PATH,
     TRADING_STATUS_PATH,
     BrokerSession,
 )
 from broker.stream import CandleSnapshot, StreamRejected
+from broker.token_store import TokenStore
+from broker.tokens import TokenScope
+from engine import AccountFunds
 from market import (
     MSK,
     Candle,
     CandleStore,
     LoadReport,
     MarketWorker,
+    RobotHolding,
     Source,
     WriteStats,
 )
 from market.iss import FetchResult, IssClient, Market
 from market.point import PointValue
+from tests.test_broker_orders import (
+    MARKET_BUY,
+    STATUS,
+    Journal,
+    Wire,
+    answer_like_a_broker,
+    open_session,
+)
+from tests.test_broker_session import FAKE_REFRESH, GATEWAY_404, START
 from ui.models import Connection, DecisionLevel, Settings
 
 #: Приметная подделка — не токен брокера.
@@ -415,6 +434,31 @@ class FakeWorker:
     async def close(self) -> None:
         self._closed = True
         self._open = False
+
+    async def call[T](self, work: Callable[[Any], T]) -> T:
+        """Работа над базой — над пустым журналом команд (`B-105`: строка счёта).
+
+        Оригинал открывает базу по требованию; у дублёра базы нет, и поток
+        просит через `call` только незакрытые команды журнала — их здесь нет.
+        После `close()` — тот же отказ, что у оригинала.
+        """
+        if self._closed:
+            raise RuntimeError("поток данных остановлен, база закрыта")
+        # Сделки счёта (F-004): база пустая — сохранённых сделок и боевых прогонов нет.
+        return work(SimpleNamespace(
+            open_broker_commands=tuple,
+            latest_account_trade_at=lambda account: None,
+            first_live_at=lambda: None,
+            record_account_trades=len,
+        ))
+
+    async def robot_holding(
+        self, account: str, symbol: str, *, is_entry: Callable[[str], bool]
+    ) -> RobotHolding:
+        """Позиция робота по журналу команд (0073): у дублёра журнал пуст — позиции нет."""
+        if self._closed:
+            raise RuntimeError("поток данных остановлен, база закрыта")
+        return RobotHolding()
 
     async def put_minutes(
         self, symbol: str, candles: Iterable[Candle], source: Source
@@ -999,7 +1043,8 @@ def test_a_minute_with_nothing_accepted_is_not_written(monkeypatch) -> None:
     [(_, [candle], _)] = worker.written
     assert candle.time == MINUTE_B, "минута без единого принятого снимка попала в базу"
     # Текст сверяется слово в слово: его читает владелец счёта, и обещать
-    # в нём догрузку, которой в этой версии нет, нельзя (шапка модуля).
+    # в нём догрузку внутри дня нельзя — биржа заменит минуты только при
+    # следующем запуске (B-116, шапка модуля).
     # Названы все четыре цены, а не одна `close`: свеча с нулевым `low`
     # выглядит касанием любого уровня выхода (`_shape_problem`).
     # Про график сказано отдельной фразой: отвергнутый снимок не рисуется
@@ -1008,8 +1053,8 @@ def test_a_minute_with_nothing_accepted_is_not_written(monkeypatch) -> None:
     assert [reason for event, reason, _ in heard.said if event == "Сомнительная минута"] == [
         "Минута 08:38 МСК: цена не положительна: 0, 0, 0, 0. Снимок отброшен "
         "и на график не пошёл: растущая свеча стоит на прошлом принятом снимке. "
-        "Объём и цены этой минуты могут быть неточными; догрузки с биржи "
-        "в этой версии нет."
+        "Объём и цены этой минуты могут быть неточными; при следующем запуске "
+        "программы минуты этого дня заменятся биржевыми."
     ]
 
 
@@ -1340,6 +1385,10 @@ class FakePort:
         self.growing: list[tuple[str, Candle]] = []
         self.control: Callable[[bool], str | None] | None = None
         self.retarget: Callable[[str], None] | None = None
+        #: Обещала ли сборка догрузку на каждом подключении (B-116).
+        self.backfills = False
+        #: Отчёты догрузки по инструментам (B-116, `backfilled`).
+        self.reported: list[str] = []
         self.commands: list[bool] = []
         #: Минуты первого снимка, объявленные звеном. Настоящий порт кладёт
         #: их в границу доверия по инструменту (`HistoryPort.stream_leads`).
@@ -1350,14 +1399,33 @@ class FakePort:
         #: Остановки робота, пришедшие от звена. Настоящий порт кладёт причину
         #: в `_Halt` — туда же, куда ложится остановка движка (`HistoryPort.halt`).
         self.halts: list[tuple[str, str]] = []
+        #: Сколько раз звено возобновило робота. Настоящий `HistoryPort.resume` —
+        #: единственная дверь из остановки, и жмёт её только человек кнопкой.
+        self.resumed = 0
         #: Границы полноты, подтверждённые догрузкой (`HistoryPort.history_confirmed`).
         self.confirmed: list[tuple[str, datetime]] = []
+        #: Чем собирать боевую сторону (`HistoryPort.attach_live`, Э4 2в).
+        self.desks: object | None = None
+        #: Снимки счёта, пришедшие от опроса (`HistoryPort.account_read`, Э4 2г).
+        self.accounts: list[tuple[str, object]] = []
+        #: Позиции по инструменту из тех же снимков (`HistoryPort.position_read`, B-097).
+        self.positions: list[tuple[str, int | None]] = []
+        #: Настройки порта (`HistoryPort.values`): звено читает отсюда порог
+        #: сторожа отставания потока (`LiveLink._lag_after`).
+        self.values = Settings()
+        #: Сказанное окну о токене (`HistoryPort.show_token`): текст и «отказ ли».
+        self.tokens: list[tuple[str, bool]] = []
+        #: Кого порт позовёт после «Применить» (`HistoryPort.follow_settings`).
+        self.after_apply: Callable[[], None] | None = None
 
     def note(self, event: str, reason: str, level: DecisionLevel = DecisionLevel.INFO) -> None:
         self.notes.append((event, reason, level))
 
     def halt(self, event: str, reason: str) -> None:
         self.halts.append((event, reason))
+
+    def resume(self) -> None:
+        self.resumed += 1
 
     def restate(self) -> None:
         self.restated += 1
@@ -1381,12 +1449,38 @@ class FakePort:
         control: Callable[[bool], str | None],
         *,
         retarget: Callable[[str], None] | None = None,
+        backfills: bool = False,
     ) -> None:
         self.control = control
         self.retarget = retarget
+        self.backfills = backfills
+
+    def backfilled(self, symbol: str) -> None:
+        self.reported.append(symbol)
 
     def stream_leads(self, symbol: str, minute: datetime) -> None:
         self.leads.append((symbol, minute))
+
+    def attach_live(self, desks: object) -> None:
+        self.desks = desks
+
+    def show_token(self, text: str, refused: bool) -> None:
+        self.tokens.append((text, refused))
+
+    def follow_settings(self, listener: Callable[[], None]) -> None:
+        self.after_apply = listener
+
+    def account_read(self, account: str, funds: object) -> None:
+        self.accounts.append((account, funds))
+
+    def account_trades_heard(self, state: object) -> None:
+        """Строка загрузки сделок счёта (F-004): проводке опроса нужен получатель."""
+
+    def account_holdings(self, at: datetime, holdings: object) -> None:
+        """Портфель для пар сделок счёта (F-004): проводке опроса нужен получатель."""
+
+    def position_read(self, ticker: str, signed: int | None) -> None:
+        self.positions.append((ticker, signed))
 
     def stream(self, on: bool) -> None:
         """Как настоящий порт: команду передал, причину отказа наружу **не** вернул.
@@ -1549,7 +1643,8 @@ class ScheduleDesk:
     закрыто предохранителем боевого режима.
 
     Торги идут (`OPEN`): звено подключается, как подключалось бы без
-    расписания, — остальное поведение теста не меняется. Любой другой адрес —
+    расписания, — остальное поведение теста не меняется. `market_open`
+    говорит «закрыто» — статус `CLOSE`, звено ждёт открытия. Любой другой адрес —
     отказ вслух: молча отвечающий дублёр спрятал бы новое обращение сессии.
 
     Каждый дублёр записывается в `ScheduleDesk.made`; сторож
@@ -1562,6 +1657,8 @@ class ScheduleDesk:
 
     def __init__(self) -> None:
         self.asked: list[str] = []
+        #: Идут ли торги в момент вопроса; `None` — идут всегда (`quiet_session`).
+        self.market_open: Callable[[], bool] | None = None
         ScheduleDesk.made.append(self)
 
     def allow_token_retry(self) -> None:
@@ -1581,10 +1678,11 @@ class ScheduleDesk:
         self.asked.append(path)
         if path == TRADING_STATUS_PATH:
             later = datetime.now(UTC) + timedelta(hours=1)
+            shut = self.market_open is not None and not self.market_open()
             return {
                 "tradingSessionTypeId": 1,
                 "tradingSessionType": "Торговый период",
-                "tradingSessionStatus": "OPEN",
+                "tradingSessionStatus": "CLOSE" if shut else "OPEN",
                 "nextSessionDate": later.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
             }
         if path == DAILY_SCHEDULE_PATH:
@@ -2189,6 +2287,33 @@ def test_the_stream_flag_presses_the_same_button_as_the_window(
     )
 
 
+def test_the_assembly_says_nothing_about_the_token_before_the_broker_answers(
+    tmp_path: pathlib.Path, foreign_loggers_clean: None
+) -> None:
+    """Сборка (`_live_feed`) о токене до ответа брокера не говорит ничего (B-120).
+
+    Файл с токеном, где дата выпуска давно прошла, при запуске не читается
+    и плашки не даёт: прежняя плашка «истёк» по дате из файла врала бы, если
+    дата неверна, — а решает ответ брокера на обмен.
+    """
+    from broker.secret import Secret
+    from broker.token_store import TokenStore
+    from broker.tokens import TokenScope
+
+    userdata = tmp_path / "userdata"
+    TokenStore(userdata).save(
+        Secret("FAKE-assembly-5e2d-NOT-A-REAL-TOKEN"), TokenScope.TRADE,
+        issued_at=datetime.now(timezone.utc) - timedelta(days=400),
+    )
+    port: Any = FakePort()
+    worker: Any = FakeWorker()
+
+    _live_feed(port, worker, userdata, Settings(), _arguments([]))
+
+    assert port.tokens == [], "окну сказано о токене до ответа брокера"
+    assert port.commands == [], "сборка нажала «Подключиться» за человека"
+
+
 def test_a_verbose_log_does_not_carry_the_handshake_token(
     tmp_path: pathlib.Path, monkeypatch, foreign_loggers_clean: None
 ) -> None:
@@ -2311,7 +2436,7 @@ class FakeHours:
         )
 
 
-def quiet_session(monkeypatch) -> None:
+def quiet_session(monkeypatch, *, market_open: Callable[[], bool] | None = None) -> None:
     """Сессия-заглушка: файл токена цел, закрытие ожидаемое (`await`).
 
     ⚠️ `close` именно ожидаемый. Заглушка с обычным `close` роняла звено
@@ -2320,11 +2445,13 @@ def quiet_session(monkeypatch) -> None:
 
     Расписание торгов отвечает по документации брокера (`ScheduleDesk`,
     `D-116`): без `read` звено шло дальше с упавшим расписанием.
+    `market_open` — идут ли торги в момент вопроса; `None` — идут всегда.
     """
 
     class Session(ScheduleDesk):
         def __init__(self, store: object) -> None:
             super().__init__()
+            self.market_open = market_open
 
         def stored(self) -> SimpleNamespace:
             return SimpleNamespace(permissions_were_loose=False, scope_notice=None)
@@ -2335,7 +2462,33 @@ def quiet_session(monkeypatch) -> None:
         def allow_token_retry(self) -> None:
             """Кнопка снимает запомненный отказ токена (`B-062`); дублёру снимать нечего."""
 
+        def after_commands(self, listener: object) -> None:
+            """Опрос счёта после команд (0070); дублёр команд не подаёт."""
+
+        def on_token_answer(self, listener: object) -> None:
+            """Плашка отказа брокера по токену; дублёр токен не обменивает."""
+
+        def reopen_orders(self) -> tuple[str, ...]:
+            """Открытие торгов снимает ночные «неверный адрес» (26.12.2026); дублёру нечего."""
+            return ()
+
+        async def search_trades(self, query: object) -> TradesPage:
+            """Список сделок счёта (F-004): `TRADE_RECORDS` одной страницей, спрос записан."""
+            TRADE_SEARCHES.append(query)
+            records = tuple(TRADE_RECORDS)
+            return TradesPage(
+                records=records, total_records=len(records), total_pages=int(bool(records))
+            )
+
+    TRADE_SEARCHES.clear()
+    TRADE_RECORDS.clear()
     monkeypatch.setattr(live_feed, "BrokerSession", Session)
+
+
+#: Запросы списка сделок счёта к дублёру сессии (`quiet_session`).
+TRADE_SEARCHES: list[object] = []
+#: Строки списка сделок, которые отдаёт дублёр сессии; пусто — сделок нет.
+TRADE_RECORDS: list[TradeRecord] = []
 
 
 def hourly_feed(monkeypatch, stream: FakeStream, worker, heard: Heard, hours) -> LiveFeed:
@@ -3588,6 +3741,31 @@ def test_the_assembly_wires_both_the_switch_and_the_retarget(
         "смена инструмента до звена не доходит: поток останется на инструменте, "
         "выбранном при сборке"
     )
+    assert port.backfills is True, (
+        "сборка не обещала порту догрузку на подключении: первый ход соберётся "
+        "до неё, и хвост, подтверждённый брокером, в среднюю не войдёт (B-116)"
+    )
+
+
+def test_the_assembly_wires_the_live_desks_without_building_anything(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    """Бой (Э4 2в): сборка даёт порту, чем собирать исполнитель, — и только это.
+
+    Исполнитель собирается по команде «Включить бой», а не при запуске:
+    при сборке сессии нет, токен не прочитан, и бой честно недоступен
+    словами «подключения нет» — не заявкой и не трассировкой.
+    """
+    from app.live_trading import LiveDesks
+
+    spy = token_store_spy(monkeypatch)
+    port: Any = FakePort()
+    worker: Any = FakeWorker()
+    _live_feed(port, worker, tmp_path / "userdata", Settings(), _arguments([]))
+    assert isinstance(port.desks, LiveDesks), "боевая сторона порту не проведена"
+    refusal = port.desks.refusal()
+    assert refusal is not None and "Подключения к брокеру нет" in refusal, refusal
+    assert not spy, "сборка тронула токен до команды"
 
 
 def _connection_callers() -> set[str]:
@@ -3694,12 +3872,14 @@ def watch_of(
     every: float = 0.001,
     exchange_margin: Callable[[], Any] | None = None,
     halts: list[tuple[str, str]] | None = None,
+    positions: list[tuple[str, int | None]] | None = None,
 ):
     """Опрос счёта с мгновенным темпом и двумя списками: деньги и строки журнала.
 
     `halts` — куда складывать остановки робота. Довод, а не четвёртое
     возвращаемое значение: остановка нужна одной проверке из тридцати,
-    а распаковку по три поменяли бы все.
+    а распаковку по три поменяли бы все. `positions` — то же для позиции
+    по инструменту, которую опрос отдаёт порту (`B-097`).
     """
     money: list[Any] = []
     said: list[tuple[str, str, DecisionLevel]] = []
@@ -3708,7 +3888,7 @@ def watch_of(
         cast(Any, account),
         ticker=ticker,
         watchers=live_feed.FundsWatchers(
-            funds=money.append,
+            funds=lambda _account, value: money.append(value),
             say=lambda event, reason, level: said.append((event, reason, level)),
             halt=lambda event, reason: halts.append((event, reason)),
             # Подставной порт: остановлен ровно тогда, когда `halt` уже
@@ -3716,6 +3896,9 @@ def watch_of(
             # читает то, что положил `halt`), и без этого проверки жалобы
             # про счёт зеленели бы на постоянном «робот работает».
             halted=lambda: bool(halts),
+            position=None if positions is None else (
+                lambda ticker, signed: positions.append((ticker, signed))
+            ),
         ),
         every=timedelta(seconds=every),
         exchange_margin=cast(Any, exchange_margin),
@@ -3788,6 +3971,27 @@ def test_a_gap_in_the_snapshot_yields_no_money_at_all(kwargs: dict, what: str) -
     snapshot = account_snapshot(**kwargs)
     assert live_feed.funds_of(snapshot, "MXU6") is None
     assert what in snapshot.funds_missing()
+
+
+def test_each_snapshot_tells_the_port_the_position_of_the_instrument() -> None:
+    """B-097: позиция по инструменту из снимка уходит порту — и при неполных деньгах.
+
+    Запомненную позицию боя порт сверяет по ней (`HistoryPort.position_read`);
+    снимок без рублей деньгам не годится, а позиция в нём та же правда.
+    """
+    positions: list[tuple[str, int | None]] = []
+    account = FakeAccount(
+        account_snapshot(quantity=0.0, free=None), account_snapshot(quantity=-2.0)
+    )
+    watch, _money, _said = watch_of(account, positions=positions)
+
+    async def scenario() -> None:
+        watch.start()
+        await until(lambda: ("MXU6", -2) in positions)
+        await watch.aclose()
+
+    asyncio.run(scenario())
+    assert positions[0] == ("MXU6", 0), "позиция неполного снимка порту не отдана"
 
 
 # --- ГО под контракт до первого входа (`D-046`, 05.09.2026) ---
@@ -3863,12 +4067,33 @@ def test_the_handed_margin_is_used_only_when_the_broker_said_nothing() -> None:
     assert money.margin_per_contract == 99_999.0
 
 
-def test_the_estimate_is_announced_as_an_estimate_in_the_journal() -> None:
-    """Оценка названа оценкой вслух: движку уходит просто число, отличить нечем.
+def margin_lines(said: list[tuple[str, str, DecisionLevel]]) -> list[str]:
+    """Строки журнала решений про ГО — их в бою быть не должно (заказчик, 18.11.2026)."""
+    return [
+        f"{event}: {reason}"
+        for event, reason, _ in said
+        if "Гарантийное обеспечение" in event or "ГО под контракт" in reason
+    ]
+
+
+def margin_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Записи технического лога про ГО под контракт."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == "app.live_feed"
+        and "Гарантийное обеспечение под контракт" in record.getMessage()
+    ]
+
+
+def test_the_estimate_is_announced_as_an_estimate_in_the_technical_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Оценка названа оценкой — в техническом логе, а не в журнале решений.
 
     `AccountFunds.margin_per_contract` — `float`, и ответ брокера от нашей
-    прикидки в нём неразличим. Строка журнала — единственное место, где
-    владелец счёта узнаёт, что объём заявки посчитан по оценке.
+    прикидки в нём неразличим. Строка про ГО в журнал решений боя не идёт
+    (просьба заказчика 18.11.2026), но в техлоге остаётся и названа оценкой.
     """
     account = FakeAccount(account_snapshot(quantity=0.0))
     watch, money, said = watch_of(
@@ -3877,22 +4102,21 @@ def test_the_estimate_is_announced_as_an_estimate_in_the_journal() -> None:
 
     async def scenario() -> None:
         watch.start()
-        await until(
-            lambda: any(
-                row[0] == "Гарантийное обеспечение под контракт" for row in said
-            )
-        )
+        await until(lambda: bool(margin_records(caplog)))
         await watch.aclose()
 
-    asyncio.run(scenario())
-    about = [row for row in said if row[0] == "Гарантийное обеспечение под контракт"]
-    assert about, f"про ГО не сказано ни строки: {said}"
-    event, reason, level = about[0]
-    assert "ОЦЕНКА" in reason, reason
-    assert level is DecisionLevel.WARNING, "оценка подана как обычное событие"
+    with caplog.at_level(logging.INFO, logger="app.live_feed"):
+        asyncio.run(scenario())
+    assert not margin_lines(said), f"ГО попало в журнал решений: {said}"
+    records = margin_records(caplog)
+    assert records, "про ГО в техлоге не сказано ни строки"
+    assert "ОЦЕНКА" in records[0].getMessage(), records[0].getMessage()
+    assert records[0].levelno == logging.WARNING, "оценка подана как обычное событие"
 
 
-def test_an_open_position_is_not_replaced_by_the_estimate() -> None:
+def test_an_open_position_is_not_replaced_by_the_estimate(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Есть позиция — берётся ответ брокера, а не оценка: она грубее вдвое."""
     account = FakeAccount(account_snapshot())
     watch, money, said = watch_of(
@@ -3904,10 +4128,14 @@ def test_an_open_position_is_not_replaced_by_the_estimate() -> None:
         await until(lambda: bool(money))
         await watch.aclose()
 
-    asyncio.run(scenario())
+    with caplog.at_level(logging.INFO, logger="app.live_feed"):
+        asyncio.run(scenario())
     assert money[0].margin_per_contract == 13_750.0, "оценка вытеснила ответ брокера"
-    about = [row for row in said if row[0] == "Гарантийное обеспечение под контракт"]
-    assert about and "ОЦЕНКА" not in about[0][1], about
+    assert not margin_lines(said), f"ГО попало в журнал решений: {said}"
+    records = margin_records(caplog)
+    assert records, "про ГО в техлоге не сказано ни строки"
+    assert "ОЦЕНКА" not in records[0].getMessage(), records[0].getMessage()
+    assert records[0].levelno == logging.INFO
 
 
 def test_the_exchange_is_not_asked_on_every_snapshot() -> None:
@@ -4115,15 +4343,19 @@ def test_a_portfolio_that_answers_again_is_announced() -> None:
     assert events == [
         "Состояние счёта не получено",
         "Состояние счёта получено",
-        # Порядок строк — это порядок чтения. Про обеспечение говорится
-        # **после** того, как снимок признан годным: строка про ГО впереди
-        # жалобы объясняла бы владельцу счёта не то, из-за чего робот не входит.
-        "Гарантийное обеспечение под контракт",
+        # Строки про ГО в журнале решений боя нет: просьба заказчика
+        # 18.11.2026, она уходит в технический лог.
     ], events
 
 
 def test_an_incomplete_snapshot_is_not_half_a_snapshot() -> None:
-    """Половина ответа в движок не уходит: она читается как целое."""
+    """Половина ответа в движок не уходит: она читается как целое.
+
+    Строка называет недостающие поля **и** вероятную причину: опрос идёт без
+    кода биржи (`D-047`, `/risk` 04.11.2026 22:35, находка 3), и при рублях
+    на двух рынках снимок неполон, хотя имена полей верны. Мутация молчания:
+    убрать фразу о нескольких рынках и `D-047`.
+    """
     account = FakeAccount(account_snapshot(equity=None))
     watch, money, said = watch_of(account)
 
@@ -4134,7 +4366,10 @@ def test_an_incomplete_snapshot_is_not_half_a_snapshot() -> None:
 
     asyncio.run(scenario())
     assert money == []
-    assert "размер счёта" in said[0][1], said[0][1]
+    # Недостающее названо именно в «не хватает …», а не где-то в последствии
+    # (мутация: список полей выпал, «размер счёта» осталось в хвосте строки).
+    assert "не хватает размер счёта." in said[0][1], said[0][1]
+    assert "несколько рынков" in said[0][1] and "(D-047)" in said[0][1], said[0][1]
 
 
 def test_a_broken_parser_is_logged_as_ours_not_blamed_on_the_broker(caplog) -> None:
@@ -4217,7 +4452,7 @@ def link_with_funds(monkeypatch, port, stream: FakeStream, tmp_path: pathlib.Pat
     monkeypatch.setattr(live_feed, "RETRY_FIRST", 0.0)
     monkeypatch.setattr(live_feed, "RETRY_CAP", 0.0)
     link = link_of(port, FakeWorker(), tmp_path / "userdata")
-    link.deliver_funds_to(lambda funds: None)
+    link.deliver_funds_to(lambda _account, _funds: None)
     return link, watches
 
 
@@ -4327,7 +4562,7 @@ def test_the_account_poll_is_queued_before_the_backfill(
     monkeypatch.setattr(live_feed, "FundsWatch", OrderedWatch)
     monkeypatch.setattr(live_feed, "candle_stream", stream)
     link = link_of(port, FakeWorker(), tmp_path / "userdata")
-    link.deliver_funds_to(lambda funds: None)
+    link.deliver_funds_to(lambda _account, _funds: None)
 
     async def scenario() -> None:
         assert link.switch(True) is None
@@ -4401,5 +4636,228 @@ def test_without_a_receiver_the_link_never_asks_about_the_account(
     schedule_was_asked()
 
 
+def test_the_program_assembly_hands_the_account_snapshot_to_the_port(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    """Э4 2г (`D-044`, правка 9.1 гейта): сборка программы проводит опрос счёта в порт.
+
+    Стережёт **проводку**, а не порт: собирает звено настоящая сборка
+    `app/main.py::_live_feed`, опрос счёта — настоящий `FundsWatch`, подставлены
+    только сеть и брокер. Порт получает номер договора из снимка отдельным
+    доводом и деньги счёта. Без этого снимка бой не включается никогда.
+
+    Мутации, обязанные ронять проверку: убрать `link.deliver_funds_to(...)`
+    из `_live_feed` — опрос не собирается, порт снимка не получает; перенести
+    вызов после `port.stream(True)` — то же при ключе `--stream`; потерять
+    номер договора по дороге (`FundsWatch` отдаёт пустую строку) — сверка
+    «тот же счёт» в сборке боя откажет на каждом включении.
+
+    Подключаются **ночью, при закрытой бирже** (владелец 26.12.2026, суббота
+    00:22): поток ждёт открытия торгов, первого снимка нет. Сломается:
+    подключился ночью или в выходные — сделки счёта не грузятся, «Сделки
+    на бирже» не обновляются до открытия торгов. Открытие поток проходит
+    через «подключаемся» и первый снимок — опрос сделок после него один,
+    а не два; «Отключиться» снимает и его.
+
+    Счёт — тем же правилом («читать и ночью», владелец 26.12.2026). Сломается:
+    подключился ночью — «Счёт у брокера» пишет «ещё не прочитан ни разу»,
+    свободных средств и ГО не видно до открытия торгов. На открытии снимок
+    счёта спрашивается сразу, а не через полминуты (шаг 2 порядка
+    восстановления, `DOMAIN.md` §7), и опрос счёта один.
+    """
+    socket = FakeSocket([wire(snapshot(MINUTE_A, close=100.0, turnover=1000.0))])
+    market = {"open": False}
+    quiet_session(monkeypatch, market_open=lambda: market["open"])
+    # Ожидание открытия и память статуса торгов — без пауз: открытие видно
+    # на следующей проверке расписания, а не через пять минут.
+    monkeypatch.setattr(live_feed, "CLOSED_WAIT_MAX", 0.01)
+    monkeypatch.setattr(live_feed, "CLOSED_WAIT_MIN", 0.0)
+    monkeypatch.setattr("broker.schedule.STATUS_MAX_AGE", timedelta(0))
+    monkeypatch.setattr("broker.schedule.STATUS_MIN_AGE", timedelta(0))
+    monkeypatch.setattr(live_feed, "TokenStore", lambda directory: directory)
+    monkeypatch.setattr(live_feed, "Backfiller", lambda *a, **k: SimpleNamespace(
+        start=lambda boundary: None, request_stop=lambda: None, aclose=_noop_aclose,
+    ))
+    monkeypatch.setattr(live_feed, "History", lambda session: session)
+    monkeypatch.setattr(
+        live_feed, "Account", lambda session, exchange=None: FakeAccount(account_snapshot())
+    )
+    monkeypatch.setattr(live_feed, "candle_stream", FakeStream(socket))
+
+    async def contract(self: object) -> PortfolioRead:
+        return PortfolioRead("9876543", datetime.now(tz=timezone.utc), Holdings("9876543", ()))
+
+    # Номер договора для сделок счёта — из портфеля; дублёр сессии портфеля не знает.
+    monkeypatch.setattr(live_feed.LiveLink, "_portfolio_account", contract)
+    port: Any = FakePort()
+    worker: Any = FakeWorker()
+    link = _live_feed(port, worker, tmp_path / "userdata", Settings(), _arguments([]))
+    TRADE_RECORDS.append(TradeRecord(
+        trade_num=21, order_num=7, ticker="MXH7", class_code="SPBFUT", side=OrderSide.BUY,
+        traded_at=MINUTE_A, price=100.0, quantity=1, volume=None,
+    ))
+
+    async def scenario() -> None:
+        assert link.switch(True) is None
+        # F-004: сборка включает и загрузку сделок счёта. Строку
+        # `link.load_account_trades()` из `_live_feed` убрали → сделок счёта
+        # не грузится никогда, и реальных сделок в окне нет.
+        await settle(lambda: bool(TRADE_SEARCHES), "ночью сделки счёта запрошены у брокера")
+        # Записанное — в «Сделки» проходом окна: ночью свечей, которые его
+        # ведут, нет до открытия торгов.
+        await settle(lambda: bool(port.refreshed), "ночью окно попросили перечитать «Сделки»")
+        # Ночью и счёт: без снимка «Счёт у брокера» — «не прочитан ни разу».
+        await settle(lambda: bool(port.accounts), "ночью снимок счёта дошёл до порта")
+        assert port.connection is Connection.MARKET_CLOSED, port.connection
+        assert not port.leads, "первый снимок потока пришёл при закрытой бирже"
+        market["open"] = True
+        # Опрос — раз в полминуты, ночной снимок один: второй за секунды бывает
+        # только от немедленного захода на первом снимке потока (шаг 2, DOMAIN §7).
+        await settle(lambda: len(port.accounts) > 1,
+                     "на открытии торгов снимок счёта запрошен сразу")
+        assert (len(polls()), len(polls("FundsWatch._ride"))) == (1, 1), (
+            "после открытия торгов опрос сделок счёта или опрос счёта не один"
+        )
+        assert link.switch(False) is None
+        await settle(lambda: not polls() and not polls("FundsWatch._ride"),
+                     "«Отключиться» сняло опрос сделок счёта и опрос счёта")
+        await link.aclose()
+
+    asyncio.run(scenario())
+    account, money = port.accounts[0]
+    assert account == "9876543", f"номер договора не дошёл до порта: {account!r}"
+    assert isinstance(money, AccountFunds), money
+    assert (money.equity, money.free) == (210_850.0, 248_500.0), money
+    # B-097: позиция по инструменту тем же снимком — запомненная позиция боя по ней.
+    assert port.positions, "позиция из снимка счёта не дошла до порта"
+
+
 async def _noop_aclose() -> None:
     pass
+
+
+def polls(loop: str = "AccountTradesWatch._ride") -> list[asyncio.Task[Any]]:
+    """Идущие опросы — задачи цикла `loop` в цикле событий; умолчание — сделки счёта."""
+    return [
+        task for task in asyncio.all_tasks()
+        if not task.done() and getattr(task.get_coro(), "__qualname__", "") == loop
+    ]
+
+
+@pytest.mark.parametrize(
+    "switched_off_overnight", [False, True], ids=["stayed-connected", "switched-off-overnight"]
+)
+def test_a_night_gateway_404_on_orders_is_forgotten_at_the_market_open(
+    tmp_path: pathlib.Path, monkeypatch, switched_off_overnight: bool
+) -> None:
+    """Ночная страница шлюза на чтение заявки не гасит подачу на весь день (26.12.2026).
+
+    Сломается → ночью шлюз брокера ответил 404 без кода на чтение заявки (опрос
+    счёта идёт и при закрытой бирже) → утром первая заявка робота отказана
+    «неверный адрес», робот встал до перезапуска. Вторая половина — днём
+    переподключение пометку не снимает: неверный адрес не дёргается заново
+    на каждом подключении.
+
+    Второй вариант — «Отключиться» ночью и «Подключиться» утром: сеанс тот же,
+    пометка в нём та же, и «нет связи» между ними открытия торгов не отменяет.
+    Сломается → человек, выключивший программу на ночь, утром видит отказ
+    «неверный адрес» на первой заявке.
+
+    Снятие пометки — не возобновление: робота, вставшего на отказе, возобновляет
+    только человек (`HistoryPort.resume`, решение 0014). Сломается → робот,
+    вчера остановленный «неверным адресом», утром сам подаёт заявки.
+
+    Сессия настоящая, на подставном транспорте; поток — заглушка, состояния
+    связи — через получателя, которого звено отдало потоку при сборке. Путь
+    от потока к нему («биржа закрыта» → «подключаемся» → первый снимок)
+    стережёт `test_the_program_assembly_hands_the_account_snapshot_to_the_port`.
+    """
+    gateway = {"down": True}
+    userdata = tmp_path / "userdata"
+    broker, wire = gateway_broker(userdata, gateway)
+    port: Any = FakePort()
+    link, feeds = still_link(monkeypatch, broker, port, userdata)
+
+    async def scenario() -> tuple[int, int]:
+        assert link.switch(True) is None
+        show = feeds[0].connection
+        # Ночь: опрос счёта спрашивает статус заявки робота, отвечает шлюз.
+        show(Connection.MARKET_CLOSED)
+        with pytest.raises(WrongAddress):
+            await broker.order_status(uuid4())
+        gateway["down"] = False
+        if switched_off_overnight:
+            assert link.switch(False) is None
+            assert port.connection is Connection.OFFLINE, port.connection
+            assert link.switch(True) is None
+        # Открытие торгов: «подключаемся» → первый снимок.
+        show(Connection.RECONNECTING)
+        show(Connection.ONLINE)
+        await broker.create_order(MARKET_BUY, record=Journal(wire))
+        morning = len(wire.commands())
+        # День: шлюз снова не знает адреса, связь рвётся и возвращается.
+        gateway["down"] = True
+        with pytest.raises(WrongAddress):
+            await broker.order_status(uuid4())
+        show(Connection.RECONNECTING)
+        show(Connection.ONLINE)
+        with pytest.raises(WrongAddress):
+            await broker.create_order(MARKET_BUY, record=Journal(wire))
+        await link.aclose()
+        return morning, len(wire.commands())
+
+    morning, day = asyncio.run(scenario())
+    assert morning == 1, "на открытии торгов заявка робота к брокеру не ушла"
+    assert day == 1, "днём переподключение сняло пометку, и заявка ушла на неверный адрес"
+    told = [reason for _event, reason, _level in port.notes if "Торги открылись" in reason]
+    assert len(told) == 1, f"об открытии адресов заявок сказано не один раз: {port.notes}"
+    assert ADDRESS_SENSITIVE[ORDERS_PATH][0] in told[0], told[0]
+    assert port.resumed == 0, "открытие торгов само возобновило робота: возобновляет человек"
+
+
+def still_link(
+    monkeypatch, broker: BrokerSession, port: FakePort, userdata: pathlib.Path
+) -> tuple[LiveLink, list[Watchers]]:
+    """Звено на сессии `broker` с потоком, который ничего не читает.
+
+    От потока нужен только приём получателей (второе в возврате — они);
+    «Отключиться» он отвечает «нет связи», как настоящий (`LiveFeed.request_stop`).
+    """
+    feeds: list[Watchers] = []
+
+    def still_feed(*_args: object, watchers: Watchers, **_kwargs: object) -> SimpleNamespace:
+        feeds.append(watchers)
+        return SimpleNamespace(
+            follow=lambda hours: None, pace=lambda lag: None, start=lambda: None,
+            request_stop=lambda: watchers.connection(Connection.OFFLINE),
+            aclose=_noop_aclose,
+        )
+
+    monkeypatch.setattr(live_feed, "BrokerSession", lambda directory: broker)
+    monkeypatch.setattr(live_feed, "TokenStore", lambda directory: directory)
+    monkeypatch.setattr(live_feed, "LiveFeed", still_feed)
+    monkeypatch.setattr(live_feed, "Backfiller", lambda *a, **k: SimpleNamespace(
+        start=lambda boundary: None, request_stop=lambda: None, aclose=_noop_aclose,
+    ))
+    return link_of(port, FakeWorker(), userdata), feeds
+
+
+def gateway_broker(
+    userdata: pathlib.Path, gateway: dict[str, bool]
+) -> tuple[BrokerSession, Wire]:
+    """Настоящая сессия на подставном транспорте с токеном на торговлю.
+
+    Пока `gateway["down"]`, на статус заявки отвечает шлюз — 404 без кода
+    брокера; остальное — как брокер (`answer_like_a_broker`).
+    """
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if gateway["down"] and (request.method, request.url.path) == STATUS:
+            return httpx.Response(404, text=GATEWAY_404)
+        return answer_like_a_broker(request)
+
+    wire = Wire(reply)
+    userdata.mkdir()
+    store = TokenStore(userdata)
+    store.save(Secret(FAKE_REFRESH), TokenScope.TRADE, issued_at=START - timedelta(days=1))
+    return open_session(store, wire, attempts=1), wire

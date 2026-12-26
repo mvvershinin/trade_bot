@@ -35,7 +35,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from ui.chart.glyphs import GlyphStyle, draw_marker
+from ui.chart.glyphs import ACCOUNT_KINDS, ACCOUNT_REACH, GlyphStyle, draw_marker
 from ui.chart.protocol import ChartSurface, ExpandHandler, HoverHandler, SpanHandler
 from ui.chart.timeline import Timeline
 from ui.formatting import fmt_number, to_msk
@@ -46,11 +46,13 @@ from ui.models import (
     ChartSpan,
     ContractSeam,
     Layer,
+    LevelKind,
     LinePoint,
     Marker,
     MarkerKind,
     PriceLevel,
     Shade,
+    ShadeKind,
     TradePath,
 )
 from ui.theme import Theme, current as current_theme, text_on
@@ -67,6 +69,11 @@ DEFAULT_VISIBLE = 90
 # Уже этого пропуск на экране не подписывается: надпись не влезает и легла бы
 # на соседние свечи. Сам пропуск при этом виден — там пусто.
 GAP_CAPTION_WIDTH = 34
+
+# Непрозрачность меток и линий сделок прежних заходов боя (B-100): видны,
+# но читаются фоном рядом с яркими метками текущего захода. Оформление,
+# а не торговое число.
+EARLIER_RUN_OPACITY = 0.4
 
 # Протяжка короче этого — щелчок, а не выделение. Рука дрожит на любом нажатии,
 # и без порога каждый щелчок правой кнопкой давал бы отрезок случайной ширины.
@@ -106,6 +113,22 @@ DENSE_STEP = 2.0
 # (штрих вчетверо длиннее) и от границ пропуска — иначе три разных пунктира
 # на одном экране читаются как один.
 CROSSHAIR_DASH = (2.0, 3.0)
+
+#: Линия уровня по виду: уровень выхода — штрихом, цена включения скользящего
+#: тейка — штрихпунктиром (`B-103`). Включение — ещё не уровень, и два штриха
+#: одной формы читались бы как два уровня выхода.
+LEVEL_PEN: dict[LevelKind, Qt.PenStyle] = {LevelKind.ACTIVATION: Qt.PenStyle.DashDotLine}
+
+#: Линия сделки по слою: толщина и штрих. Прогноз — штрихи, сделка расчёта
+#: и робота — сплошная. У заявок счёта (`Layer.ACCOUNT`) линии нет и быть
+#: не должно: точечные линии пар тянулись через дни, владелец счёта назвал
+#: их паутиной (26.12.2026). Слоя нет в таблице — линия не рисуется, даже
+#: если её кто-то передаст (`_draw_paths`).
+PATH_PEN: dict[Layer, tuple[float, Qt.PenStyle]] = {
+    Layer.PLAN: (1.4, Qt.PenStyle.DashLine),
+    Layer.FACT: (1.4, Qt.PenStyle.SolidLine),
+    Layer.ROBOT: (1.6, Qt.PenStyle.SolidLine),
+}
 
 
 @dataclass(slots=True)
@@ -161,9 +184,9 @@ class PainterChartSurface(QWidget, ChartSurface):
         self._average_stamps: list[float] = []
         self._average_places: list[float] | None = None
         self._average_label = ""
-        self._markers: dict[Layer, list[Marker]] = {Layer.PLAN: [], Layer.FACT: []}
-        self._paths: dict[Layer, list[TradePath]] = {Layer.PLAN: [], Layer.FACT: []}
-        self._visible: dict[Layer, bool] = {Layer.PLAN: True, Layer.FACT: True}
+        self._markers: dict[Layer, list[Marker]] = {layer: [] for layer in Layer}
+        self._paths: dict[Layer, list[TradePath]] = {layer: [] for layer in Layer}
+        self._visible: dict[Layer, bool] = dict.fromkeys(Layer, True)
         self._levels: list[PriceLevel] = []
         self._shades: list[Shade] = []
         self._seams: list[ContractSeam] = []
@@ -244,12 +267,10 @@ class PainterChartSurface(QWidget, ChartSurface):
         self._take_average(data.average)
         self._average_label = data.average_label
         self._markers = {
-            Layer.PLAN: [m for m in data.markers if m.layer is Layer.PLAN],
-            Layer.FACT: [m for m in data.markers if m.layer is Layer.FACT],
+            layer: [m for m in data.markers if m.layer is layer] for layer in Layer
         }
         self._paths = {
-            Layer.PLAN: [p for p in data.paths if p.layer is Layer.PLAN],
-            Layer.FACT: [p for p in data.paths if p.layer is Layer.FACT],
+            layer: [p for p in data.paths if p.layer is layer] for layer in Layer
         }
         self._levels = list(data.levels)
         self._shades = list(data.shades)
@@ -841,12 +862,25 @@ class PainterChartSurface(QWidget, ChartSurface):
         self._draw_crosshair(painter, plot, low, high)
         painter.end()
 
+    def _shade_edges(self, shade: Shade, plot: QRectF) -> tuple[float, float]:
+        """Края полосы по оси — **между** свечами, а не по их серединам.
+
+        `shade.start` и `shade.end` — отметки первой и последней молчащей
+        свечи (`app/convert.py::shades_of`), то есть места свечей на оси.
+        Полоса накрывает эти свечи целиком: на полсвечи влево от первой
+        и вправо от последней. Прежде края стояли по серединам: свечи
+        на краю окна резались пополам, а молчание в одну свечу давало
+        полосу нулевой ширины (B-123, снимок владельца 21.12.2026).
+        """
+        left = self._x_of_index(self._index_of_time(shade.start) - 0.5, plot)
+        right = self._x_of_index(self._index_of_time(shade.end) + 0.5, plot)
+        return left, right
+
     def _draw_shades(self, painter: QPainter, plot: QRectF) -> None:
         font = QFont(self.font())
         font.setPointSizeF(max(font.pointSizeF() - 1.5, 6.0))
         for shade in self._shades:
-            left = self._x_of_index(self._index_of_time(shade.start), plot)
-            right = self._x_of_index(self._index_of_time(shade.end), plot)
+            left, right = self._shade_edges(shade, plot)
             if right < plot.left() or left > plot.right():
                 continue
             box = QRectF(
@@ -854,13 +888,16 @@ class PainterChartSurface(QWidget, ChartSurface):
                 min(right, plot.right()) - max(left, plot.left()), plot.height(),
             )
             painter.fillRect(box, self._theme.qcolor(self._theme.shade_color(shade.kind), 40))
-            if box.width() > 90:
+            # Ниже подписи графика: `_draw_caption` занимает строку от
+            # top + 2 высотой 18 и кладёт под неё подложку, которая
+            # рисуется позже и закрывала подпись полосы.
+            room = box.adjusted(4, 22, -4, 0)
+            text = shade_caption(shade, QFontMetrics(font), room.width())
+            if text:
                 painter.setFont(font)
                 painter.setPen(QPen(self._theme.qcolor(self._theme.text_dim, 200)))
                 painter.drawText(
-                    box.adjusted(4, 2, -4, 0),
-                    int(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter),
-                    shade.note or shade.kind.label,
+                    room, int(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter), text,
                 )
                 painter.setFont(self.font())
 
@@ -1111,18 +1148,21 @@ class PainterChartSurface(QWidget, ChartSurface):
 
     def _draw_paths(self, painter: QPainter, plot: QRectF, low: float, high: float) -> None:
         for layer, paths in self._paths.items():
-            if not self._visible.get(layer, True):
+            pen_of_layer = PATH_PEN.get(layer)
+            if pen_of_layer is None or not self._visible.get(layer, True):
                 continue
             for path in paths:
                 color = QColor(self._theme.plan if layer is Layer.PLAN else self._theme.fact)
-                if path.profitable is not None and layer is Layer.FACT:
+                # Цвет результата — где он задан. У «Прогноза» он задан только
+                # у расчёта прежнего контракта (`TradePath`), живой — цветом слоя.
+                if path.profitable is not None:
                     color = QColor(self._theme.success if path.profitable else self._theme.danger)
                 pen = QPen(color)
-                pen.setWidthF(1.4)
-                pen.setStyle(
-                    Qt.PenStyle.DashLine if layer is Layer.PLAN else Qt.PenStyle.SolidLine
-                )
+                width, style = pen_of_layer
+                pen.setWidthF(width)
+                pen.setStyle(style)
                 painter.setPen(pen)
+                painter.setOpacity(EARLIER_RUN_OPACITY if path.earlier_run else 1.0)
                 painter.drawLine(
                     QPointF(
                         self._x_of_index(self._index_of_time(path.entry_time), plot),
@@ -1133,6 +1173,7 @@ class PainterChartSurface(QWidget, ChartSurface):
                         self._y_of_price(path.exit_price, plot, low, high),
                     ),
                 )
+        painter.setOpacity(1.0)
 
     def _draw_levels(self, painter: QPainter, plot: QRectF, low: float, high: float) -> None:
         font = QFont(self.font())
@@ -1144,7 +1185,7 @@ class PainterChartSurface(QWidget, ChartSurface):
             color = QColor(self._theme.level_color(level.kind))
             pen = QPen(color)
             pen.setWidthF(1.3)
-            pen.setStyle(Qt.PenStyle.DashLine)
+            pen.setStyle(LEVEL_PEN.get(level.kind, Qt.PenStyle.DashLine))
             painter.setPen(pen)
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             chip = QRectF(plot.right() + 1, y - 8, AXIS_WIDTH - 3, 16)
@@ -1161,14 +1202,18 @@ class PainterChartSurface(QWidget, ChartSurface):
             painter.setPen(QPen(QColor(self._theme.text_dim)))
             # Подпись ниже линии: сверху у левого края стоит подпись инструмента,
             # и уровень, попавший под самый верх графика, перекрывал бы её.
+            # Ширина — по области графика: подпись «уровень программы, у брокера
+            # свой» (`B-103`) в прежние 200 точек не влезала и резалась молча.
             painter.drawText(
-                QRectF(plot.left() + 4, y + 2, 200, 14),
+                QRectF(plot.left() + 4, y + 2, max(plot.width() - 8, 0), 14),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                 level.label or level.kind.label,
             )
 
     def _draw_markers(self, painter: QPainter, plot: QRectF, low: float, high: float) -> None:
-        for layer in (Layer.PLAN, Layer.FACT):
+        # Заявки на счёте у брокера (`Layer.ACCOUNT`) — последними, поверх:
+        # это то, что было на самом деле, и прятать его под расчётом нельзя.
+        for layer in (Layer.PLAN, Layer.FACT, Layer.ROBOT, Layer.ACCOUNT):
             if not self._visible.get(layer, True):
                 continue
             for marker in self._markers.get(layer, []):
@@ -1189,7 +1234,32 @@ class PainterChartSurface(QWidget, ChartSurface):
         оставляла вторую старой, и рядом на экране оказывались метка и значок
         легенды, изображающие разное (`ui/chart/glyphs.py`).
         """
-        draw_marker(painter, point, marker.kind, layer, GlyphStyle(self._theme, self.font()))
+        # Сделка прежнего захода боя — приглушённой, как её строка в «Сделках» (B-100).
+        painter.setOpacity(EARLIER_RUN_OPACITY if marker.earlier_run else 1.0)
+        draw_marker(
+            painter, point, marker.kind, layer,
+            GlyphStyle(self._theme, self.font(), shaped=marker.shaped),
+        )
+        painter.setOpacity(1.0)
+        if marker.kind in ACCOUNT_KINDS and marker.text:
+            self._draw_volume(painter, point, marker.text)
+
+    def _draw_volume(self, painter: QPainter, point: QPointF, text: str) -> None:
+        """Объём заявки счёта — мелко справа от треугольника (`Marker.text`).
+
+        Одна метка на заявку: без числа рядом продажа 11 и продажа 1 выглядели
+        бы одинаково, и сравнить с объёмом робота было бы не по чему.
+        """
+        font = QFont(self.font())
+        font.setPointSizeF(max(font.pointSizeF() - 1.5, 6.5))
+        painter.setFont(font)
+        painter.setPen(QPen(QColor(self._theme.text)))
+        painter.drawText(
+            QRectF(point.x() + ACCOUNT_REACH + 2, point.y() - 8, 40, 16),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            text,
+        )
+        painter.setFont(self.font())
 
     def _time_ticks(self, plot: QRectF) -> list[int]:
         """Индексы свечей, у которых подписано время. Реже, чем каждая свеча.
@@ -1393,12 +1463,46 @@ def _marker_offset(kind: MarkerKind, layer: Layer = Layer.FACT) -> float:
     в одной точке, и без разноса две метки сливаются в кляксу — как раз тогда,
     когда сравнить их и нужно.
     """
+    if kind in ACCOUNT_KINDS:
+        # Сделка счёта — вершиной ровно на цене сделки: цена здесь и есть
+        # то, ради чего метка стоит (`glyphs._draw_account`).
+        return ACCOUNT_REACH if kind is MarkerKind.ACCOUNT_BUY else -ACCOUNT_REACH
     extra = 15.0 if layer is Layer.PLAN else 0.0
     if kind is MarkerKind.ENTRY_LONG:
         return 16.0 + extra
     if kind is MarkerKind.REVERSAL:
         return 0.0 - extra
     return -16.0 - extra
+
+
+#: Самая короткая подпись полосы — для узкой полосы при отдалённом графике.
+SHADE_SHORT: dict[ShadeKind, str] = {
+    ShadeKind.OUTSIDE_WINDOW: "Вне окна",
+    ShadeKind.PAUSE: "Пауза",
+    ShadeKind.STOPPED: "Остановлен",
+}
+
+
+def shade_caption(shade: Shade, metrics: QFontMetrics, room: float) -> str:
+    """Подпись полосы, целиком влезающая в `room` пикселей; не влезает ни одна — "".
+
+    Цепочка от полной к короткой, порядок — данные: полная подпись
+    («Вне торгового окна: входов нет, позиция закрывается по концу окна»),
+    её голова до двоеточия («Вне торгового окна», «Нерабочий день»,
+    «Робот молчал» — так их пишет `app/convert.py::_quiet`), короткая
+    по виду полосы (`SHADE_SHORT`). Прежде полная подпись рисовалась при
+    любой полосе шире 90 пикселей, и при отдалении от неё оставался обрывок
+    посреди слова: «гового окна: входов нет, позиция закрывается по кон»
+    (снимок владельца счёта 26.12.2026). Полная причина видна при приближении
+    и в разборе участка (`ui/chart_panel.py`, строка «Затенено: …»).
+    """
+    full = shade.note or shade.kind.label
+    head = full.partition(":")[0].strip()
+    short = SHADE_SHORT.get(shade.kind, shade.kind.label)
+    for text in (full, head, short):
+        if text and metrics.horizontalAdvance(text) <= room:
+            return text
+    return ""
 
 
 def _nice_ticks(low: float, high: float, count: int) -> list[float]:

@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Терминал — вариант A: месяц и карточка даты</title>
+<link rel="stylesheet" href="common.css">
+<style>
+  .cal-a { display: grid; grid-template-columns: 490px 1fr; }
+  .cal-a .left { padding: 16px 20px 14px; border-right: 1px solid var(--raised); }
+  .cal-a .right { padding: 16px 20px 14px; background: var(--sheet); }
+  .mhead { display: flex; align-items: center; gap: 4px; margin-bottom: 10px; }
+  .mhead .m { font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; }
+  .mhead .m:hover { background: var(--raised); }
+  .wdh { display: grid; grid-template-columns: repeat(7, 64px); color: var(--text-faint); font-size: 12.5px; text-align: center; margin-bottom: 2px; }
+  .wdh span:nth-child(n+6) { color: var(--text-faint); }
+  .grid-a { display: grid; grid-template-columns: repeat(7, 64px); grid-auto-rows: 56px; }
+  .cell { position: relative; border-radius: 8px; cursor: pointer; }
+  .cell svg { display: block; }
+  .cell.ex { cursor: not-allowed; }
+  .cell:hover, .cell.hov { background: var(--sheet-hover); }
+  .cell .plus { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border-radius: 5px; display: none;
+    place-items: center; background: var(--accent-dim); color: var(--accent-ink); border: 0; padding: 0; cursor: pointer; }
+  .cell:hover .plus, .cell.hov .plus { display: grid; }
+  .cell .plus:hover { background: var(--accent); color: var(--on-accent); }
+  .day-big { font-size: 20px; font-weight: 600; margin: 2px 0 6px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; padding: 2px 10px; border-radius: 11px; background: var(--raised); color: var(--text-dim); }
+  .pill.on { background: #1f3a33; color: var(--profit); }
+  .pill.off { background: var(--sheet-2); color: var(--text-faint); border: 1px solid var(--raised); }
+  .block { background: var(--sheet-2); border: 1px solid var(--raised); border-radius: 8px; padding: 10px 12px; margin-top: 12px; }
+  .kind { font-size: 12px; padding: 1px 8px; border-radius: 9px; }
+  .kind.plan { background: var(--raised); color: var(--text-dim); }
+  .kind.rep { background: var(--accent-dim); color: var(--accent-ink-2); }
+  .kind.once { background: var(--accent); color: var(--on-accent); }
+  .tp-states { display: flex; gap: 22px; align-items: flex-start; }
+  .tp-states .cap { color: var(--text-faint); font-size: 12.5px; margin: 0 0 8px 2px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="page-head">
+    <div>
+      <div class="eyebrow">Терминал · макет оформления · 25.12.2026</div>
+      <h1>Вариант <b>A</b> — месяц и карточка даты</h1>
+      <p>Обычное настольное окно в две панели. Слева месяц: щелчок по дню — торгуем или нет, кольцо вокруг числа показывает сутки этого дня. Справа выбранная дата: какое время в ней действует, добавление времени и весь список. Циферблат открывается отдельным маленьким окном, как на образце.</p>
+    </div>
+    <nav class="variant-nav"><a href="index.html">Все</a><a class="on" href="variant-a.html">A</a><a href="variant-b.html">B</a><a href="variant-c.html">C</a></nav>
+  </div>
+
+  <!-- 1 -->
+  <section class="screen">
+    <div>
+      <div class="screen-label"><span class="n">1</span><span class="t">Настройки → вкладка «Торговое окно»</span><span class="s">760 × 640</span></div>
+      <div id="s1"></div>
+    </div>
+    <div class="notes">
+      <h3>Что изменилось</h3>
+      <ul>
+        <li>«Начало окна» и «Конец окна» стали одной строкой <b style="color:var(--text)">«Плановое время»</b>, рядом кнопка календаря.</li>
+        <li>Под строкой — сводка того, что лежит в календаре, чтобы не открывать его ради проверки.</li>
+        <li>Поле времени печатается с клавиатуры; значок часов справа открывает циферблат (щёлкните — работает).</li>
+        <li>Подсказка про конец окна говорит, что закрытие — в конце <b style="color:var(--text)">каждого</b> окна.</li>
+      </ul>
+      <p class="qt"><b>Qt:</b> QLineEdit с маской «99:99» + QToolButton со значком; сводка — ряд QLabel с QSS-рамкой. Дёшево.</p>
+    </div>
+  </section>
+
+  <!-- 2 -->
+  <section class="screen">
+    <div>
+      <div class="screen-label"><span class="n">2</span><span class="t">Окно «Торговые дни и дополнительное время»</span><span class="s">980 × 640 · щёлкайте по дням и по «＋»</span></div>
+      <div class="win" style="width:980px">
+        <div class="win-title"><span>Торговые дни и дополнительное время</span><span class="grow"></span><span class="wbtn">${I.x}</span></div>
+        <div class="cal-a">
+          <div class="left">
+            <div class="mhead">
+              <span class="m">Декабрь 2026 <span style="color:var(--text-dim)" id="caret1"></span></span>
+              <span style="flex:1"></span>
+              <span class="btn quiet sm">Сегодня</span>
+              <span class="icon-btn" id="prev"></span><span class="icon-btn" id="next"></span>
+            </div>
+            <div class="wdh"><span>пн</span><span>вт</span><span>ср</span><span>чт</span><span>пт</span><span>сб</span><span>вс</span></div>
+            <div class="grid-a" id="grid"></div>
+            <div class="status-line" id="status" style="margin:10px 2px 10px"></div>
+            <div class="legend" id="legend"></div>
+          </div>
+          <div class="right" id="card"></div>
+        </div>
+        <div class="win-foot">
+          <span class="left">Изменения вступят в силу после «ОК» в окне настроек.</span>
+          <button class="btn">Отмена</button><button class="btn primary">Готово</button>
+        </div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>Как пользоваться</h3>
+      <ul>
+        <li><b style="color:var(--text)">Щелчок по дню</b> — торгуем / не торгуем. Ничего больше щелчок не делает.</li>
+        <li><b style="color:var(--text)">«＋» в углу дня</b> (появляется под мышью, показан на 23-м) — выбрать дату для дополнительного времени, не трогая отметку.</li>
+        <li>Кольцо — сутки дня: серая дуга — плановое время, коралловая — дополнительное. 23-го видно слитое окно 09:30–13:00.</li>
+        <li>31-е заштриховано: биржа не работает, щелчок только объясняет это строкой под месяцем.</li>
+      </ul>
+      <h3>Сильные и слабые стороны</h3>
+      <ul>
+        <li>+ Всё на одном экране, без режимов. Привычно для настольной программы.</li>
+        <li>− «＋» маленький и виден только при наведении. Часовое окно на кольце — дуга в 5 точек.</li>
+      </ul>
+      <p class="qt"><b>Qt:</b> месяц — свой QWidget с paintEvent (дуги drawArc, штриховка Qt.BDiagPattern, наведение через setMouseTracking), ~250 строк. QCalendarWidget тут не годится: «＋» в ячейке он не умеет. Правая панель — обычные виджеты.</p>
+    </div>
+  </section>
+
+  <!-- 3 -->
+  <section class="screen">
+    <div>
+      <div class="screen-label"><span class="n">3</span><span class="t">Выбор времени — отдельное окно поверх календаря</span><span class="s">330 × 470 · циферблат щёлкается, в плашки можно печатать</span></div>
+      <div class="tp-states">
+        <div><div class="cap">Часы: внешнее кольцо 0–11, внутреннее 12–23</div><div class="win" style="width:330px" id="t1"></div></div>
+        <div><div class="cap">Минуты: кольцо 00–55 шагом 5</div><div class="win" style="width:330px" id="t2"></div></div>
+        <div><div class="cap">Значок клавиатуры: только плашки</div><div class="win" style="width:330px" id="t3"></div></div>
+      </div>
+    </div>
+    <div class="notes">
+      <h3>Как работает</h3>
+      <ul>
+        <li>Щелчок по часу ставит его и сам переводит на минуты — как на образце.</li>
+        <li>Печатать можно всегда: «1800» в первой плашке — это 18:00. Стрелки ↑ ↓ — на минуту.</li>
+        <li>Минуты, не кратные пяти (17, 42), ставятся с клавиатуры; на кольце — маленькая точка.</li>
+        <li>Значок клавиатуры прячет циферблат, окно становится вдвое ниже.</li>
+      </ul>
+      <p class="qt"><b>Qt:</b> циферблат — QWidget + QPainter и mousePressEvent, ~150 строк. Плашки — QLineEdit с QIntValidator и QSS. Риск низкий.</p>
+    </div>
+  </section>
+
+  <!-- 4 -->
+  <section class="screen full">
+    <div>
+      <div class="screen-label"><span class="n">4</span><span class="t">Главное окно в новой палитре</span><span class="s">одно на все три варианта · 1504 × 900</span></div>
+      <div id="s4"></div>
+    </div>
+  </section>
+</div>
+
+<script src="common.js"></script>
+<script>
+document.querySelectorAll('.win-title .wbtn').forEach(b => { if (b.textContent.includes('${I.x}')) b.innerHTML = I.x; });
+document.getElementById('caret1').innerHTML = I.caret;
+document.getElementById('prev').innerHTML = I.chevL;
+document.getElementById('next').innerHTML = I.chevR;
+buildSettings(document.getElementById('s1'), 'a');
+buildMain(document.getElementById('s4'));
+
+/* ── месяц с кольцами суток ── */
+const R = 20;
+function arc(svg, cx, cy, r, s, e, col) {
+  const at = t => { const a = t / 1440 * 2 * Math.PI; return [cx + r * Math.sin(a), cy - r * Math.cos(a)]; };
+  const [x0, y0] = at(s), [x1, y1] = at(e);
+  S('path', { d: `M${x0} ${y0} A${r} ${r} 0 ${e - s > 720 ? 1 : 0} 1 ${x1} ${y1}`, fill: 'none', stroke: col, 'stroke-width': 4 }, svg);
+}
+function tile(d) {
+  const W = 64, H = 56, cx = 32, cy = 28;
+  const svg = S('svg', { width: W, height: H });
+  const tr = isTrading(d), ex = CAL.exchangeOff.has(d), sel = d === CAL.selected, today = d === CAL.today;
+  if (ex) { hatchDefs(svg, 'hx' + d, '#3b3a40'); S('rect', { x: 3, y: 3, width: W - 6, height: H - 6, rx: 8, fill: `url(#hx${d})` }, svg); }
+  if (today) S('rect', { x: 2.5, y: 2.5, width: W - 5, height: H - 5, rx: 8, fill: 'none', stroke: '#6a6970' }, svg);
+  if (tr) {
+    S('circle', { cx, cy, r: R, fill: 'none', stroke: '#3b3a40', 'stroke-width': 4 }, svg);
+    windowsOf(d).forEach(w => arc(svg, cx, cy, R, w.s, w.e, w.kind === 'plan' ? '#b8b5be' : '#fe817f'));
+  }
+  if (sel) S('circle', { cx, cy, r: 15, fill: '#fe817f' }, svg);
+  svgText(svg, cx, cy + 5, String(d), { 'text-anchor': 'middle', 'font-size': 14, fill: sel ? '#2a1213' : tr ? '#fffeff' : '#8f8c96', 'font-weight': sel ? 700 : 400 });
+  if (ex) { const g = S('g', { transform: `translate(${W - 17},6)`, color: '#8f8c96' }, svg); g.innerHTML = I.lock.replace(/<svg[^>]*>|<\/svg>/g, ''); g.setAttribute('stroke', '#8f8c96'); g.setAttribute('fill', 'none'); g.setAttribute('stroke-width', '1.4'); }
+  return svg;
+}
+let lastStatus = dayStatus(30, 'off');
+function renderMonth() {
+  const g = document.getElementById('grid'); g.innerHTML = '';
+  for (let i = 0; i < dow(1); i++) g.appendChild(document.createElement('div'));
+  for (let d = 1; d <= CAL.days; d++) {
+    const c = document.createElement('div');
+    c.className = 'cell' + (CAL.exchangeOff.has(d) ? ' ex' : '') + (d === 23 && !window.__touched ? ' hov' : '');
+    c.title = CAL.exchangeOff.has(d) ? 'Биржа не работает — щелчком не меняется' : (isTrading(d) ? 'Торгуем. Щелчок — не торговать' : 'Не торгуем. Щелчок — торговать');
+    c.appendChild(tile(d));
+    if (!CAL.exchangeOff.has(d)) {
+      const p = document.createElement('button'); p.className = 'plus'; p.innerHTML = I.plus; p.title = 'Добавить время на ' + d + ' декабря';
+      p.onclick = e => { e.stopPropagation(); window.__touched = true; CAL.selected = d; renderMonth(); renderCard(); };
+      c.appendChild(p);
+    }
+    c.onclick = () => { window.__touched = true; lastStatus = dayStatus(d, toggleDay(d)); renderMonth(); renderCard(); };
+    g.appendChild(c);
+  }
+  document.getElementById('status').innerHTML = lastStatus;
+}
+document.getElementById('legend').innerHTML = `
+  <span><i><svg width="18" height="18"><circle cx="9" cy="9" r="7" fill="none" stroke="#3b3a40" stroke-width="3"/><path d="M9 2 A7 7 0 0 1 15 6" fill="none" stroke="#b8b5be" stroke-width="3"/></svg></i>торгуем · серая дуга — плановое</span>
+  <span><i><svg width="18" height="18"><circle cx="9" cy="9" r="7" fill="none" stroke="#3b3a40" stroke-width="3"/><path d="M3 12.5 A7 7 0 0 1 2.2 7" fill="none" stroke="#fe817f" stroke-width="3"/></svg></i>дополнительное время</span>
+  <span><i style="color:#8f8c96;font-size:13px">12</i>не торгуем</span>
+  <span><i><svg width="18" height="18"><defs><pattern id="lg" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="5" stroke="#4b4a4f" stroke-width="2"/></pattern></defs><rect x="1" y="1" width="16" height="16" rx="4" fill="url(#lg)"/></svg></i>биржа не работает — не переключается</span>
+  <span><i><svg width="18" height="18"><circle cx="9" cy="9" r="8" fill="#fe817f"/></svg></i>выбранная дата</span>
+  <span><i><svg width="20" height="18"><rect x="1" y="1" width="18" height="16" rx="4" fill="none" stroke="#6a6970"/></svg></i>сегодня</span>
+  <div style="width:100%;margin-top:8px;color:var(--text-faint)">Щелчок по дню — торгуем / не торгуем. «＋» в углу дня — время на эту дату.</div>`;
+
+/* ── карточка выбранной даты ── */
+function renderCard() {
+  const d = CAL.selected, tr = isTrading(d);
+  const rows = windowsOf(d).map(w => {
+    const k = w.kind === 'plan' ? '<span class="kind plan">плановое</span>' : w.kind === 'repeat' ? `<span class="kind rep">↻ по рабочим дням</span>` : `<span class="kind once">только ${d}.12</span>`;
+    const del = w.kind === 'once' ? `<span class="x" title="Удалить" data-del="${w.s}">${I.x}</span>` : '<span></span>';
+    return `<div class="list-row"><span class="tm">${span([w.s, w.e])}</span><span>${k}</span>${del}</div>`;
+  }).join('') || '<div class="status-line" style="padding:6px 2px">Не торгуем: времени нет. Добавленное «один раз» сделает день торговым.</div>';
+  const merged = mergedOf(d), mergeNote = merged.length < windowsOf(d).length
+    ? `<div class="merge-note" style="margin-top:8px">${I.merge}<span>Робот торгует так: ${merged.map(span).join(', ')} — стыкующиеся окна считаются одним.</span></div>` : '';
+  const once = Object.keys(CAL.once).flatMap(k => CAL.once[k].map(w => [+k, w])).sort((a, b) => a[0] - b[0]);
+  document.getElementById('card').innerHTML = `
+    <div class="section-cap">Выбранная дата</div>
+    <div class="day-big" style="display:flex;align-items:center;gap:4px;margin-left:-6px"><span class="icon-btn" id="dprev" title="Предыдущий день">${I.chevL}</span>${dayName(d)}<span class="icon-btn" id="dnext" title="Следующий день">${I.chevR}</span></div>
+    <span class="pill ${tr ? 'on' : 'off'}">${tr ? I.tick + ' торговый день' : CAL.exchangeOff.has(d) ? I.lock + ' биржа не работает' : 'не торгуем'}</span>
+    <div class="block">
+      <div class="section-cap">Время в этот день</div>
+      ${rows}${mergeNote}
+    </div>
+    <div class="block">
+      <div class="section-cap">Добавить время на ${d} декабря</div>
+      <div class="row" style="display:flex;align-items:center;gap:8px">с ${timeField('11:00', true)} по ${timeField('12:30')}</div>
+      <div class="merge-note" style="margin:8px 0 10px">${I.merge}<span>Пересекается с плановым 09:30–11:30 — получится одно окно 09:30–12:30.</span></div>
+      <div style="display:flex;gap:8px">
+        <button class="btn primary" id="once">Один раз</button>
+        <button class="btn dark" id="rep">${I.rep}Повторять по рабочим дням</button>
+      </div>
+      <div style="color:var(--text-faint);font-size:12px;margin-top:6px">«Один раз» — только ${d} декабря. «Повторять» — каждый торговый день.</div>
+    </div>
+    <div class="block">
+      <div class="section-cap">Всё дополнительное время</div>
+      ${CAL.repeat.map((w, i) => `<div class="list-row"><span class="tm">${span(w)}</span><span class="ds">${I.rep} каждый торговый день</span><span class="x" title="Удалить" data-rep="${i}">${I.x}</span></div>`).join('')}
+      ${once.map(([k, w]) => `<div class="list-row"><span class="tm">${span(w)}</span><span class="ds">${WD[dow(k)]}, ${k}.12 · один раз</span><span class="x" title="Удалить" data-od="${k}" data-os="${w[0]}">${I.x}</span></div>`).join('')}
+    </div>`;
+  const card = document.getElementById('card');
+  const val = () => [...card.querySelectorAll('.timefield input')].map(i => parseTime(i.value));
+  card.querySelector('#dprev').onclick = () => { CAL.selected = Math.max(1, d - 1); window.__touched = true; renderMonth(); renderCard(); };
+  card.querySelector('#dnext').onclick = () => { CAL.selected = Math.min(CAL.days, d + 1); window.__touched = true; renderMonth(); renderCard(); };
+  if (CAL.exchangeOff.has(d)) { card.querySelectorAll('#once,#rep').forEach(b => { b.disabled = true; b.style.opacity = '.45'; b.style.cursor = 'not-allowed'; b.title = 'Биржа в этот день не работает'; }); }
+  card.querySelector('#once').onclick = () => { const [s, e] = val(); if (!CAL.exchangeOff.has(d) && s != null && e > s) { addOnce(d, [s, e]); renderMonth(); renderCard(); } };
+  card.querySelector('#rep').onclick = () => { const [s, e] = val(); if (s != null && e > s) { CAL.repeat.push([s, e]); renderMonth(); renderCard(); } };
+  card.querySelectorAll('[data-rep]').forEach(x => x.onclick = () => { CAL.repeat.splice(+x.dataset.rep, 1); renderMonth(); renderCard(); });
+  card.querySelectorAll('[data-od]').forEach(x => x.onclick = () => { const k = +x.dataset.od; CAL.once[k] = CAL.once[k].filter(w => w[0] !== +x.dataset.os); if (!CAL.once[k].length) delete CAL.once[k]; renderMonth(); renderCard(); });
+  card.querySelectorAll('[data-del]').forEach(x => x.onclick = () => { CAL.once[d] = CAL.once[d].filter(w => w[0] !== +x.dataset.del); if (!CAL.once[d].length) delete CAL.once[d]; renderMonth(); renderCard(); });
+}
+renderMonth(); renderCard();
+
+/* ── три состояния выбора времени ── */
+function tpWin(id, title, slot, part, kb) {
+  const w = document.getElementById(id);
+  w.innerHTML = timeDialogHTML(title, kb);
+  const tp = TimePicker(w.querySelector('.tp-host'), { slots: [slot], part, keyboard: kb, size: 248 });
+  wireTimeDialog(w, tp, null, null);
+  if (kb) setTimeout(() => { const i = w.querySelector('.plq'); i.classList.add('on'); }, 0);
+}
+tpWin('t1', 'Начало — 28 декабря', [11, 0], 'h', false);
+tpWin('t2', 'Начало — 28 декабря', [11, 0], 'm', false);
+tpWin('t3', 'Конец — 28 декабря', [12, 30], 'h', true);
+</script>
+</body>
+</html>

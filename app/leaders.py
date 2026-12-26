@@ -79,6 +79,7 @@ from backtest.leaders import (
     summary_text,
 )
 from backtest.sweep import ForeignStrategy
+from engine import TradingWindow, extra_windows_for
 from market.journal import RunOrigin
 from market.paths import default_db_path
 from market.storage import CandleStore
@@ -128,10 +129,16 @@ def settings_of(recipe: Recipe, base: Settings) -> Settings:
     задом наперёд по таблице `app/convert.py`, а таблица не взаимно
     однозначна (`D-051`). Здесь же оба разворота идут из одного источника,
     и согласие проверяется тестом по всей сетке.
+
+    Дополнительное время (решение 0075) рецепт не двигает — оно остаётся
+    как у основы; точке «весь день» оно не нужно, и снимается тем же
+    правилом, что у сочетания (`extra_windows_for`).
     """
+    planned = TradingWindow(start=recipe.window_start, end=recipe.window_end)
     return base.replace(
         window_start=recipe.window_start,
         window_end=recipe.window_end,
+        extra_windows=extra_windows_for(planned, tuple(base.extra_windows)),
         average_period=recipe.average_period,
         take_profit_enabled=recipe.take_on,
         take_profit_pct=recipe.take_percent,

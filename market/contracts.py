@@ -65,9 +65,11 @@ __all__ = [
     "ContractRequest",
     "Expiry",
     "ExpiryVerdict",
+    "LegCatchUp",
     "LegDays",
     "adopt_chain",
     "asset_of",
+    "catch_up_legs",
     "chain_around",
     "chain_covering",
     "check_days",
@@ -686,6 +688,70 @@ def pieces(store: CandleStore, since: date, until: date, *, asset: str) -> list[
         if start <= end:
             result.append(Leg(symbol=symbol, since=start, until=end))
     return result
+
+
+#: Самая ранняя дата отрезка, когда глубина показа — «вся история»; та же,
+#: что у показа склейки (`app/contract_view.py`).
+_EARLIEST = date(2000, 1, 1)
+
+
+@dataclass(frozen=True, slots=True)
+class LegCatchUp:
+    """Что догрузить с биржи по прежнему контракту склейки (B-056).
+
+    `since`…`until` — от первого неотмеченного дня куска по его конец (день
+    перед рубежом следующего контракта), обе границы включительно.
+    `proof_until` — последний день торгов: его минутами `sync_minutes`
+    доказывает последний день куска (`D-149`). `days` — сами неотмеченные дни.
+    """
+
+    symbol: str
+    since: date
+    until: date
+    proof_until: date | None
+    days: tuple[date, ...]
+
+
+def catch_up_legs(
+    store: CandleStore, symbol: str, today: date, *, depth_days: int = 0
+) -> list[LegCatchUp]:
+    """Неотмеченные дни прежних контрактов склейки — каждого в своём периоде (B-056).
+
+    Склейка на графике рисует куски контрактов **до** `symbol`, каждый
+    в своём периоде по таблице (`app/contract_view.py::chart_context`).
+    Догрузка при запуске (`catch_up_span`) знает только `symbol`, переход
+    на новый код грузит его с рубежа, и хвост прежнего контракта
+    от последнего запуска до рубежа не грузил никто: MXU6 05.09–16.09
+    (B-056), MXZ6 14.12–16.12. На склейке — дыра в днях: ни свечей,
+    ни расчёта под реальными сделками.
+
+    Отрезок — как у показа: с `today - depth_days` (`0` — вся история)
+    по сегодня, куски — `pieces`. По каждому куску до `symbol` — дни без
+    отметки `data_day`, не позже вчера: сегодняшние минуты ведёт поток.
+    Пусто — догружать нечего; у актива нет цепочки или в ней нет `symbol` —
+    тоже пусто: склейки на графике тогда нет.
+    """
+    start = today - timedelta(days=depth_days) if depth_days > 0 else _EARLIEST
+    try:
+        legs = pieces(store, start, today, asset=asset_of(symbol))
+    except ContractError:
+        return []
+    mine = next((index for index, leg in enumerate(legs) if leg.symbol == symbol), None)
+    if mine is None:
+        return []
+    last_days = {row.symbol: row.last_trade_day for row in store.contracts()}
+    found: list[LegCatchUp] = []
+    for leg in legs[:mine]:
+        until = min(leg.until, today - timedelta(days=1))
+        if until < leg.since:
+            continue
+        days = store.days_to_request(leg.symbol, leg.since, until)
+        if days:
+            found.append(LegCatchUp(
+                symbol=leg.symbol, since=days[0], until=until,
+                proof_until=last_days.get(leg.symbol), days=tuple(days),
+            ))
+    return found
 
 
 # ---------------------------------------------------------------------------

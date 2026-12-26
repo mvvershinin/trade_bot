@@ -56,9 +56,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Final
 
 from market.candles import Candle, ensure_msk, floor_to_minute
@@ -93,13 +93,20 @@ _MINUTE = timedelta(minutes=1)
 #: обычно укладывается в один.
 MAX_SPAN: Final[timedelta] = timedelta(days=4)
 
-#: Почему догрузки не будет, когда в окне нет ни одной своей минутки.
-#: Текст один на все места: расхождение формулировок читалось бы
-#: как разные причины.
+#: Почему догрузки не будет: в окне ни одной своей минутки, и не все дни
+#: окна подтверждены биржей. Текст один на все места: расхождение
+#: формулировок читалось бы как разные причины.
+#:
+#: ⚠️ Правдив и утром после праздников до начала торгов (решение владельца
+#: счёта 01.12.2026, B-116): тогда история есть, а подтвердить пустые дни
+#: биржа ещё не может — прежний текст «отсутствие истории» там лгал.
 NOTHING_TO_ANCHOR: Final[str] = (
-    "в базе нет ни одной свечи за последние {days} суток. Это не пропуск "
-    "после обрыва связи, а отсутствие истории: догрузка у брокера её "
-    "не заменяет — глубокая история грузится с биржи"
+    "в базе нет ни одной свечи за последние {days} суток, и биржа "
+    "не подтвердила, что торгов в эти дни не было. Догрузка у брокера "
+    "смотрит не дальше {days} суток назад, и опереться ей не на что: такой "
+    "пропуск закрывает загрузка с биржи. После праздников так бывает, если "
+    "программу запустили до начала торгов, — пустые дни биржа подтверждает "
+    "только минутами следующей сессии"
 )
 
 #: Во сколько раз объём догруженной минуты может отличаться от нашего,
@@ -206,6 +213,7 @@ def plan(
     *,
     boundary: datetime,
     max_span: timedelta = MAX_SPAN,
+    settled: Collection[date] = (),
 ) -> Plan:
     """Что просить у брокера. `times` — минутки базы в окне, по возрастанию.
 
@@ -219,6 +227,11 @@ def plan(
     а глубокая история берётся с биржи бесплатно и без токена. Молчаливая
     попытка «догрузить месяц» упёрлась бы в предел запросов уже в торговое
     время.
+
+    **Кроме одного случая (B-116): все дни окна до сегодня биржа подтвердила**
+    (`settled` — отметки `data_day`), то есть пустота окна — праздники,
+    а не потеря. Тогда опора — сегодняшняя полночь, и просится только
+    `[сегодня 00:00, граница)`: меньше суток, один запрос.
     """
     edge = floor_to_minute(boundary)
     start = edge - max_span
@@ -228,7 +241,7 @@ def plan(
         if start <= moment < edge
     ]
     if not inside:
-        return Plan(
+        return _anchored_by_marks(start, edge, settled) or Plan(
             since=None,
             until=edge,
             missing=0,
@@ -244,6 +257,33 @@ def plan(
         missing=sum(gap.minutes for gap in found),
         gaps=found,
     )
+
+
+def _anchored_by_marks(
+    start: datetime, edge: datetime, settled: Collection[date]
+) -> Plan | None:
+    """Опора по отметкам дней: все дни окна до сегодня подтверждены биржей.
+
+    Тогда всё до сегодняшней полуночи известно — минуты есть или торгов
+    не было, — и отрезок `[полночь, граница)` примыкает к известному, как
+    того требует `Plan`. `None` — опоры нет: хоть один день окна до сегодня
+    не отмечен, либо окно начинается позже полуночи и до его начала
+    не известно ничего.
+    """
+    local = ensure_msk(edge)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    day = ensure_msk(start).date()
+    if ensure_msk(start) > midnight:
+        return None
+    while day < local.date():
+        if day not in settled:
+            return None
+        day += timedelta(days=1)
+    if midnight >= local:
+        return Plan(since=None, until=edge, missing=0)
+    minutes = int((local - midnight) // _MINUTE)
+    gap = Gap(start=midnight, end=local - _MINUTE, minutes=minutes, crosses_date=False)
+    return Plan(since=midnight, until=edge, missing=minutes, gaps=(gap,))
 
 
 def pick_new(

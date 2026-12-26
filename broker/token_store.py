@@ -43,7 +43,14 @@ from typing import Any, Final
 from broker.errors import TokenFileError
 from broker.redaction import log
 from broker.secret import Secret
-from broker.tokens import RefreshToken, TokenScope, issued_for, now_utc, printable_client
+from broker.tokens import (
+    RENEW_HINT,
+    RefreshToken,
+    TokenScope,
+    issued_for,
+    now_utc,
+    printable_client,
+)
 
 #: Имя каталога рантайм-данных. Решение 0003.
 USERDATA_DIR_NAME: Final[str] = "userdata"
@@ -100,6 +107,27 @@ def _read(payload: dict[str, Any], key: str) -> object:
     if key in payload:
         return payload[key]
     return payload.get(LEGACY_KEYS[key])
+
+
+def _issued_at(payload: dict[str, Any]) -> datetime | None:
+    """Дата выпуска из файла; без часового пояса — UTC. Нет или не разбирается — `None`.
+
+    Ни на что не влияет (решение владельца 10.12.2026, `B-120`): годен ли токен,
+    отвечает брокер на обмене. Поэтому её отсутствие или порча — не отказ.
+    """
+    try:
+        issued = datetime.fromisoformat(str(_read(payload, _KEY_ISSUED)))
+    except (TypeError, ValueError):
+        return None
+    return issued if issued.tzinfo is not None else issued.replace(tzinfo=timezone.utc)
+
+
+#: Что делать, когда файл с токеном не разбирается целиком: положить заново.
+_FILE_BROKEN: Final[str] = (
+    "Положите в userdata/broker-token.json файл по образцу "
+    "examples/broker-token.json.example и впишите в поле token токен из личного "
+    "кабинета БКС (Профиль → счёт → «Токены API»), затем нажмите «Подключиться»."
+)
 
 
 def _legacy_names(payload: dict[str, Any]) -> tuple[str, ...]:
@@ -159,7 +187,9 @@ class StoredToken:
         return (
             f"В файле с токеном {said}, а сам токен выпущен «{used}» — "
             f"программа работает по токену, «{used}». Файл программа "
-            f"не переписывает.{tail}"
+            f"не переписывает.{tail} Чтобы эта строка ушла, впишите в поле scope "
+            f"файла userdata/broker-token.json значение {self.token.scope.value} "
+            "(в файле старого формата — поле «права»)."
         )
 
 
@@ -392,14 +422,17 @@ class TokenStore:
             info = self._path.lstat()
         except FileNotFoundError:
             refusal = (
-                "Токен брокера ещё не введён. Откройте настройки, вставьте "
-                "токен из личного кабинета БКС и укажите его тип.",
+                "Токен брокера ещё не введён: программа читает его из файла "
+                "userdata/broker-token.json, а файла нет. Положите его туда по образцу "
+                "examples/broker-token.json.example и впишите в поле token токен "
+                "из личного кабинета БКС (Профиль → счёт → «Токены API»), затем "
+                "нажмите «Подключиться».",
                 f"нет файла {self._path}",
             )
         except OSError as error:
             refusal = (
-                "Не удалось прочитать файл настроек с токеном. Проверьте, "
-                "что папка с программой доступна на запись и чтение.",
+                "Не удалось прочитать файл с токеном userdata/broker-token.json. "
+                "Проверьте, что папка с программой доступна на запись и чтение.",
                 f"{type(error).__name__}: чтение свойств {self._path}",
             )
         else:
@@ -407,9 +440,9 @@ class TokenStore:
                 mode = stat.S_IMODE(info.st_mode)
             else:
                 refusal = (
-                    "На месте файла настроек с токеном оказался не файл, "
-                    "а папка или ссылка. Уберите её и вставьте токен заново "
-                    "в настройках программы.",
+                    "На месте файла с токеном (userdata/broker-token.json) оказался "
+                    "не файл, а папка или ссылка. Уберите её и положите на её место "
+                    "файл с токеном по образцу examples/broker-token.json.example.",
                     f"{self._path}: не обычный файл",
                 )
         if refusal is not None:
@@ -452,16 +485,15 @@ class TokenStore:
             error.object = b""
             error.args = ()
             refusal = (
-                "Файл настроек с токеном не читается: он записан не в той "
-                "кодировке. Так бывает, если файл правили вручную в текстовом "
-                "редакторе. Выпустите новый токен в личном кабинете БКС "
-                "и вставьте его в настройках программы.",
+                "Файл с токеном не читается: он записан не в той кодировке. Так "
+                "бывает, если файл правили вручную в текстовом редакторе — сохраните "
+                f"его в кодировке UTF-8. Или {RENEW_HINT[0].lower()}{RENEW_HINT[1:]}",
                 f"{type(error).__name__} при чтении {self._path}",
             )
         except OSError as error:
             refusal = (
-                "Не удалось прочитать файл настроек с токеном. Проверьте, "
-                "что папка с программой доступна на запись и чтение.",
+                "Не удалось прочитать файл с токеном userdata/broker-token.json. "
+                "Проверьте, что папка с программой доступна на запись и чтение.",
                 f"{type(error).__name__} при чтении {self._path}",
             )
         if refusal is not None:
@@ -480,8 +512,7 @@ class TokenStore:
             # не совпадает. Поэтому нагрузка гасится здесь, а отказ снаружи.
             error.doc = ""
             refusal = (
-                "Файл настроек с токеном испорчен и не читается. Выпустите "
-                "новый токен в личном кабинете БКС и вставьте его в настройках.",
+                f"Файл с токеном испорчен и не читается. {_FILE_BROKEN}",
                 f"{self._path}: разбор JSON не удался в позиции {error.pos}",
             )
         finally:
@@ -500,16 +531,15 @@ class TokenStore:
         try:
             if not isinstance(payload, dict):
                 raise TokenFileError(
-                    "Файл настроек с токеном испорчен и не читается. Выпустите "
-                    "новый токен в личном кабинете БКС и вставьте его в настройках.",
+                    f"Файл с токеном испорчен и не читается. {_FILE_BROKEN}",
                     technical=f"{self._path}: ожидался объект JSON",
                 )
 
             version = _read(payload, _KEY_VERSION)
             if version != FORMAT_VERSION:
                 raise TokenFileError(
-                    "Файл настроек с токеном сделан другой версией программы. "
-                    "Вставьте токен заново в настройках.",
+                    "Файл с токеном сделан другой версией программы. "
+                    f"{_FILE_BROKEN}",
                     technical=(
                         f"{self._path}: версия формата {version!r}, "
                         f"ожидалась {FORMAT_VERSION}"
@@ -552,8 +582,7 @@ class TokenStore:
             del value
         if secret is None:
             raise TokenFileError(
-                "В файле настроек нет токена. Вставьте токен из личного "
-                "кабинета БКС в настройках программы.",
+                f"В файле с токеном нет токена. {RENEW_HINT}",
                 technical=(
                     f"{self._path}: поле {_KEY_TOKEN!r} "
                     + ("не прочиталось как значение токена" if present else "отсутствует")
@@ -574,21 +603,9 @@ class TokenStore:
             )
         scope = self._settle_scope(by_token, in_file, raw_scope)
 
-        issued_raw = _read(payload, _KEY_ISSUED)
-        try:
-            issued_at = datetime.fromisoformat(str(issued_raw))
-        except (TypeError, ValueError):
-            raise TokenFileError(
-                "В файле настроек испорчена дата выпуска токена. Вставьте "
-                "токен заново, чтобы программа знала, когда кончится его срок.",
-                technical=f"{self._path}: дата выпуска {issued_raw!r} не разбирается",
-            ) from None
-        if issued_at.tzinfo is None:
-            issued_at = issued_at.replace(tzinfo=timezone.utc)
-
         account = _read(payload, _KEY_ACCOUNT)
         return StoredToken(
-            token=RefreshToken(secret=secret, scope=scope, issued_at=issued_at),
+            token=RefreshToken(secret=secret, scope=scope, issued_at=_issued_at(payload)),
             account=account if isinstance(account, str) else None,
             permissions_were_loose=loose,
             permissions_enforced=enforced,
@@ -623,8 +640,10 @@ class TokenStore:
             return by_token
         if in_file is None:
             raise TokenFileError(
-                "В файле настроек не указан тип токена — «только для чтения» "
-                "или «для торговли и чтения». Укажите его в настройках.",
+                "В файле с токеном (userdata/broker-token.json) не указан тип токена: "
+                "впишите в поле scope trade-api-read («только для чтения») или "
+                "trade-api-write («для торговли и чтения»), в файле старого формата — "
+                "в поле «права».",
                 technical=f"{self._path}: неизвестный тип прав {raw_scope!r}",
             )
         return in_file
@@ -636,7 +655,8 @@ class TokenStore:
         означала бы, что чтение умеет отказать: носитель только для чтения,
         флешка, антивирус. Испорченный файл токена стоит владельцу счёта
         похода в личный кабинет за новым, и рисковать этим ради имён полей
-        нечем: нынешний формат появится сам при следующей замене токена.
+        нечем: файл нынешнего формата человек кладёт сам, по образцу
+        `examples/broker-token.json.example`.
 
         В журнал уходят **имена** полей и путь. Значений здесь нет и быть
         не может — `payload` сюда не печатается ни целиком, ни по частям.
@@ -646,8 +666,8 @@ class TokenStore:
             return
         log().info(
             "файл токена записан в прежнем формате, имена полей по-русски "
-            "(%s): %s. Прочитан как есть; в нынешнем формате будет "
-            "перезаписан при следующей замене токена в настройках",
+            "(%s): %s. Прочитан как есть и программой не переписывается; "
+            "нынешний формат — по образцу examples/broker-token.json.example",
             ", ".join(legacy),
             self._path,
         )

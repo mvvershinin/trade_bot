@@ -30,6 +30,7 @@ from app import convert
 from app.port import NO_GUARDS, HistoryPort, _Frame
 from backtest import BREATHE_EVERY, Deal, HistoryRun
 from engine import ExitReason, Side
+from engine.window import ExtraWindow, SkippedWindow
 from market import (
     MSK,
     Candle,
@@ -392,11 +393,17 @@ def test_a_missing_instrument_names_what_is_there(loop, database) -> None:
 
 
 def test_start_refuses_with_an_explanation(loop, database) -> None:
-    """Кнопка «Старт» не делает вид, что робот пошёл."""
+    """Кнопка «Старт» не делает вид, что робот пошёл.
+
+    «Старт» = «Включить бой» (владелец 16.11.2026): без потока бой нельзя,
+    и отказ называет причину запрета боя — что нажать, — а не прежнее
+    «боевого хода по этой кнопке нет».
+    """
     port, recorded = replay_history(loop, database, values=Settings(), days=0)
     port.start()
     assert recorded.failures, "«Старт» промолчал"
-    assert "боевого хода" in recorded.failures[-1]
+    assert "«Подключиться»" in recorded.failures[-1], recorded.failures[-1]
+    assert "боевого хода" not in recorded.failures[-1]
 
 
 def test_bad_settings_are_not_applied(loop, database) -> None:
@@ -689,6 +696,12 @@ _ANOTHER_VALUE = {
     "instrument": "RIU6",
     "timeframe": "15 минут",
     "after_take_profit": AfterTakeProfit.WAIT_FOR_SIGNAL,
+    # Список целых, а не календарь: «другой кортеж» по типу дал бы паузам
+    # переподключения отметки календаря, и строка журнала вышла бы о мусоре.
+    "live_reconnect_pauses_sec": (3, 7),
+    # Умолчание 30 с стоит на потолке поля (B-111): «другое» по типу — 30,25 —
+    # вне границ и отвергается, а не пишется строкой «было → стало».
+    "live_position_settle_sec": 2.5,
 }
 
 
@@ -741,6 +754,19 @@ def twin(monkeypatch: pytest.MonkeyPatch) -> Settings:
     )
 
 
+#: Непустой набор вместо пустого — по имени поля. Даты постоянные намеренно:
+#: «другое значение» обязано быть одним и тем же от прогона к прогону, иначе
+#: упавший тест не воспроизводится.
+_OTHER_TUPLES: dict[str, tuple[object, ...]] = {
+    # Календарь нерабочих дней: один помеченный день.
+    "calendar": (CalendarDay(day=date(2026, 6, 12), trading=False),),
+    # Дополнительное время (решение 0075): одно окно по рабочим дням.
+    "extra_windows": (ExtraWindow(time(18, 0), time(19, 0)),),
+    # Время, убранное на дату (0075, п. 10): плановое убрано на 12.06.
+    "skipped_windows": (SkippedWindow(date(2026, 6, 12), time(10, 5), time(11, 0)),),
+}
+
+
 def _another_of_the_same_type(field: str, expected_value):
     """Другое значение по типу: булево наоборот, число больше, час позже."""
     if isinstance(expected_value, bool):
@@ -759,10 +785,8 @@ def _another_of_the_same_type(field: str, expected_value):
     if isinstance(expected_value, float):
         return expected_value + 0.25
     if isinstance(expected_value, tuple):
-        # Календарь нерабочих дней: пустой набор → один помеченный день.
-        # Дата постоянная намеренно: «другое значение» обязано быть одним и тем
-        # же от прогона к прогону, иначе упавший тест не воспроизводится.
-        return (CalendarDay(day=date(2026, 6, 12), trading=False),)
+        # Наборы — по имени поля (`_OTHER_TUPLES`): пусто → одно значение.
+        return _OTHER_TUPLES[field]
     if expected_value is None:
         return 14.0  # тариф комиссии: `None` — «не задан», это не ноль
     raise AssertionError(f"тест не знает, как изменить поле {field}")
@@ -2025,7 +2049,8 @@ def test_a_bar_the_run_refused_leaves_the_chart_instead_of_freezing_on_it(
     """Бар, собранный не из всех минут, закрывается — и с графика уходит.
 
     Случай неприятный и потому проверяется отдельно. Минуты без сделок в живом
-    потоке штатны, а догрузки пропущенного в этой версии нет, поэтому неполный
+    потоке штатны, а пропущенное внутри дня не догружается (биржа — только при
+    следующем запуске, B-116), поэтому неполный
     бар, пришедший в этом сеансе, прогон отбрасывает и **говорит об этом
     в журнал**: «такой бар закрытым не показывается» (`_trusted`). Пока бар
     набирался, его рисовала живая свеча; в момент закрытия признак снимается,

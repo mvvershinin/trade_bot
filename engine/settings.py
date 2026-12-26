@@ -20,13 +20,17 @@
 (PROTOTYPE.md §1).
 
 ⚠️ Из трёх вариантов поведения после сработавшего тейка (ТЗ §4.4 В) здесь
-выражены **два**: `stop_after_take_profit` включён — «не входить до конца дня»,
+выражены **два**: `stop_after_take_profit` включён — «не входить до конца окна»
+(до 25.12.2026 — до конца даты; решение 0075, п. 6),
 выключен — «вход по обычным правилам, то есть по следующему сигналу средней».
 Третьего, «сразу восстановить позицию», в движке нет: у него нет однозначного
 прочтения — в какую сторону восстанавливать, на какой свече и по какой цене, —
 а прототипом он не воспроизводился и данными не подкреплён ничем. Писать его
 по догадке значило бы поставить непроверенную ветку на путь, по которому идут
 деньги. Вариант остаётся долгом Э1-19 и требует ответа заказчика.
+
+Вариант окна «Ждать нового сигнала, но первый убыток в окне — стоп» — это
+`stop_after_take_profit` выключен плюс `stop_after_loss` включён (`B-106`).
 """
 
 from __future__ import annotations
@@ -34,11 +38,23 @@ from __future__ import annotations
 import enum
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from datetime import date, time
 from typing import Any
 
 from engine.take_profit import TakeProfit
-from engine.window import NO_MARKS, DayMarks, TradingWindow
+from engine.window import (
+    NO_MARKS,
+    DayMarks,
+    ExtraWindow,
+    SkippedWindow,
+    TradingWindow,
+    WorkingHours,
+    extra_windows_label,
+    extra_windows_refusal,
+    minutes_of_day,
+    skipped_windows_label,
+)
 
 __all__ = [
     "Mode",
@@ -48,7 +64,48 @@ __all__ = [
     "EngineSettings",
     "MAX_CLOSE_WAIT_BARS",
     "MAX_GUARD_PERCENT",
+    "LATEST_WINDOW_END",
+    "late_window_refusal",
 ]
+
+
+#: Позже этого времени не кончается ни плановое время внутри суток, ни
+#: дополнительное. **Слово владельца счёта 25.12.2026, а не регламент биржи**
+#: (по регламенту вечерняя сессия идёт до 23:50). Причина — находка `/risk`:
+#: у окна, кончающегося в конце вечерней сессии или позже, нет свечи «после
+#: конца окна», выход по концу окна не случается, и позиция молча ночует,
+#: в пятницу — на выходные; а выход «исполнить целиком или снять» в 23:50
+#: биржа отклонит. Плановое «весь день» и через полночь — прежние режимы,
+#: граница их не касается.
+LATEST_WINDOW_END = time(23, 0)
+
+
+def late_window_refusal(planned: TradingWindow, extra: tuple[ExtraWindow, ...]) -> str:
+    """Почему окно кончается слишком поздно. Пусто — не позже `LATEST_WINDOW_END`.
+
+    Отдельной функцией, а не только проверкой настроек: окну календаря
+    полезно сказать это при «Добавить», а не только при «Применить»,
+    и сказать теми же словами.
+    """
+    latest = minutes_of_day(LATEST_WINDOW_END)
+    late = [
+        f"дополнительное время {window.label}"
+        for window in extra
+        if minutes_of_day(window.end) > latest
+    ]
+    if not planned.whole_day and not planned.over_midnight and (
+        minutes_of_day(planned.end) > latest
+    ):
+        late.insert(0, f"плановое время {planned.label}")
+    if not late:
+        return ""
+    return (
+        f"Окно кончается позже {LATEST_WINDOW_END:%H:%M} МСК: {', '.join(late)}. "
+        f"Конец окна — не позже {LATEST_WINDOW_END:%H:%M}: у окна, кончающегося "
+        "в конце вечерней сессии или позже, нет свечи после конца окна — выход "
+        "по концу окна не случится, и позиция останется на ночь, в пятницу — "
+        f"на выходные. Поставьте конец не позже {LATEST_WINDOW_END:%H:%M}"
+    )
 
 
 #: Верхняя граница ожидания выхода — в свечах. Обоснование, а не вкус:
@@ -69,6 +126,10 @@ MAX_CLOSE_WAIT_BARS = 12
 #: уже нет, а запас в сто процентов свободных средств не даёт торговать никогда.
 #: Обе величины выглядят защитой и защитой не являются.
 MAX_GUARD_PERCENT = 100.0
+
+#: Граница отступа предельной цены. Арифметика, а не торговое число:
+#: отступ продажи в сто процентов от цены — продажа по нулю.
+_WHOLE_PRICE_PERCENT = 100.0
 
 
 class Mode(enum.Enum):
@@ -200,14 +261,17 @@ class TimeExitOrder(enum.Enum):
     127 из 127, и алгоритм №1 ходит этим путём байт в байт.
 
     **С предельной ценой** — «жёсткое закрытие» (решение 0060 §3): заявка
-    несёт предел `close сигнальной свечи ∓ N шагов цены`, округлённый к сетке
-    шага **от рынка**. Выбор этой формы сам означает «закрывать по концу окна
-    всегда»: галочка «Закрывать в конце окна» при нём не действует
+    несёт предел `close сигнальной свечи ∓ процент`, округлённый к сетке
+    шага **от рынка** (решение 0067; прежде — в шагах цены). Выбор этой
+    формы сам означает «закрывать по концу окна всегда»: галочка
+    «Закрывать в конце окна» при нём не действует
     (`EngineSettings.closes_by_time`). Иначе алгоритм, которому нужен жёсткий
     выход, слушался бы снятой галочки.
 
     ⚠️ Выход **по сигналу средней** этой настройкой не затрагивается никогда:
-    он остаётся рыночным.
+    движок подаёт его без предела (`OrderRequest.limit_price` пуст). Модель
+    прогона исполняет его по рынку; какой заявкой его ставит боевой
+    исполнитель, решает исполнитель (решение 0067).
     """
 
     MARKET = "market"
@@ -248,7 +312,24 @@ class EngineSettings:
     """
 
     mode: Mode = Mode.OFF
+    #: Плановое время (до 25.12.2026 — «Торговое окно»; решение 0075, п. 1).
     window: TradingWindow = TradingWindow()
+    #: Дополнительное время сверх планового (решение 0075, п. 3): разовое
+    #: на дату и повторяющееся по рабочим дням, прошлым тоже. Окна даты
+    #: собирает `engine/window.py::windows_of_day`, пересекающиеся
+    #: и стыкующиеся сливаются. Допустимо только при плановом внутри суток.
+    #: Пусто — одно плановое окно, поведение прежнее.
+    #:
+    #: ⚠️ `repr=False` — по той же причине, что у `stop_after_loss`: строка
+    #: `settings …` проверки-образца печатает `repr`, и пустое поле переписало
+    #: бы образец без единой изменённой сделки. В журнал изменений и в снимок
+    #: прогона поле попадает таблицей `_CHANGE_ROWS` и обходом полей.
+    extra_windows: tuple[ExtraWindow, ...] = field(default=(), repr=False)
+    #: Время, убранное на даты (решение 0075, п. 10): плановое или
+    #: повторяющееся с теми же началом и концом снимается с даты до слияния.
+    #: Убрано всё — день не торговый (`DayRule.ALL_SKIPPED`). Пусто —
+    #: поведение прежнее. `repr=False` — по той же причине, что выше.
+    skipped_windows: tuple[SkippedWindow, ...] = field(default=(), repr=False)
     close_on_time_end: bool = True
     trade_in_weekend: bool = False
     volume: float = 1.0
@@ -260,6 +341,23 @@ class EngineSettings:
     trailing_offset_percent: float = 0.2
     trailing_step_percent: float = 0.05
     stop_after_take_profit: bool = True
+    #: «Первый убыток в окне — стоп до конца окна» (`B-106`, `B-108`, `B-109`,
+    #: решение 0072). Сделка, закрытая **в убыток чистыми** — пункты в рублях
+    #: минус комиссия обеих сторон меньше нуля, — по торговой причине внутри
+    #: окна (обратный сигнал, тейк, скользящий уровень) закрывает **текущее
+    #: окно** для новых входов; следующее окно, в том числе изменённое
+    #: в настройках, — счёт заново. При перевороте «в той же свече» убыточный
+    #: по оценке выход идёт без входа в обратную сторону. Выход по концу окна,
+    #: перед нерабочим днём и по концу ряда стопа не даёт (ответ владельца
+    #: счёта 16.11.2026). В окне это вариант «Ждать нового сигнала, но первый
+    #: убыток в окне — стоп» списка «После сработавшего тейка».
+    #:
+    #: ⚠️ `repr=False` — не прятки, а условие задачи: строка `settings …`
+    #: проверки-образца печатает `repr` настроек, и новое поле переписало бы
+    #: образец без единой изменённой сделки. Значение образца названо явно
+    #: в `tools/golden_deals.py`; в снимок прогона и в журнал изменений поле
+    #: попадает обходом полей и таблицей `_CHANGE_ROWS`, а не через `repr`.
+    stop_after_loss: bool = field(default=False, repr=False)
     #: Порог выхода по обратному сигналу, **в комиссиях одной стороны**.
     #: Ноль — правила нет, и это умолчание: при нём поведение движка
     #: не отличается от прототипа ни на одну сделку, и сверка остаётся
@@ -411,10 +509,13 @@ class EngineSettings:
     #: Форма заявки на выход по концу окна и перед нерабочим днём
     #: (`TimeExitOrder`). Умолчание — по рынку, как у прототипа.
     time_exit_order: TimeExitOrder = TimeExitOrder.MARKET
-    #: Отступ предельной цены от закрытия сигнальной свечи — **в шагах цены**
-    #: и только в них (решение владельца счёта 04.10.2026). ⚠️ Десять шагов —
-    #: временное значение, вопрос 26 в `OPEN-QUESTIONS.md` открыт.
-    time_exit_limit_steps: int = 10
+    #: Отступ предела выхода по времени от закрытия сигнальной свечи —
+    #: **в процентах** цены (решение 0067: заказчик назвал 1–3 %, владелец
+    #: счёта — 2 %; прежде было в шагах цены). Прогон по истории подаёт ровно
+    #: этот предел. Боевой исполнитель вправе подать вместо него границу
+    #: ценового коридора биржи — по любую сторону от предела; это его дело, движок
+    #: о ней не знает (`engine/ports.py`, `OrderExecutor.submit`).
+    time_exit_limit_percent: float = 2.0
     #: Сколько закрытых свечей ждать исполнения выхода **с предельной ценой**,
     #: прежде чем остановиться и позвать человека. Не путать
     #: с `close_wait_bars`: тот — порог рыночного выхода. Какой из двух
@@ -427,6 +528,21 @@ class EngineSettings:
     #: «шаг неизвестен»; при выходе с предельной ценой это отказ, а не ноль
     #: в формуле: предел без шага совпал бы с закрытием свечи молча.
     price_step: float = 0.0
+    #: Что делать, когда сторожимый уровень задет, выход по нему подан
+    #: и не исполнился (`LevelUnfilled`), а позиция **в убытке** от цены входа
+    #: (решение 0067, таблица «Выход по касанию трейлинга, поданный после
+    #: обрыва связи»; в окне — «Заходить заново при обрыве связи»):
+    #:
+    #: * `True` — позицию держать: решает средняя на этой же закрытой свече,
+    #:   как будто касания не было, а скользящий уровень начинается заново,
+    #:   как у только что открытой позиции (В3);
+    #: * `False` (умолчание) — закрыть сразу и до конца дня не входить.
+    #:
+    #: Позицию **не в убытке** настройка не трогает: её закрывают при любом
+    #: значении, и выход засчитывается тейком (В4). Умолчание «выключено» —
+    #: выбор главной сессии по аналогии с 0066, владелец его не называл.
+    #: ⚠️ На прогон по истории не влияет: модель прогона событие не выдаёт.
+    hold_after_unfilled_level: bool = False
 
     @property
     def closes_by_time(self) -> bool:
@@ -452,6 +568,12 @@ class EngineSettings:
             start_percent=self.trailing_start_percent,
             offset_percent=self.trailing_offset_percent,
             step_percent=self.trailing_step_percent,
+            # Уровень неподвижного тейка — на сетке шага, от рынка (0066, Р1):
+            # иначе боевой тейк лимитной заявкой биржа не примет, а прогон
+            # судил бы касание не тем уровнем, что стоит у брокера. Включено
+            # владельцем счёта 01.11.2026; 4 образца из 8 (неподвижный тейк)
+            # переписаны `tools/golden_deals.py --rewrite --reason`.
+            price_step=self.price_step,
         )
 
     def __post_init__(self) -> None:
@@ -468,6 +590,10 @@ class EngineSettings:
         """
         self._check_enum_fields()
         self._check_calendar_fields()
+        self._check_extra_windows()
+        self._order_extra_windows()
+        self._check_skipped_windows()
+        self._check_window_ends()
         self._check_bool_fields()
         self._check_volume()
         self._check_percent_fields()
@@ -503,11 +629,72 @@ class EngineSettings:
                     f"настройка `{name}` — engine.DayMarks, получено {value!r}"
                 )
 
+    def _check_extra_windows(self) -> None:
+        """Дополнительное время: кортеж `ExtraWindow` и плановое внутри суток.
+
+        Список вместо кортежа без этой проверки прошёл бы здесь и упал бы
+        только на первой свече: окна даты кешируются, ключ обязан быть
+        хешируемым. Сочетание с плановым «весь день» или через полночь —
+        отказ словами (решение 0075, «Следствия»): «Применить» обязано сказать,
+        что не так, а не торговать по догадке.
+        """
+        value = self.extra_windows
+        if not isinstance(value, tuple) or not all(
+            isinstance(item, ExtraWindow) for item in value
+        ):
+            raise TypeError(
+                f"дополнительное время — кортеж engine.ExtraWindow, получено {value!r}"
+            )
+        refusal = extra_windows_refusal(self.window, value)
+        if refusal:
+            raise ValueError(refusal)
+
+    def _order_extra_windows(self) -> None:
+        """Дополнительное время — по порядку и без повторов, как `DayMarks`.
+
+        Повторяющееся первым, затем разовое по дате, внутри — по часам.
+        Без этого одно и то же время, собранное окном в другом порядке,
+        не равнялось бы прежнему, и «Готово» без правок писало бы в журнал
+        «Настройки изменены» (`/review` №7).
+        """
+        ordered = tuple(sorted(dict.fromkeys(self.extra_windows), key=_extra_order))
+        object.__setattr__(self, "extra_windows", ordered)
+
+    def _check_skipped_windows(self) -> None:
+        """Убранное время: кортеж `SkippedWindow`, по порядку и без повторов.
+
+        Тип — та же причина, что у дополнительного времени: окна даты
+        кешируются, ключ обязан быть хешируемым. Порядок — та же причина,
+        что у `_order_extra_windows`: иначе «Готово» без правок писало бы
+        в журнал «Настройки изменены».
+        """
+        value = self.skipped_windows
+        if not isinstance(value, tuple) or not all(
+            isinstance(item, SkippedWindow) for item in value
+        ):
+            raise TypeError(
+                f"убранное время — кортеж engine.SkippedWindow, получено {value!r}"
+            )
+        ordered = tuple(sorted(dict.fromkeys(value), key=lambda one: (one.day, *one.span)))
+        object.__setattr__(self, "skipped_windows", ordered)
+
+    @property
+    def hours(self) -> WorkingHours:
+        """Плановое, дополнительное и убранное время — довод правила дня."""
+        return WorkingHours(self.window, self.extra_windows, self.skipped_windows)
+
+    def _check_window_ends(self) -> None:
+        """Конец окна — не позже 23:00 МСК (`LATEST_WINDOW_END`, слово владельца 25.12.2026)."""
+        refusal = late_window_refusal(self.window, self.extra_windows)
+        if refusal:
+            raise ValueError(refusal)
+
     def _check_bool_fields(self) -> None:
-        """Тип пяти булевых полей — и только тип."""
+        """Тип семи булевых полей — и только тип."""
         for name in (
             "close_on_time_end", "trade_in_weekend", "stop_after_take_profit",
-            "take_profit", "trailing_take_profit",
+            "stop_after_loss", "take_profit", "trailing_take_profit",
+            "hold_after_unfilled_level",
         ):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"настройка `{name}` — булево, получено {getattr(self, name)!r}")
@@ -682,7 +869,7 @@ class EngineSettings:
             )
 
     def _check_time_exit(self) -> None:
-        """Выход с предельной ценой: шаг цены, отступ в шагах, ожидание.
+        """Выход с предельной ценой: шаг цены, отступ в процентах, ожидание.
 
         ⚠️ Шаг цены, равный нулю, при `LIMIT` — **отказ вслух**, а не ноль
         в формуле: предел совпал бы с закрытием свечи, и заявка выглядела бы
@@ -693,15 +880,17 @@ class EngineSettings:
             raise TypeError(f"шаг цены — число, получено {step!r}")
         if not math.isfinite(step) or step < 0:
             raise ValueError(f"шаг цены не может быть отрицательным или не числом: {step!r}")
-        steps = self.time_exit_limit_steps
-        if isinstance(steps, bool) or not isinstance(steps, int):
+        percent = self.time_exit_limit_percent
+        if isinstance(percent, bool) or not isinstance(percent, (int, float)):
             raise TypeError(
-                f"отступ предельной цены — целое число шагов цены, получено {steps!r}"
+                f"отступ предельной цены — число процентов, получено {percent!r}"
             )
-        if steps < 0:
+        if not math.isfinite(percent) or not 0 < percent < _WHOLE_PRICE_PERCENT:
             raise ValueError(
-                f"отступ предельной цены не может быть отрицательным: {steps!r}. "
-                "Отрицательный отступ ставил бы предел по ту сторону рынка"
+                "отступ предельной цены — больше нуля и меньше 100 %, "
+                f"получено {percent!r}. Ноль ставил бы "
+                "предел ровно на закрытие свечи, отрицательный — по ту сторону "
+                "рынка, а сто процентов и больше — продажу по нулевой цене"
             )
         wait = self.time_exit_wait_bars
         if isinstance(wait, bool) or not isinstance(wait, int):
@@ -864,9 +1053,9 @@ def _volume(value: float) -> str:
     return f"{value:g}".replace(".", ",")
 
 
-def _steps(value: int) -> str:
-    """Отступ в шагах цены для журнала: «1 шаг цены», «10 шагов цены»."""
-    return f"{value} {_word(value, 'шаг', 'шага', 'шагов')} цены"
+def _extra_order(window: ExtraWindow) -> tuple[bool, date, time, time]:
+    """Ключ порядка дополнительного времени: повторяющееся, затем разовое по дате."""
+    return (window.day is not None, window.day or date.min, window.start, window.end)
 
 
 def _step(value: float) -> str:
@@ -896,6 +1085,8 @@ def _label(
 _CHANGE_ROWS: tuple[tuple[str, str, bool, Callable[[Any], str]], ...] = (
     ("mode", "Режим", True, _label),
     ("window", "Торговое окно", False, _label),
+    ("extra_windows", "Дополнительное время", False, extra_windows_label),
+    ("skipped_windows", "Время, убранное на даты", False, skipped_windows_label),
     ("close_on_time_end", "Закрывать в конце окна", False, _yes_no),
     ("trade_in_weekend", "Торговля в выходные", False, _yes_no),
     ("volume", "Объём", False, _volume),
@@ -907,7 +1098,8 @@ _CHANGE_ROWS: tuple[tuple[str, str, bool, Callable[[Any], str]], ...] = (
     ("trailing_offset_percent", "Скользящий тейк, отступ, %", False, _percent),
     ("trailing_step_percent", "Скользящий тейк, шаг подтяжки, %", False, _percent),
     ("commission_per_side", "Комиссия за контракт на сторону", False, _money),
-    ("stop_after_take_profit", "Стоп на день после тейка", False, _yes_no),
+    ("stop_after_take_profit", "Стоп до конца окна после тейка", False, _yes_no),
+    ("stop_after_loss", "Стоп до конца окна после первого убытка", False, _yes_no),
     # ⚠️ Поля в окне у этого порога нет намеренно (прямые слова владельца
     # счёта 10.09.2026), и строка тем важнее: включить его может только тот,
     # кто соберёт `EngineSettings` сам, — а меняет он список сделок.
@@ -922,7 +1114,12 @@ _CHANGE_ROWS: tuple[tuple[str, str, bool, Callable[[Any], str]], ...] = (
     ("calendar", "Календарь нерабочих дней", False, _label),
     ("exchange_days", "Дни, названные биржей", False, _label),
     ("time_exit_order", "Выход по концу окна", True, _label),
-    ("time_exit_limit_steps", "Отступ предельной цены", False, _steps),
+    ("time_exit_limit_percent", "Отступ предельной цены, %", False, _percent),
     ("time_exit_wait_bars", "Ожидание выхода с предельной ценой", False, _bars),
     ("price_step", "Шаг цены инструмента", False, _step),
+    (
+        "hold_after_unfilled_level",
+        "Заходить заново при обрыве связи (держать позицию в убытке)",
+        False, _yes_no,
+    ),
 )

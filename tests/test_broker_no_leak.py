@@ -123,7 +123,6 @@ BROKEN_TOKEN_FILES: dict[str, str] = {
     for shape, previous in (("нынешний", False), ("прежний", True))
     for case, body in {
         "чужой тип прав": _token_file(previous, scope="какие-то другие"),
-        "битая дата выпуска": _token_file(previous, issued="позавчера"),
         "чужая версия формата": _token_file(previous, version=99),
         "тело не объект": json.dumps([_token_file(previous)], ensure_ascii=False),
     }.items()
