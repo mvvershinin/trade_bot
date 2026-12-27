@@ -259,7 +259,12 @@ def test_twelve_columns_fit_a_1366_screen_with_the_enlarged_font(qapp) -> None:
     """
     from app.main import _arguments, _dress_application
 
+    # Тёмная тема ставит приложению стиль Fusion и таблицу стилей — возвращаются
+    # вместе со шрифтом и палитрой: при оставленной таблице стилей соседу
+    # по процессу палитра виджета не рисуется (окно разбора участка в тесте
+    # легенды получило системный светлый фон, CI 26.12.2026).
     font, palette = qapp.font(), qapp.palette()
+    style, sheet = qapp.style().name(), qapp.styleSheet()
     _dress_application(qapp, _arguments([]))
     tabs = JournalTabs()
     try:
@@ -293,6 +298,8 @@ def test_twelve_columns_fit_a_1366_screen_with_the_enlarged_font(qapp) -> None:
     finally:
         tabs.close()
         tabs.deleteLater()
+        qapp.setStyleSheet(sheet)
+        qapp.setStyle(style)
         qapp.setFont(font)
         qapp.setPalette(palette)
         qapp.processEvents()
