@@ -108,7 +108,7 @@ def settings() -> EngineSettings:
     """Реверс с окном на весь день и без «стопа после тейка»: решения идут весь ход."""
     return EngineSettings(
         mode=Mode.REVERSE,
-        window=TradingWindow(start=day_time(0, 0), end=day_time(23, 59)),
+        window=TradingWindow(start=day_time(0, 0), end=day_time(23, 0)),
         take_profit_percent=0.5,
         stop_after_take_profit=False,
         commission_per_side=14.0,

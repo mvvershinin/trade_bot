@@ -24,7 +24,7 @@ from typing import cast
 import pytest
 import synthetic
 
-from ui.models import ChartData, LinePoint
+from ui.models import ChartData, LinePoint, Shade, ShadeKind
 
 # -------------------------------------------------------------- ось графика
 
@@ -67,6 +67,32 @@ def test_the_painter_surface_lays_candles_out_by_their_axis_mark(qapp) -> None:
 
 
 # ----------------------------------------------------- ось графика: что поверх
+
+def test_a_shade_covers_its_candles_whole_edges_between_candles(qapp) -> None:
+    """Полоса молчания накрывает свои свечи целиком: края — между свечами (B-123).
+
+    Прежде края стояли по серединам свечей: свеча на краю торгового окна
+    резалась пополам, а молчание в одну свечу давало полосу нулевой ширины.
+    """
+    from ui.chart.painter_surface import PainterChartSurface
+
+    data = synthetic.chart_data(12)
+    surface = PainterChartSurface()
+    try:
+        surface.show_chart(data)
+        plot = surface._plot_rect()  # noqa: SLF001 — край полосы и есть предмет
+        x = surface._x_of_index  # noqa: SLF001 — то же
+        times = [candle.opens_at for candle in data.candles]
+
+        one = Shade(start=times[5], end=times[5], kind=ShadeKind.OUTSIDE_WINDOW)
+        assert surface._shade_edges(one, plot) == (x(4.5, plot), x(5.5, plot))  # noqa: SLF001
+
+        three = Shade(start=times[2], end=times[4], kind=ShadeKind.OUTSIDE_WINDOW)
+        assert surface._shade_edges(three, plot) == (x(1.5, plot), x(4.5, plot))  # noqa: SLF001
+    finally:
+        surface.deleteLater()
+        qapp.processEvents()
+
 
 def test_a_moment_of_a_candle_lands_on_that_candles_place_not_the_next_one(qapp) -> None:
     """Метка на времени свечи рисуется над этой свечой, а не над соседней.

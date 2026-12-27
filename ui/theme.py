@@ -45,9 +45,10 @@ class Theme:
     level_take: str
     level_trailing: str
     shade: str
-    danger: str
+    danger: str          # убыток и отказ **текстом**
     warning: str
-    success: str
+    success: str         # прибыль текстом
+    alarm: str           # заливка тревожной плашки — см. `DARK_ALARM`
 
     def marker_color(self, kind: MarkerKind, layer: Layer) -> str:
         """Цвет метки. Слой «прогноз» приглушён, «факт» — основной.
@@ -59,6 +60,10 @@ class Theme:
         """
         if kind is MarkerKind.UNPLANNED:
             return self.unplanned
+        if layer is Layer.ACCOUNT:
+            # Сделка на счёте у брокера — цветом текста, а не свечей: её
+            # отличает форма (`ui/chart/glyphs.py::_draw_account`).
+            return self.text
         if kind is MarkerKind.MISSED:
             return self.plan
         if kind is MarkerKind.WAITING:
@@ -77,6 +82,9 @@ class Theme:
             LevelKind.ENTRY: self.level_entry,
             LevelKind.TAKE: self.level_take,
             LevelKind.TRAILING: self.level_trailing,
+            # Тот же цвет, что у скользящего: это один и тот же тейк до и после
+            # порога. Отличие — штрихпунктир (`painter_surface.LEVEL_PEN`).
+            LevelKind.ACTIVATION: self.level_trailing,
         }[kind]
 
     def shade_color(self, kind: ShadeKind) -> str:
@@ -156,27 +164,42 @@ def resize_within_screen(window: QWidget, width: int, height: int) -> None:
 #:
 #: ⚠️ Подобран по жалобе владельца счёта 05.10.2026: «очень плохо видно».
 #: Прежние `#9aa4b2` (тёмная) и `#6b7280` (светлая) давали 7,1:1 и 4,8:1
-#: (на сером фоне окна `#efefef` — 4,2:1, ниже порога 4,5). Новые:
-#: тёмная `#c5ccd6` — 11,0:1 на фоне графика и 10,7:1 на панели; светлая
-#: `#4b5563` — 7,6:1 на белом и 6,6:1 на `#efefef`. Текст остаётся
-#: приглушённым: живой текст тёмной темы — 14:1. Порог стережёт
-#: `tests/test_ui_theme_font.py`.
-DARK_TEXT_DIM = "#c5ccd6"
+#: (на сером фоне окна `#efefef` — 4,2:1, ниже порога 4,5). Светлая
+#: `#4b5563` — 7,6:1 на белом и 6,6:1 на `#efefef`. Тёмная с палитры
+#: 25.12.2026 (решение 0075 п. 7) — `#d4d1d9`, серый палитры без синевы:
+#: 10,2:1 на листе `#252429` и 11,7:1 на фоне графика. Приглушённый серый
+#: макета `#b8b5be` (7,6:1) не взят: это ровно тот уровень, на который
+#: владелец жаловался. Живой текст — 15,3:1. Порог стережёт
+#: `tests/test_ui_font_and_dim.py`.
+DARK_TEXT_DIM = "#d4d1d9"
 LIGHT_TEXT_DIM = "#4b5563"
 
-#: Заливка отметки «СИМУЛЯЦИЯ» — прежние значения `text_dim`, отдельным
-#: полем намеренно. Отметка безопасного режима не должна читаться лучше
-#: отметки боевого (`tests/test_ui_window.py`, ТЗ §4.4 З): посветлевший
-#: `text_dim` дал бы ей 11:1 против 5,3:1 у «БОЕВОЙ РЕЖИМ».
+#: Заливка отметки «СИМУЛЯЦИЯ» — отдельным полем намеренно. Отметка
+#: безопасного режима не должна читаться заметно лучше отметки боевого
+#: (`tests/test_ui_window.py`, ТЗ §4.4 З). Тёмная — приглушённая кнопка
+#: палитры `#4b4a4f` с белой надписью, 8,8:1 против 6,9:1 у «БОЕВОЙ РЕЖИМ»
+#: на `DARK_ALARM`.
 QUIET_BADGE_LIGHT = "#6b7280"
-QUIET_BADGE_DARK = "#9aa4b2"
+QUIET_BADGE_DARK = "#4b4a4f"
+
+#: Тревожная плашка тёмной темы: «Робот остановлен», «БОЕВОЙ РЕЖИМ», отказ
+#: токена. Тёмно-красная с белым текстом, 6,9:1. Прежняя лососевая
+#: `#ef5350` совпала бы с коралловым акцентом палитры (`#fe817f`), то есть
+#: тревога читалась бы как обычная кнопка. Убыток **текстом** — отдельный
+#: цвет (`danger`): тёмно-красный на тёмном листе не читается (2,2:1).
+DARK_ALARM = "#b3122a"
+
+#: Шапка окна инструмента в тёмной теме — тёмный коралл макета F-003.
+#: Владелец счёта 25.12.2026 выбрал её явно, вместо цвета панелей
+#: (решение 0075 п. 7). Белый заголовок на ней — 12,6:1.
+DARK_TITLE_BAR = "#50272b"
 
 #: Метка «заявка подана» — жёлтый светофора: «ждите», а не «стоп» и не «едем».
 #: Свой цвет, а не цвет прогноза: на фиолетовом ⊗ «сигнал пропущен» владелец
 #: счёта 12.10.2026 прочёл поданную заявку как неподанную, и одной формы
 #: с тем же цветом рядом мало. Контраст метки на фоне графика (замер
 #: 12.10.2026): светлая `#8a6100` — 5,5:1 на белом, тёмная `#fff176` —
-#: 15:1 на `#15181d`. От оранжевого факта отличается и оттенком, и тем,
+#: 15:1 на фоне графика. От оранжевого факта отличается и оттенком, и тем,
 #: что факт залит, а эта метка полая.
 LIGHT_WAITING = "#8a6100"
 DARK_WAITING = "#fff176"
@@ -207,21 +230,27 @@ LIGHT = Theme(
     danger="#c62828",
     warning="#b26a00",
     success=LIGHT_GREEN,
+    alarm="#c62828",
 )
 
+#: Тёмная тема — палитра со скриншотов владельца счёта (решение 0075 п. 7).
+#: Палитра меняет **оформление**; смысловые цвета остаются зелёными
+#: и красными, а красный разведён с коралловым акцентом окна: свеча вниз
+#: `#f2364a` (4,5:1 к фону графика), убыток текстом `#ff4f60` (4,8:1
+#: к листу), прибыль текстом `#3ccf9a` (7,8:1). Свеча вверх — прежняя.
 DARK = Theme(
     dark=True,
-    background="#15181d",
-    grid="#242a33",
-    text="#e6e9ef",
+    background="#19181d",
+    grid="#2a292f",
+    text="#fffeff",
     text_dim=DARK_TEXT_DIM,
     badge_quiet=QUIET_BADGE_DARK,
-    axis="#39424f",
+    axis="#3b3a40",
     bull="#26a69a",
-    bear="#ef5350",
+    bear="#f2364a",
     average="#64b5f6",
     long="#26a69a",
-    short="#ef5350",
+    short="#f2364a",
     exit="#b0bec5",
     reversal="#ce93d8",
     plan="#9d8cff",
@@ -231,10 +260,11 @@ DARK = Theme(
     level_entry="#b0bec5",
     level_take="#66bb6a",
     level_trailing="#4dd0e1",
-    shade="#5c6673",
-    danger="#ef5350",
+    shade="#6a6970",
+    danger="#ff4f60",
     warning="#ffb74d",
-    success="#26a69a",
+    success="#3ccf9a",
+    alarm=DARK_ALARM,
 )
 
 
@@ -316,3 +346,69 @@ def is_dark(palette: QPalette | None = None) -> bool:
 def current(palette: QPalette | None = None) -> Theme:
     """Тема под текущую системную. Вызывается при старте и при смене темы на ходу."""
     return DARK if is_dark(palette) else LIGHT
+
+
+def blend(first: QColor, second: QColor, share: float) -> QColor:
+    """Цвет между двумя: `share` второго, остальное — первого. Без прозрачности."""
+    keep = 1.0 - share
+    return QColor.fromRgbF(
+        first.redF() * keep + second.redF() * share,
+        first.greenF() * keep + second.greenF() * share,
+        first.blueF() * keep + second.blueF() * share,
+    )
+
+
+#: Доли, на которые оттенки оформления отходят от фона окна к тексту
+#: или к акценту. Числа, а не цвета: палитра меняется (решение 0075 п. 7),
+#: а соотношения остаются — поднятая плашка светлее листа в тёмной теме
+#: и темнее в светлой сама собой.
+RAISED_SHARE = 0.12
+HOVER_SHARE = 0.06
+EDGE_SHARE = 0.30
+DIM_SHARE = 0.72
+ACCENT_SOFT_SHARE = 0.28
+
+
+@dataclass(frozen=True, slots=True)
+class Shades:
+    """Оттенки оформления, выведенные из палитры окна, а не заданные числом.
+
+    Для своих рисованных виджетов — циферблата и месяца календаря
+    (`ui/time_dial.py`, `ui/calendar_dialog.py`). Акцент — роль `Highlight`:
+    новая палитра (решение 0075 п. 7) приедет установкой палитры
+    приложения, и эти виджеты подхватят её без единой правки.
+    """
+
+    sheet: QColor        # лист окна
+    raised: QColor       # плашка, циферблат, кольцо дня
+    hover: QColor        # день под мышью
+    edge: QColor         # рамка «сегодня»
+    text: QColor
+    dim: QColor          # приглушённый текст, дуга планового времени
+    faint: QColor        # «не торгуем», подписи
+    accent: QColor       # выбранное, дополнительное время
+    on_accent: QColor    # надпись на акценте
+    accent_soft: QColor  # выбранная плашка, метка «по рабочим дням»
+
+
+def shades(palette: QPalette) -> Shades:
+    """Оттенки под эту палитру. Зовётся при каждой отрисовке — смена темы на ходу."""
+    sheet = palette.color(QPalette.ColorRole.Window)
+    text = palette.color(QPalette.ColorRole.WindowText)
+    accent = palette.color(QPalette.ColorRole.Highlight)
+    # Текст-подсказка бывает полупрозрачным (системная светлая палитра):
+    # он накладывается на лист здесь же, чтобы рисовать сплошным цветом.
+    placeholder = palette.color(QPalette.ColorRole.PlaceholderText)
+    faint = blend(sheet, placeholder, placeholder.alphaF())
+    return Shades(
+        sheet=sheet,
+        raised=blend(sheet, text, RAISED_SHARE),
+        hover=blend(sheet, text, HOVER_SHARE),
+        edge=blend(sheet, text, EDGE_SHARE),
+        text=text,
+        dim=blend(sheet, text, DIM_SHARE),
+        faint=faint,
+        accent=accent,
+        on_accent=palette.color(QPalette.ColorRole.HighlightedText),
+        accent_soft=blend(sheet, accent, ACCENT_SOFT_SHARE),
+    )

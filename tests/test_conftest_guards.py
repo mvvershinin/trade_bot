@@ -1,4 +1,4 @@
-"""Сторожа самой обвязки: сеть закрыта, экрана нет, лог уехал, списки не протухли.
+"""Сторожа самой обвязки: сеть закрыта, экрана нет, лог уехал, база владельца закрыта.
 
 Обвязка (`tests/conftest.py`) — это код, который никто не проверяет, потому
 что он «просто настройка». Между тем от него зависит смысл всего прогона:
@@ -21,25 +21,32 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import logging
 import os
 import pathlib
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
 
 import pytest
 from conftest import (
     INTERNET_ALLOWED,
     OFFLINE_REPORT_ENV,
+    OWNERS_DATA,
+    OWNERS_DATA_ALLOWED,
     SCREENLESS_PLATFORMS,
     USERDATA_BOUND_IN,
     ChildPlace,
     OpenedAWindow,
+    TouchedTheOwnersDatabase,
     WentOutside,
     children_stayed_offline,
     named_in,
+    owners_database_untouched,
 )
 
 #: Куда ходить нельзя. Адрес настоящий и намеренно тот же, что увёл прогон
@@ -235,7 +242,7 @@ def test_every_permission_names_a_test_that_exists() -> None:
     Файл переименовали или тест удалили, а строка осталась: она ничего
     не разрешает и создаёт впечатление, что случай разобран.
     """
-    for name, why in INTERNET_ALLOWED.items():
+    for name, why in {**INTERNET_ALLOWED, **OWNERS_DATA_ALLOWED}.items():
         path, _, test = name.partition("::")
         assert (REPO / path).is_file(), f"разрешение выдано несуществующему файлу: {name}"
         assert why.strip(), f"разрешение без причины: {name}"
@@ -553,6 +560,115 @@ def test_every_module_that_took_the_name_is_in_the_table() -> None:
     assert not forgotten, (
         f"модули взяли себе `userdata_dir`, а в таблице подмены их нет: "
         f"{sorted(forgotten)}. Их записи уйдут в папку владельца счёта"
+    )
+
+
+# -------------------------------------------- база владельца счёта закрыта
+#
+# 25.12.2026 в 23:06 МСК повседневный прогон открыл `userdata/candles.sqlite3`
+# владельца счёта новой сборкой и поднял её схему: копия перед подъёмом,
+# две новые колонки журнала сделок, новая таблица. Открывали два теста
+# `tests/test_ui_templates.py` через створку по умолчанию (`app/runs.py`).
+#
+# Сторож проверяется на **временной** папке, подставленной вместо папки
+# владельца (`OWNERS_DATA.root`): ставится тот же `sqlite3.connect`, что
+# у всех тестов этого процесса, меняется только сравниваемая папка. Проверка
+# на настоящей означала бы, что сломанный сторож создаёт файл рядом
+# с журналом сделок. Что подставленная папка в жизни та самая, стережёт
+# отдельная проверка — по ответу программы, а не по сборке пути.
+
+@pytest.fixture()
+def owners_folder(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[pathlib.Path]:
+    """Временная папка на месте папки владельца; записанное сторожем убрать."""
+    root = tmp_path / "userdata"
+    root.mkdir()
+    monkeypatch.setattr(OWNERS_DATA, "root", root)
+    yield root
+    OWNERS_DATA.touched.clear()
+
+
+def test_the_program_opening_the_owners_database_is_refused_before_the_file_appears(
+    owners_folder: pathlib.Path,
+) -> None:
+    """Код программы, дошедший до базы владельца, получает отказ, и файла нет.
+
+    Путь тот же, каким шёл виновник 25.12.2026: `CandleStore` над базой
+    из папки владельца. Отказ обязан прийти **до** открытия — после него
+    подъём схемы уже случился бы.
+    """
+    from market.storage import CandleStore
+
+    database = owners_folder / "candles.sqlite3"
+    with pytest.raises(TouchedTheOwnersDatabase, match="подайте временную базу") as refused:
+        CandleStore(database)
+    assert str(database) in str(refused.value), f"отказ не назвал базу: {refused.value}"
+    assert not database.exists(), "файл базы появился: отказ пришёл после открытия"
+
+
+@pytest.mark.parametrize(("name", "uri"), [
+    # `app/leaders.py --db userdata/chain.sqlite3` — от текущей папки.
+    ("userdata/chain.sqlite3", False),
+    # `backtest` и перенос цепочки открывают источник так, только для чтения.
+    ("file:{root}/candles.sqlite3?mode=ro", True),
+])
+def test_the_owners_database_named_another_way_is_refused_too(
+    owners_folder: pathlib.Path, monkeypatch: pytest.MonkeyPatch, name: str, uri: bool
+) -> None:
+    """Относительный путь и адрес `file:` с `mode=ro` — тоже база владельца.
+
+    Оба вида в программе есть, и оба прошли бы мимо сравнения строк.
+    """
+    monkeypatch.chdir(owners_folder.parent)
+    with pytest.raises(TouchedTheOwnersDatabase):
+        sqlite3.connect(name.format(root=owners_folder), uri=uri)
+
+
+def test_a_swallowed_refusal_still_fails_the_test(owners_folder: pathlib.Path) -> None:
+    """Отказ, проглоченный в потоке, всё равно роняет тест — по записи.
+
+    `CandleStore` живёт в потоке `MarketWorker`, и отказ там оседает
+    в чужом `Future` или в широком `except`. Без записи тест зеленел бы,
+    а попытка оставалась бы молчаливой (правило 13).
+    """
+    def swallow() -> None:
+        with contextlib.suppress(BaseException):
+            sqlite3.connect(owners_folder / "candles.sqlite3")
+
+    worker = threading.Thread(target=swallow, name="market_0")
+    worker.start()
+    worker.join(timeout=10)
+    with pytest.raises(AssertionError, match="candles.sqlite3"):
+        owners_database_untouched("виноватый")
+    owners_database_untouched("следующий")  # предъявлено раз — соседу не достаётся
+
+
+def test_the_guarded_folder_is_where_the_program_keeps_its_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Сторож стоит на той папке, куда программа из исходников кладёт базу.
+
+    Спрашивается сама программа, без тестовой подмены папки: разойдись
+    сборка пути в обвязке с `market.paths`, сторож стерёг бы пустое место.
+    """
+    from market.paths import TEST_RUN_ENV, USERDATA_ENV, default_db_path
+
+    for name in (USERDATA_ENV, TEST_RUN_ENV, "APPIMAGE"):
+        monkeypatch.delenv(name, raising=False)
+    assert default_db_path().resolve().parent == OWNERS_DATA.root.resolve(), (
+        f"программа держит базу в {default_db_path()}, а сторож стережёт "
+        f"{OWNERS_DATA.root}"
+    )
+
+
+def test_nobody_may_open_the_owners_database_in_an_ordinary_run() -> None:
+    """Список разрешённых пуст, пока его не открыли руками ключом наполнения."""
+    if os.environ.get("TERMINAL_ISS_NETWORK") == "1":
+        pytest.skip("наполнение кэша для сверки открыто руками")
+    assert OWNERS_DATA_ALLOWED == {}, (
+        "кому-то выписано открывать базу владельца счёта молча: "
+        f"{sorted(OWNERS_DATA_ALLOWED)}"
     )
 
 

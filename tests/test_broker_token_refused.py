@@ -32,7 +32,7 @@ from broker.redaction import FRAGMENT_HIDDEN, RedactingFormatter, log
 from broker.secret import Secret
 from broker.session import AUTH_URL, BrokerSession
 from broker.token_store import TokenStore
-from broker.tokens import TokenScope
+from broker.tokens import RENEW_HINT, TokenScope
 
 #: Подделка токена кабинета. Кусок из её середины ниже — не JWT, без `Bearer`,
 #: короче маски длинных кусков: целиком его не узнаёт ни реестр, ни образцы.
@@ -154,7 +154,9 @@ def test_the_owner_reads_that_the_token_was_not_accepted() -> None:
     assert isinstance(known, AuthFailed)
     assert not isinstance(known, BadRequest)
     assert known.human.startswith("Брокер не принял токен: сессия токена у брокера закрыта")
-    assert "Проверьте токен в кабинете БКС" in known.human
+    # Что делать — файл и поле, а не «настройки» и не «сообщите нам» (B-120).
+    assert RENEW_HINT in known.human, known.human
+    assert "(ответ брокера: «Session not active»)" in known.human, known.human
     for wrong in ("ошибка программы", "неверные параметры"):
         assert wrong not in known.human
 

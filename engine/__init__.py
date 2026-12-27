@@ -78,12 +78,14 @@ from engine.bars import Intake, check_market_candle, close_time, intake, to_bar
 from engine.contracts import (
     AccountFunds,
     DayMoney,
+    DayRecord,
     EngineState,
     ExitReason,
     Fill,
     JournalEntry,
     JournalLevel,
     LevelTouch,
+    LevelUnfilled,
     OrderAction,
     OrderRequest,
     Position,
@@ -114,7 +116,11 @@ from engine.pipeline import (
     after_submit,
     apply_fill,
     apply_price,
+    apply_unfilled,
+    closes_entries_day,
     exit_signal,
+    is_entry_order,
+    is_take_order,
     money,
     order_words,
     percent,
@@ -123,6 +129,7 @@ from engine.pipeline import (
 )
 from engine.ports import (
     CandleSource,
+    ExecutionHalted,
     ExecutionRefused,
     MarketCandle,
     OrderExecutor,
@@ -131,17 +138,20 @@ from engine.ports import (
 )
 from engine.runner import Engine
 from engine.settings import (
+    LATEST_WINDOW_END,
     MAX_CLOSE_WAIT_BARS,
     EngineSettings,
     Mode,
     PartialCandles,
     Reversal,
     TimeExitOrder,
+    late_window_refusal,
 )
 from engine.take_profit import (
     TakeProfit,
     covers_commission,
     fixed_level,
+    limit_beyond,
     round_level,
     target_profit,
 )
@@ -150,12 +160,20 @@ from engine.window import (
     DayMarks,
     DayRule,
     DayVerdict,
+    ExtraWindow,
+    SkippedWindow,
     TradingWindow,
+    WorkingHours,
     day_verdict,
+    extra_windows_for,
+    extra_windows_label,
     in_moscow,
     is_trading_day,
     minutes_of_day,
+    skipped_windows_label,
     verdict_of_day,
+    window_at,
+    windows_of_day,
 )
 
 __all__ = [
@@ -165,6 +183,16 @@ __all__ = [
     "in_moscow",
     "is_trading_day",
     "minutes_of_day",
+    # плановое и дополнительное время (решение 0075)
+    "ExtraWindow",
+    "extra_windows_for",
+    "extra_windows_label",
+    "window_at",
+    "windows_of_day",
+    # время, убранное на дату (решение 0075, п. 10)
+    "SkippedWindow",
+    "WorkingHours",
+    "skipped_windows_label",
     # календарь нерабочих дней (решение 0038)
     "DayMarks",
     "DayRule",
@@ -173,7 +201,9 @@ __all__ = [
     "verdict_of_day",
     # настройки
     "EngineSettings",
+    "LATEST_WINDOW_END",
     "MAX_CLOSE_WAIT_BARS",
+    "late_window_refusal",
     "Mode",
     "Reversal",
     "PartialCandles",
@@ -188,12 +218,14 @@ __all__ = [
     "ExitReason",
     "Fill",
     "PriceSeen",
+    "LevelUnfilled",
     "JournalEntry",
     "JournalLevel",
     "Step",
     "EngineState",
     "AccountFunds",
     "DayMoney",
+    "DayRecord",
     # предохранители по деньгам
     "FUNDS_MAX_AGE",
     # ПРЕДОХРАНИТЕЛЬ ВЫКЛЮЧЕН НА ЭТАПЕ (D-113)
@@ -211,9 +243,13 @@ __all__ = [
     "TakeProfit",
     "round_level",
     "fixed_level",
+    "limit_beyond",
     "target_profit",
     "covers_commission",
     "take_order_id",
+    "is_take_order",
+    "is_entry_order",
+    "closes_entries_day",
     # свечи
     "Intake",
     "intake",
@@ -229,6 +265,7 @@ __all__ = [
     "after_refused_exit",
     "apply_fill",
     "apply_price",
+    "apply_unfilled",
     "exit_signal",
     "money",
     "order_words",
@@ -237,6 +274,7 @@ __all__ = [
     "CandleSource",
     "OrderExecutor",
     "ExecutionRefused",
+    "ExecutionHalted",
     "Refusal",
     "MarketCandle",
     "Timeframe",

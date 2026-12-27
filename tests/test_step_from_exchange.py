@@ -38,9 +38,10 @@ from backtest import Costs
 from backtest import stitched as stitched_module
 from backtest.stitched import Piece, replay_pieces
 from engine import TimeExitOrder
-from market import MarketWorker, PointValue
+from market import IssClient, IssTransportError, MarketWorker, PointValue
 from market.journal import redact
 from tests.exchange_card import card, exchange
+from tests.market_helpers import MXU6_ROW, FakeTransport, no_sleep, security_body
 from tests.test_app_port_startup import SYMBOL, _Heard, database  # noqa: F401 — фикстура
 from tests.test_backtest_stitched import NEW, OLD, PERIOD, SETTINGS, WARMUP, _build
 from ui.models import STEP_WAIT, Settings, TimeExitKind
@@ -339,3 +340,69 @@ def test_a_card_step_that_is_not_finite_is_not_taken(loop, database, bad) -> Non
     assert port.values.price_step == 0.0, port.values.price_step
     assert port._engine_settings.time_exit_order is TimeExitOrder.MARKET  # noqa: SLF001
     assert heard.states[-1].step_wait, "шаг из NaN принят — плашки ожидания нет"
+
+
+def test_the_card_that_comes_a_minute_after_a_failed_start_lifts_the_wait(
+    loop, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Карточка, пришедшая после отказа биржи при запуске, снимает ожидание шага.
+
+    Сломается: при запуске биржа не ответила, через минуту ответила → плашка
+    «Биржа ещё не сообщила шаг цены» висит, бой не включить, хотя карточка пришла.
+
+    Путь владельца 26.12.2026: iss.moex.com при запуске не разрешался, запрос
+    карточки упал, а следующий был разрешён только через `POINT_VALUE_GAP`
+    (десять минут от запроса) и только на проходе прогона. Сеть подставная
+    на уровне транспорта биржи, путь ответа — настоящий (`worker.point_value`
+    → `market.point`): первый запрос — `IssTransportError`, второй — карточка
+    с `MINSTEP` 25. Между ними нет ни прохода, ни «Применить», ни бара.
+
+    Повтор в проверке — через 0,3 с вместо минуты: проход успевает показать
+    плашку с причиной до того, как повтор её снимет.
+
+    ⚠️ Мутации: повтор после отказа не заводить (как было) — второго запроса
+    нет, шаг не пришёл; плашка без причины (`_step_words` отдаёт голый
+    `step_wait`, молчание) — ни в одном снимке нет «не ответила … повторю».
+    """
+    monkeypatch.setattr(port_module, "POINT_RETRY", (0.3,))
+    asked: list[str] = []
+
+    def network(url: str) -> bytes:
+        asked.append(url)
+        if len(asked) == 1:
+            raise IssTransportError("[Errno -2] Name or service not known")
+        return security_body({**MXU6_ROW, "SECID": SYMBOL, "MINSTEP": 25.0})
+
+    iss = IssClient(FakeTransport(network), attempts=1, pause=0, sleep=no_sleep)
+    base = request.getfixturevalue("database")
+
+    async def go() -> tuple[_Heard, HistoryPort, tuple[str, ...]]:
+        worker = MarketWorker(base, iss=iss)
+        await worker.open()
+        port = HistoryPort(worker, values=CHOSEN, days=0, sanitize=redact)
+        heard = _Heard(port)
+        port.attach_exchange(worker.point_value)
+        try:
+            port.refresh("запуск программы")
+            await port.wait()
+            for _ in range(60):
+                await asyncio.sleep(0.05)
+                if len(asked) >= 2 and port.values.price_step > 0:
+                    break
+            await port.wait()
+            gate = port.live_status().why_not
+        finally:
+            await port.aclose()
+            await worker.close()
+        return heard, port, gate
+
+    heard, port, gate = loop.run_until_complete(go())
+    assert len(asked) >= 2, f"после отказа биржу так и не спросили повторно: {asked}"
+    assert port.values.price_step == 25.0, port.values.price_step
+    assert heard.states[-1].step_wait == "", heard.states[-1].step_wait
+    assert not [why for why in gate if "шага цены" in why], gate
+    said = [state.step_wait for state in heard.states if state.step_wait]
+    assert said and all(text.startswith(STEP_WAIT) for text in said), said
+    assert [text for text in said if "не ответила" in text and "повторю в" in text], (
+        f"пока шага нет из-за сети, плашка молчит о причине: {said}"
+    )

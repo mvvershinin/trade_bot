@@ -475,7 +475,7 @@ def test_asking_an_unnamed_period_is_a_refusal_not_an_empty_result() -> None:
 def test_a_window_that_would_cross_midnight_is_refused() -> None:
     """Стережёт сетку окон: через полночь она не идёт, и молча не переносится."""
     ground = replace(_ground(), engine=trading_mode(
-        EngineSettings(commission_per_side=14.0, window=TradingWindow(time(23, 0), time(23, 30)))))
+        EngineSettings(commission_per_side=14.0, window=TradingWindow(time(22, 30), time(23, 0)))))
     assert all(
         point.engine.window.start <= point.engine.window.end
         or point.engine.window.whole_day

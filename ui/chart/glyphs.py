@@ -48,6 +48,8 @@ class GlyphStyle:
     theme: Theme
     font: QFont
     size: float = MARKER_SIZE
+    #: Прогноз полой фигурой своей формы, а не окружностью (`Marker.shaped`).
+    shaped: bool = False
 
 
 def draw_marker(
@@ -61,12 +63,16 @@ def draw_marker(
 
     Форма и цвет вместе, а не цвет один: на печати отчёта и при нарушении
     цветового зрения оттенок не различается вовсе, и «расчёт» слился бы
-    с «фактом». Прогноз — всегда полая окружность, факт — залитая фигура
-    своей формы.
+    с «фактом». Прогноз — полая окружность, факт — залитая фигура своей
+    формы. `style.shaped` (`Marker.shaped`) — прогноз полой фигурой своей
+    формы: расчёт прежнего контракта, у которого метки исполнения рядом нет.
+    Сделка робота (`Layer.ROBOT`) — залитая фигура с обводкой цветом текста:
+    вне боя она стоит рядом с залитыми метками симуляции, и галочки «Робот»
+    и «Симуляция» включаются вместе.
     """
     theme, size = style.theme, style.size
     color = QColor(theme.marker_color(kind, layer))
-    pen = QPen(color)
+    pen = QPen(QColor(theme.text) if layer is Layer.ROBOT else color)
     pen.setWidthF(1.6)
     painter.setPen(pen)
 
@@ -79,10 +85,13 @@ def draw_marker(
     if kind is MarkerKind.WAITING:
         _draw_waiting(painter, point, size)
         return
+    if kind in ACCOUNT_KINDS:
+        _draw_account(painter, point, style, up=kind is MarkerKind.ACCOUNT_BUY)
+        return
 
-    painter.setBrush(color if layer is Layer.FACT else Qt.BrushStyle.NoBrush)
-    if layer is Layer.PLAN:
-        # Прогноз — всегда полая окружность, какой бы вид метки ни был.
+    painter.setBrush(color if layer in (Layer.FACT, Layer.ROBOT) else Qt.BrushStyle.NoBrush)
+    if layer is Layer.PLAN and not style.shaped:
+        # Прогноз — полая окружность, какой бы вид метки ни был.
         painter.drawEllipse(point, size, size)
     elif kind is MarkerKind.REVERSAL:
         # Переворот — своя форма и свой цвет: важно видеть, что позиция
@@ -158,6 +167,34 @@ def _draw_waiting(painter: QPainter, point: QPointF, size: float) -> None:
     painter.setPen(hands)
     painter.drawLine(point, QPointF(point.x(), point.y() - size * 0.62))
     painter.drawLine(point, QPointF(point.x() + size * 0.5, point.y()))
+
+
+#: Виды меток сделок на счёте у брокера (слой `Layer.ACCOUNT`, решение 0076).
+ACCOUNT_KINDS = frozenset({MarkerKind.ACCOUNT_BUY, MarkerKind.ACCOUNT_SELL})
+
+#: На сколько метка сделки счёта сдвинута от цены: вершина треугольника
+#: ровно на цене сделки (`painter_surface._marker_offset`).
+ACCOUNT_REACH = MARKER_SIZE + 2
+
+
+def _draw_account(painter: QPainter, point: QPointF, style: GlyphStyle, *, up: bool) -> None:
+    """Заявка на счёте у брокера: обведённый треугольник с точкой, цветом текста.
+
+    Своя форма, а не цвет свечей: у залитых меток («Симуляция», «Робот»)
+    треугольник залит цветом лонга или шорта — тем же, что у свечей,
+    у «Прогноза» — полый круг. Обводка цветом текста читается на любой теме,
+    точка внутри отличает её от залитой метки, если та стоит рядом.
+    Вершина смотрит на цену сделки: вверх — покупка, вниз — продажа.
+    """
+    color = QColor(style.theme.marker_color(MarkerKind.ACCOUNT_BUY, Layer.ACCOUNT))
+    pen = QPen(color)
+    pen.setWidthF(2.2)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPolygon(_triangle(point, ACCOUNT_REACH * style.size / MARKER_SIZE, up=up))
+    painter.setBrush(color)
+    painter.drawEllipse(point, 1.6, 1.6)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
 def _triangle(point: QPointF, size: float, *, up: bool) -> QPolygonF:

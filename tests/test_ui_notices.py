@@ -21,6 +21,7 @@ from dataclasses import replace
 
 from datetime import datetime
 
+from broker.errors import TokenRefused
 from ui.formatting import MSK
 from market import redact
 from ui.models import (
@@ -506,9 +507,10 @@ def test_no_window_text_promises_the_position_will_survive(
         )
         state = RobotState(
             instrument="MXU6", mode=mode, running=running, halted=halted,
-            simulation=simulation, position=position, token_days_left=6,
+            simulation=simulation, position=position,
         )
         window.apply_state(state)
+        window.show_token_notice(TokenRefused("Token is not active").human, True)
         # Журналы наполняются, иначе итоговая строка и таблицы остаются
         # пустыми и из-под проверки выпадают: дефект переезжает и туда.
         window.set_trades(TRADES, SUMMARY)

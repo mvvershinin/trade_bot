@@ -566,12 +566,34 @@ def test_issue_date_must_have_a_timezone(userdata: pathlib.Path) -> None:
 
 
 def test_missing_file_says_what_to_do(userdata: pathlib.Path) -> None:
+    """Файла нет — назван файл и поле, а не «настройки»: поля для токена в окне нет (B-120)."""
     keeper = TokenStore(userdata)
     with pytest.raises(TokenFileError) as caught:
         keeper.load()
     text = caught.value.human
-    assert "настройк" in text.lower()
-    assert "БКС" in text
+    assert "настройк" not in text.lower(), text
+    assert f"{USERDATA_DIR_NAME}/{TOKEN_FILE_NAME}" in text, text
+    assert "поле token" in text and "БКС" in text, text
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [b"{", b"[]", json.dumps({**WHOLE_FILE, "version": 9}).encode(), CP1251_FILE,
+     json.dumps({k: v for k, v in WHOLE_FILE.items() if k != "token"}).encode(),
+     json.dumps({**WHOLE_FILE, "scope": "x", "token": "FAKE-no-jwt"}).encode()],
+    ids=["json", "not-object", "version", "encoding", "no-token", "no-scope"],
+)
+def test_no_refusal_of_the_token_file_sends_to_the_settings(
+    userdata: pathlib.Path, broken: bytes
+) -> None:
+    """Ни один отказ чтения файла не зовёт «в настройки»: токен живёт в файле (B-120)."""
+    keeper = TokenStore(userdata)
+    keeper.path.write_bytes(broken)
+    with pytest.raises(TokenFileError) as caught:
+        keeper.load()
+    text = caught.value.human
+    assert "настройк" not in text.lower(), text
+    assert f"{USERDATA_DIR_NAME}/{TOKEN_FILE_NAME}" in text, f"файл не назван: {text}"
 
 
 def test_directory_in_place_of_the_token_file(userdata: pathlib.Path) -> None:
@@ -732,15 +754,23 @@ def test_empty_token_value(userdata: pathlib.Path, shape: str) -> None:
 
 
 @pytest.mark.parametrize("shape", sorted(FORMATS))
-def test_broken_issue_date(userdata: pathlib.Path, shape: str) -> None:
-    """Без даты выпуска нельзя сказать, когда кончится срок."""
+@pytest.mark.parametrize("issued", ["позавчера", None], ids=["broken", "absent"])
+def test_a_file_without_a_readable_issue_date_is_read(
+    userdata: pathlib.Path, shape: str, issued: str | None
+) -> None:
+    """Дата выпуска ни на что не влияет (B-120): без неё и с испорченной файл читается.
+
+    Прежде испорченная дата была отказом «вставьте токен заново», а по годной
+    программа сама считала срок и с 03.12.2026 не пускала обмен к брокеру.
+    """
+    fields = {**WHOLE_FILE, "issued": issued}
+    if issued is None:
+        del fields["issued"]
     keeper = TokenStore(userdata)
-    keeper.path.write_text(
-        body({**WHOLE_FILE, "issued": "позавчера"}, shape), encoding="utf-8"
-    )
-    with pytest.raises(TokenFileError) as caught:
-        keeper.load()
-    assert "дата выпуска" in caught.value.human
+    keeper.path.write_text(body(fields, shape), encoding="utf-8")
+    stored = keeper.load()
+    assert stored.token.secret.reveal() == FAKE
+    assert stored.token.issued_at is None
 
 
 def test_delete_is_idempotent(userdata: pathlib.Path) -> None:
@@ -793,14 +823,6 @@ def test_technical_text_keeps_the_path(userdata: pathlib.Path) -> None:
     with pytest.raises(TokenFileError) as caught:
         keeper.load()
     assert str(keeper.path) in caught.value.technical
-
-
-def test_expiry_is_counted_from_the_saved_date(userdata: pathlib.Path) -> None:
-    """Срок считается от даты выпуска, а не от даты чтения файла."""
-    keeper = TokenStore(userdata)
-    keeper.save(Secret(FAKE), TokenScope.TRADE, issued_at=ISSUED)
-    stored = keeper.load()
-    assert stored.token.declared_expires_at == ISSUED + timedelta(days=90)
 
 
 # --- имена полей в файле ---
@@ -978,3 +1000,35 @@ def test_the_current_name_wins_even_when_it_is_the_broken_one(
     )
     for leftover in (FAKE, OTHER):
         assert leftover not in printed, f"значение осталось в кадре:\n{printed}"
+
+
+@pytest.mark.parametrize("trouble", ["folder", "properties", "read"])
+def test_no_refusal_to_read_the_token_file_leaves_the_file_unnamed(
+    userdata: pathlib.Path, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    """Отказы, которые не про содержимое файла, тоже называют `userdata/broker-token.json` (B-120).
+
+    Поля для токена в окне нет, токен живёт в файле — и каждый отказ чтения
+    обязан сказать, какой это файл, а не «файл настроек». Здесь три отказа
+    мимо разбора содержимого: на месте файла каталог, не читаются свойства
+    файла, не читается сам файл. Мутация (test-expert 10.12.2026): убрать
+    имя файла из отказа «на месте файла папка» — весь набор был зелёным.
+    """
+    keeper = TokenStore(userdata)
+    if trouble == "folder":
+        keeper.path.mkdir()
+    else:
+        keeper.save(Secret(FAKE), TokenScope.TRADE)
+
+        def refuse(self: pathlib.Path, *args: object, **kwargs: object) -> None:
+            raise PermissionError(13, "Permission denied", str(self))
+
+        method = "lstat" if trouble == "properties" else "read_text"
+        monkeypatch.setattr(pathlib.Path, method, refuse)
+
+    with pytest.raises(TokenFileError) as caught:
+        keeper.load()
+
+    text = caught.value.human
+    assert "настро" not in text.lower(), f"отказ зовёт в настройки или к «файлу настроек»: {text}"
+    assert f"{USERDATA_DIR_NAME}/{TOKEN_FILE_NAME}" in text, f"файл не назван: {text}"

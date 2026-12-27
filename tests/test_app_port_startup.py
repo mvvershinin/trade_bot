@@ -20,7 +20,7 @@ import dataclasses
 import enum
 import os
 import pathlib
-from datetime import timedelta
+from datetime import time, timedelta
 from typing import Any
 
 import pytest
@@ -29,6 +29,7 @@ os.environ.setdefault("QT_API", "pyside6")  # до первого импорта
 
 from app import convert
 from app.port import HistoryPort
+from engine.window import ExtraWindow
 from market import CandleStore, MarketWorker, Source, StoredHalt
 from market.journal import HaltKind, redact
 from tests.test_ui_backtest import DAY, TRADING_DAYS, _minutes, _request, with_port
@@ -138,6 +139,98 @@ def test_a_settings_file_with_an_unfinished_variant_still_opens(loop, database) 
     assert AfterTakeProfit.STOP_FOR_THE_DAY.label in said[0].reason, (
         f"не сказано, что поставлено вместо: {said[0].reason!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "planned",
+    [(time(0, 0), time(0, 0)), (time(22, 0), time(2, 0))],
+    ids=["whole-day", "over-midnight"],
+)
+def test_a_hand_edited_file_with_extra_time_beside_an_odd_planned_time_still_opens(
+    loop, database, planned: tuple[time, time],
+) -> None:
+    """Решение 0075: плановое «весь день» или через полночь плюс доп. время в файле.
+
+    Окно такое сочетание в файл не пускает: «Применить» отказывает словами
+    движка до записи (`apply_settings`), календарь из меню идёт тем же путём.
+    В файл оно попадает только правкой руками — путь `B-050`.
+    Сломается ветка сочетания в `_numbers_repaired` → программа не
+    открывается вовсе («настройки из файла не собрать»), и поправить
+    настройки в окне нельзя: окна нет. Должно быть: окно открыто,
+    доп. время снято, плановое — то, что в файле, и это сказано в журнале.
+    """
+    chosen = Settings(
+        instrument=SYMBOL, window_start=planned[0], window_end=planned[1],
+        extra_windows=(ExtraWindow(time(18, 0), time(19, 0)),),
+    )
+
+    async def go() -> _Heard:
+        worker = MarketWorker(database)
+        await worker.open()
+        port = HistoryPort(worker, values=chosen, days=0, sanitize=redact)
+        heard = _Heard(port)
+        try:
+            port.refresh("запуск программы")
+            await port.wait()
+            port.request_settings()
+        finally:
+            await port.aclose()
+            await worker.close()
+        return heard
+
+    heard = loop.run_until_complete(go())
+
+    echoed = heard.settings[-1]
+    assert echoed.extra_windows == (), "в силе сочетание, которого движок не принимает"
+    assert (echoed.window_start, echoed.window_end) == planned, (
+        "вместо доп. времени подменено плановое, выбранное владельцем счёта"
+    )
+    said = heard.rows("Настройки не приняты")
+    assert said, "доп. время из файла снято молча"
+    assert "Дополнительное время (18:00–19:00 по рабочим дням)" in said[0].reason, (
+        said[0].reason
+    )
+
+
+def test_a_file_whose_planned_time_ends_after_23_opens_with_the_default_pair(
+    loop, database,
+) -> None:
+    """Ответ владельца 25.12.2026: конец окна — не позже 23:00. Старый файл с 19:05–23:50.
+
+    Сборки до 25.12 такое плановое время принимали, и файл с ним может
+    лежать у человека. Сломается подмена парой (подменят только конец) →
+    окно 19:05–11:30, через полночь: робот торгует ночью, а человек этого
+    не выбирал. Сломается ветка подмены вовсе → программа не открывается.
+    Должно быть: окно открыто, плановое — умолчание обеими границами,
+    и в журнале сказано, какое время из файла не принято и почему.
+    """
+    defaults = Settings()
+    chosen = Settings(instrument=SYMBOL, window_start=time(19, 5), window_end=time(23, 50))
+
+    async def go() -> _Heard:
+        worker = MarketWorker(database)
+        await worker.open()
+        port = HistoryPort(worker, values=chosen, days=0, sanitize=redact)
+        heard = _Heard(port)
+        try:
+            port.refresh("запуск программы")
+            await port.wait()
+            port.request_settings()
+        finally:
+            await port.aclose()
+            await worker.close()
+        return heard
+
+    heard = loop.run_until_complete(go())
+
+    echoed = heard.settings[-1]
+    assert (echoed.window_start, echoed.window_end) == (
+        defaults.window_start, defaults.window_end
+    ), "плановое время подменено половиной — получилось окно, которого не выбирали"
+    said = heard.rows("Настройки не приняты")
+    assert said, "плановое время из файла подменено молча"
+    assert "плановое время 19:05–23:50" in said[0].reason, said[0].reason
+    assert "позже 23:00" in said[0].reason, said[0].reason
 
 
 # ---------------------------------------------------------------- D-091

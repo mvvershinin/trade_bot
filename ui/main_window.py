@@ -38,21 +38,26 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QSignalBlocker, QTimer, Qt
 from PySide6.QtGui import QAction, QCloseEvent, QResizeEvent
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QComboBox,
     QDialog,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
-    QSplitter,
+    QPushButton,
     QToolBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from ui import backend
+from engine import TradingWindow, WorkingHours
+from ui import backend, window_layout
+from ui.account_bar import AccountBar
 from ui.background import busy_cursor
 from ui.backtest_dialog import BacktestDialog
 from ui.backtest_report import BacktestReportDialog
@@ -63,9 +68,27 @@ from ui.confirm_changes import confirm_changes
 from ui.contract_banner import ContractBar
 from ui.debug_panel import DebugPanel
 from ui.export import decisions_table, trades_table, write_csv
-from ui.formatting import MSK, fmt_time
+from ui.formatting import MSK, fmt_time, fmt_volume
 from ui.history_dialog import HistoryDialog
+from ui.instrument_desk import DeskArea
 from ui.journals import JournalTabs
+from ui.live_control import (
+    CANCEL_ORDER_HINT,
+    CANCEL_ORDER_LABEL,
+    CLOSE_POSITION_HINT,
+    CLOSE_POSITION_LABEL,
+    LIVE_OFF_LABEL,
+    LIVE_ON_LABEL,
+    NO_ROBOT_ORDERS,
+    cancel_order_question,
+    close_position_question,
+    hand_hint,
+    live_look,
+    live_mode_off_question,
+    live_off_question,
+    live_on_question,
+    unguarded_question,
+)
 from ui.models import (
     AlgorithmOption,
     BacktestOptions,
@@ -78,9 +101,12 @@ from ui.models import (
     HistoryFacts,
     HistoryLoadOutcome,
     Layer,
+    LiveView,
     Marker,
     Mode,
     PriceLevel,
+    RobotOrder,
+    RobotOrders,
     RobotState,
     Settings,
     Shade,
@@ -113,7 +139,66 @@ UNPIN_HINT = (
     "Снять закреплённый отрезок и вернуться к текущим данным. "
     "То же самое делает кнопка «Вернуться к текущим данным»."
 )
-TOKEN_WARNING_DAYS = 10
+#: Подсказка возврата — у кнопки на плашке и у пункта панели одна.
+RECENT_HINT = (
+    "Снять отрезок прогона на истории и снова показывать последние дни "
+    "вместе с живыми свечами. Включение боя снимает его само."
+)
+#: Подсказка пункта «Загрузить историю…» в обычном виде.
+HISTORY_HINT = (
+    "Скачать свечи с Московской биржи и положить их в базу программы. "
+    "Заявки при этом никуда не уходят, токен брокера не нужен. "
+    "Перед загрузкой окно покажет, что уже есть в базе и что "
+    "изменится."
+)
+#: Почему загрузка истории недоступна, пока бой включён или включается.
+#: Решение владельца 01.11.2026 (0066, аудит /risk Н8): загрузка пишет в ту же
+#: базу минуток, по которой сторож боя судит касание уровня.
+HISTORY_IN_COMBAT = (
+    "Загрузка истории в бою недоступна: выключите бой. Бой этим пунктом "
+    "не прерывается."
+)
+
+#: Подсказка пункта «Прогон на истории…» в обычном виде.
+BACKTEST_HINT = (
+    "Прогнать робота по прошлым свечам из базы и получить отчёт: "
+    "список сделок, итог по деньгам, метки входов и выходов "
+    "на графике. Заявки при этом никуда не уходят."
+)
+#: Почему прогон на отрезке истории недоступен, пока бой включён или
+#: включается. Решение владельца 01.11.2026 (0066, аудит /risk R5): прогон
+#: закрепляет показ на прошлом отрезке, а бой идёт по текущим барам —
+#: вместе их не бывает, и прерывать ради прогона бой окно не станет.
+BACKTEST_IN_COMBAT = (
+    "Прогон на истории недоступен в бою: выключите бой, чтобы прогнать "
+    "отрезок истории. Бой этим пунктом не прерывается."
+)
+
+#: «Старт» = «Включить бой» (владелец 16.11.2026). Подсказка доступной кнопки.
+START_HINT = (
+    "Включить бой — то же, что кнопка «Включить бой…»: робот сам подаёт заявки "
+    "брокеру на ваш счёт. Перед включением программа спросит подтверждение."
+)
+#: Токен только на чтение: заявки брокер не примет (ТЗ, опасные места окна).
+START_READ_ONLY = (
+    "Запуск недоступен: токен выдан только на чтение. Заявки по такому "
+    "токену брокер не примет. Нужен токен с правом торговли."
+)
+#: Робот остановлен: «Старт» этого не снимает, и окно не вправе обещать иное.
+START_HALTED = (
+    "Робот остановлен, и сам он из этого состояния не выйдет. "
+    "Причина — в красной плашке над графиком: разберитесь с ней "
+    "и проверьте счёт у брокера, прежде чем запускать снова."
+)
+
+#: Подсказки меню «Вид».
+DESK_HINT = (
+    "Развернуть или свернуть окно с графиком и журналами. Свёрнутое окно — "
+    "кнопка под областью графика. Робот работает одинаково при развёрнутом "
+    "и свёрнутом окне."
+)
+DEBUG_HINT = "Показать или свернуть живую ленту «Отладка» под графиком."
+RESET_LAYOUT_HINT = "Развернуть окно графика и журналов во всю область, как при первом запуске."
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,8 +408,14 @@ class _Banner(QLabel):
         *,
         on_close: Callable[[], None] | None = None,
         close_hint: str = "",
+        action: tuple[str, Callable[[], None], str] | None = None,
     ) -> None:
         """:param on_close: что делает крестик. `None` — крестика нет вовсе.
+
+        :param action: кнопка на плашке — надпись, действие, подсказка.
+        Кнопка — видимый выход там же, где сказано, из чего выходить. Пункт
+        панели этого не давал: на экране шириной 1366 «Вернуться к текущим
+        данным» уходил под » панели, и заказчик кнопку не нашёл (18.11.2026).
 
         ⚠️ Крестик — **необязательная** часть плашки, и это правило,
         а не удобство. Плашку «робот остановлен дневным лимитом» закрывать
@@ -338,8 +429,7 @@ class _Banner(QLabel):
         super().__init__(parent)
         self.setWordWrap(True)
         self.setVisible(False)
-        # Справа место под крестик, если он есть: иначе текст уезжает под него.
-        self.setContentsMargins(12, 8, 36 if on_close is not None else 12, 8)
+        # Справа место под крестик и кнопку (`_reserve`): иначе текст уезжает под них.
         self.close_button: QToolButton | None = None
         if on_close is not None:
             self.close_button = self._add_close(on_close, close_hint)
@@ -352,9 +442,45 @@ class _Banner(QLabel):
         font.setPointSizeF(max(font.pointSizeF() + 2.0, self.LARGE_POINTS))
         font.setBold(True)
         self.setFont(font)
+        # Кнопка — после шрифта: она берёт его у плашки, и мерить её до этого
+        # значило бы отвести под неё место по мелкому шрифту.
+        self.action_button: QPushButton | None = None
+        if action is not None:
+            self.action_button = self._add_action(*action)
+        self._reserve()
 
     #: Отступ крестика от правого верхнего угла плашки, в точках.
     CLOSE_INSET = 6
+    #: Справа под крестик, в точках; без крестика — обычный отступ.
+    CLOSE_ROOM = 36
+    #: Зазор между текстом плашки и её кнопкой, в точках.
+    ACTION_GAP = 12
+    #: Кегль кнопки на плашке: мельче текста плашки, чтобы на 1366 точках
+    #: она не отнимала у него третью строку, и крупнее панели — чтобы её нашли.
+    ACTION_POINTS = scaled(11.0)
+
+    def _add_action(self, text: str, act: Callable[[], None], hint: str) -> QPushButton:
+        """Кнопка действия у правого края, левее крестика.
+
+        Поверх надписи и двигается в `resizeEvent` — по той же причине, что
+        крестик (`_add_close`): раскладка внутри `QLabel` обрезала бы текст.
+        Место под неё отводит правый отступ надписи (`_reserve`).
+        """
+        button = QPushButton(text, self)
+        button.setToolTip(hint)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.clicked.connect(act)
+        button.adjustSize()
+        return button
+
+    def _reserve(self) -> None:
+        """Правый отступ надписи — под крестик и кнопку; высота — не ниже кнопки."""
+        right = self.CLOSE_ROOM if self.close_button is not None else 12
+        if self.action_button is not None:
+            right += self.action_button.width() + self.ACTION_GAP
+            self.setMinimumHeight(self.action_button.height() + 2 * self.CLOSE_INSET)
+        self.setContentsMargins(12, 8, right, 8)
 
     def _add_close(self, on_close: Callable[[], None], hint: str) -> QToolButton:
         """Крестик в правом верхнем углу плашки.
@@ -377,12 +503,22 @@ class _Banner(QLabel):
         return button
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # имя метода задано Qt
-        """Держать крестик в правом верхнем углу при любой ширине окна."""
+        """Держать крестик в правом верхнем углу, а кнопку — левее, при любой ширине."""
         super().resizeEvent(event)
+        self._place()
+
+    def _place(self) -> None:
         if self.close_button is not None:
             width = self.close_button.width()
             self.close_button.move(
                 self.width() - width - self.CLOSE_INSET, self.CLOSE_INSET
+            )
+        button = self.action_button
+        if button is not None:
+            right = self.CLOSE_ROOM if self.close_button is not None else 12
+            button.move(
+                self.width() - right - button.width(),
+                max((self.height() - button.height()) // 2, self.CLOSE_INSET),
             )
 
     def show_text(self, text: str, background: str) -> None:
@@ -402,6 +538,23 @@ class _Banner(QLabel):
                 "font-weight: bold; }"
             )
             self.close_button.adjustSize()
+        if self.action_button is not None:
+            # Обводка цветом надписи: заливку кнопка наследует от плашки,
+            # и без обводки читалась бы как ещё одна строка текста, а не кнопка.
+            ink = text_on(background)
+            self.action_button.setStyleSheet(
+                f"QPushButton {{ color: {ink}; background: transparent; "
+                f"border: 2px solid {ink}; border-radius: 4px; padding: 4px 12px; "
+                f"font-size: {self.ACTION_POINTS:.1f}pt; font-weight: bold; }}"
+                "QPushButton:hover { background: rgba(0, 0, 0, 40); }"
+                f"QPushButton:focus {{ border: 3px solid {ink}; padding: 3px 11px; }}"
+            )
+            # Таблица стилей применяется при полировке: без неё размер мерился
+            # бы по прежнему шрифту, и под кнопку отводилось бы чужое место.
+            self.action_button.ensurePolished()
+            self.action_button.adjustSize()
+            self._reserve()
+            self._place()
         self.setStyleSheet(
             f"background: {background}; color: {text_on(background)}; border-radius: 4px;"
         )
@@ -427,6 +580,18 @@ class MainWindow(QMainWindow):
     #: по тому же доводу, что `_loading`: строка неизменяемая, а сборка окна
     #: стоит на пределе длины.
     _missing_data: str = ""
+    #: Плашка о токене (`show_token_notice`): текст и «отказ брокера ли».
+    #: У класса — по тому же доводу, что `_missing_data`.
+    _token_notice: tuple[str, bool] = ("", False)
+    #: Открытый вопрос владельцу по отказу боя (`_ask_owner`). `None` — не открыт.
+    #: У класса — по тому же доводу, что `_missing_data`.
+    _question_box: QMessageBox | None = None
+    #: Последний снимок боя (`TerminalPort.live_changed`). `None` — порт ещё
+    #: не ответил. У класса — по тому же доводу, что `_loading`.
+    _live: LiveView | None = None
+    #: Файл раскладки окна (`restore_layout`). `None` — раскладка не хранится:
+    #: окно собрано мимо `app/`, в проверках.
+    _layout_path: Path | None = None
 
     def __init__(
         self,
@@ -476,33 +641,23 @@ class MainWindow(QMainWindow):
         self.resize(1360, 900)
 
         self.status_panel = StatusPanel()
+        #: «Счёт у брокера» — по ответу брокера, а не программы (решение 0070).
+        self.account_bar = AccountBar()
         self._build_banners()
         #: Полоска идущего прогона. `None` — прогон не запрашивали.
         self._progress: QProgressDialog | None = None
         self.chart = ChartPanel()
         self.journals = JournalTabs()
+        # Галочки «Слоёв меток» над графиком фильтруют и таблицу «Сделки»:
+        # одно значение на график, таблицу и разбор (владелец счёта 26.12.2026).
+        self.chart.sources_changed.connect(self.journals.set_filter)
+        self.journals.set_filter(self.chart.source_filter())
 
         self._build_toolbar()
         self._build_menu()
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.addWidget(self.chart)
-        splitter.addWidget(self.journals)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        splitter.setSizes([540, 320])
-
-        central = QWidget()
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(6)
-        layout.addWidget(self.status_panel)
-        for bar in self._banner_column:
-            layout.addWidget(bar)
-        layout.addWidget(splitter, 1)
-        self.setCentralWidget(central)
-
+        self._build_desk()
         self._build_status_bar(debug)
+        self._build_view_menu()
 
         self.journals.export_requested.connect(self.export_journals)
         self.journals.reports_requested.connect(self.open_reports)
@@ -521,6 +676,23 @@ class MainWindow(QMainWindow):
         # Последняя строка сборки — и именно её проверяет `changeEvent`.
         self._ready = True
 
+    def _build_desk(self) -> None:
+        """Панели и плашки сверху, под ними — область окна инструмента (`DeskArea`)."""
+        self.desk_area = DeskArea(self.chart, self.journals, self.chart.legend)
+        self.desk = self.desk_area.desk
+        legend_button = self.status_panel.legend_button
+        legend_button.toggled.connect(self.desk_area.legend_window.set_open)
+        self.desk_area.legend_window.shown.connect(
+            lambda shown: self._check(legend_button, shown))
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+        for panel in (self.status_panel, self.account_bar, *self._banner_column):
+            layout.addWidget(panel)
+        layout.addWidget(self.desk_area, 1)
+        self.setCentralWidget(central)
+
     def _build_status_bar(self, debug: DebugSource | None) -> None:
         """Строка состояния: кнопка «Отладка ▴/▾», часы МСК; над ней — док ленты.
 
@@ -536,12 +708,78 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self._clock)
         self.statusBar().showMessage(self.chart.renderer_note)
 
+    def _build_view_menu(self) -> None:
+        """Меню «Вид» перед «Справкой»: окно графика, «Отладка», раскладка.
+
+        Отдельной сборкой, а не в `_build_menu`: тому нужны окно графика
+        и «Отладка», которые собираются позже меню.
+        """
+        self.view_menu = QMenu("Вид", self)
+        self.menuBar().insertMenu(self.help_menu.menuAction(), self.view_menu)
+        self.view_menu.setToolTipsVisible(True)
+        self.desk_action = self._view_flag("Окно графика и журналов", DESK_HINT)
+        self.desk_action.triggered.connect(self._show_desk)
+        self.desk.folded.connect(lambda folded: self._check(self.desk_action, not folded))
+        self.debug_action = self._view_flag("Отладка", DEBUG_HINT)
+        self.debug_action.setChecked(False)
+        self.debug_action.triggered.connect(self._show_debug)
+        self.debug_panel.visibilityChanged.connect(
+            lambda *_: self._check(self.debug_action, not self.debug_panel.isHidden()))
+        self.view_menu.addSeparator()
+        self.reset_layout_action = QAction("Раскладка по умолчанию", self)
+        self.reset_layout_action.setToolTip(RESET_LAYOUT_HINT)
+        self.reset_layout_action.triggered.connect(self.reset_layout)
+        self.view_menu.addAction(self.reset_layout_action)
+
+    def _view_flag(self, text: str, hint: str) -> QAction:
+        """Флажок меню «Вид»: включён — окно на экране."""
+        action = QAction(text, self)
+        action.setCheckable(True)
+        action.setChecked(True)
+        action.setToolTip(hint)
+        self.view_menu.addAction(action)
+        return action
+
+    @staticmethod
+    def _check(action: QAction | QAbstractButton, checked: bool) -> None:
+        """Флажок или кнопка следует за окном, не выдавая это за нажатие."""
+        with QSignalBlocker(action):
+            action.setChecked(checked)
+
+    def _show_desk(self, shown: bool) -> None:
+        if shown:
+            self.desk.unfold()
+        else:
+            self.desk.fold()
+
+    def _show_debug(self, shown: bool) -> None:
+        self.debug_panel.setVisible(shown)
+
+    def restore_layout(self, userdata: Path) -> None:
+        """Раскладка прошлого запуска из `userdata/window.json`.
+
+        Туда же она запишется при выходе. Зовёт `app/` после сборки и до
+        показа. Окно графика при запуске открыто всегда, даже если перед
+        выходом его свернули: свежий запуск с пустой областью и кнопкой
+        внизу выглядел бы как пропавший график.
+        """
+        path = self._layout_path = userdata / window_layout.FILE_NAME
+        placement = window_layout.restore(self, path)
+        if placement is None:
+            self.reset_layout()
+        else:
+            self.desk.place(placement.normal, placement.maximized)
+
+    def reset_layout(self) -> None:
+        """Окно графика и журналов — развёрнутым во всю область."""
+        self.desk.place(self.desk.normal_place, maximized=True)
+
     def _build_banners(self) -> None:
         """Плашки над графиком и их порядок на экране — `_banner_column`.
 
         Порядок — по срочности. Остановка сверху: пока робот остановлен,
         всё остальное вторично. Порядок записан **один раз**, данными:
-        раскладка в `__init__` его только обходит. Прежде объявление шло
+        раскладка в `_build_desk` его только обходит. Прежде объявление шло
         в одном порядке, а раскладка — в другом, и докстринг уверял, что
         они совпадают.
         """
@@ -555,8 +793,10 @@ class MainWindow(QMainWindow):
         #: Плашка «показан прогон на истории». Живые свечи на закреплённый
         #: отрезок не приходят вовсе, и без этой строки застывший график
         #: неотличим от потерянной связи (`app/port.py::_Span`).
-        self.history_banner = _Banner(on_close=self.show_recent_data,
-                                      close_hint=UNPIN_HINT)
+        self.history_banner = _Banner(
+            on_close=self.show_recent_data, close_hint=UNPIN_HINT,
+            action=("Вернуться к текущим данным", self.show_recent_data, RECENT_HINT),
+        )
         #: Действующий контракт по таблице биржи и кнопка перехода (0061, 0016).
         self.contract_bar = ContractBar()
         self.contract_bar.switch_requested.connect(self._switch_contract)
@@ -585,6 +825,8 @@ class MainWindow(QMainWindow):
         self._build_view_actions()
 
         bar = QToolBar("Управление")
+        # Имя — ключ в раскладке окна (`saveState`); без него Qt ругается в лог.
+        bar.setObjectName("toolbar")
         bar.setMovable(False)
         bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         bar.addAction(self.start_action)
@@ -597,6 +839,7 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
         bar.addWidget(QLabel("  Режим:  "))
         bar.addWidget(self.mode_box)
+        self._build_live_action(bar)
         bar.addSeparator()
         bar.addAction(self.settings_action)
         bar.addAction(self.recent_action)
@@ -605,9 +848,13 @@ class MainWindow(QMainWindow):
 
     def _build_robot_actions(self) -> None:
         """Старт, стоп и связь с брокером."""
+        #: «Старт» = «Включить бой» (владелец 16.11.2026): тот же вопрос
+        #: и тот же путь порта, серая — с той же причиной в подсказке
+        #: (`_gate_robot_buttons`). Прежде она отказывала строкой в журнал,
+        #: и нажатие выглядело ничем.
         self.start_action = QAction("Старт", self)
-        self.start_action.setToolTip("Запустить робота.")
-        self.start_action.triggered.connect(self.port.start)
+        self.start_action.setToolTip(START_HINT)
+        self.start_action.triggered.connect(self.request_start)
 
         self.stop_action = QAction("Стоп", self)
         self.stop_action.setToolTip(
@@ -652,6 +899,37 @@ class MainWindow(QMainWindow):
         self.stream_action.setToolTip(look.tooltip)
         self.stream_action.toggled.connect(self.port.stream)
 
+    def _build_live_action(self, bar: QToolBar) -> None:
+        """Кнопка «Бой» рядом с режимом и строка о её состоянии справа.
+
+        Рядом с режимом, а не со «Стартом»: режим говорит, **что** робот
+        делает, бой — **куда** уходят его заявки. Строка рядом нужна потому,
+        что подсказку читают, наведя мышь, а причину погасшей кнопки человек
+        обязан видеть сразу (правило 13).
+        """
+        self.live_action = QAction(LIVE_ON_LABEL, self)
+        self.live_action.setCheckable(True)
+        self.live_action.triggered.connect(self.request_live)
+        #: Ручные действия владельца у брокера (задача владельца 13.11.2026):
+        #: рядом с «Боем», потому что действуют на тот же счёт. Горят и при
+        #: остановленном роботе, и при выключенном бое — погашены только
+        #: без связи или на токене для чтения, с причиной в подсказке.
+        self.cancel_order_action = QAction(CANCEL_ORDER_LABEL, self)
+        self.cancel_order_action.triggered.connect(self.request_cancel_order)
+        self.close_position_action = QAction(CLOSE_POSITION_LABEL, self)
+        self.close_position_action.triggered.connect(self.request_close_position)
+        #: Окно спросило заявки робота и ждёт ответа: чужой ответ (второе окно,
+        #: проверка) диалога не открывает.
+        self._orders_asked = False
+        self.live_note = QLabel()
+        self.live_note.setTextFormat(Qt.TextFormat.PlainText)
+        bar.addSeparator()
+        bar.addAction(self.live_action)
+        bar.addAction(self.cancel_order_action)
+        bar.addAction(self.close_position_action)
+        bar.addWidget(self.live_note)
+        self._mirror_live(None)
+
     def _build_view_actions(self) -> None:
         """Настройки, календарь, возврат к текущим данным и выбор режима.
 
@@ -671,10 +949,10 @@ class MainWindow(QMainWindow):
         #: он отвлекает, а в меню его ищут и находят. Место оставлено на вырост:
         #: следующая настроечная штука ляжет четвёртым пунктом меню, а не
         #: четвёртой кнопкой панели.
-        self.calendar_action = QAction("Календарь нерабочих дней…", self)
+        self.calendar_action = QAction("Торговые дни и доп. время…", self)
         self.calendar_action.setToolTip(
-            "Дни, в которые робот не работает: ваши отметки и дни, названные "
-            "биржей."
+            "В какие дни робот торгует и дополнительное время на отдельные "
+            "даты: ваши отметки и дни, названные биржей."
         )
         self.calendar_action.triggered.connect(self.open_calendar)
 
@@ -688,10 +966,7 @@ class MainWindow(QMainWindow):
         #: с многоточием — а это действие без окна (`tests/test_ui_window.py`).
         self.recent_action = QAction("Вернуться к текущим данным", self)
         self.recent_action.setVisible(False)
-        self.recent_action.setToolTip(
-            "Снять отрезок прогона на истории и снова показывать последние дни "
-            "вместе с живыми свечами."
-        )
+        self.recent_action.setToolTip(RECENT_HINT)
         self.recent_action.triggered.connect(self.show_recent_data)
 
         self.mode_box = QComboBox()
@@ -724,14 +999,11 @@ class MainWindow(QMainWindow):
         #: это можно было только командой в консоли, которой на его машине
         #: нет (`B-024`).
         self.history_action = QAction("Загрузить историю…", self)
-        self.history_action.setToolTip(
-            "Скачать свечи с Московской биржи и положить их в базу программы. "
-            "Заявки при этом никуда не уходят, токен брокера не нужен. "
-            "Перед загрузкой окно покажет, что уже есть в базе и что "
-            "изменится."
-        )
+        self.history_action.setToolTip(HISTORY_HINT)
         self.history_action.triggered.connect(self.open_history)
         program.addAction(self.history_action)
+        # Подсказка погашенного пункта говорит почему (в бою, `_gate_history`).
+        program.setToolTipsVisible(True)
         program.addSeparator()
         export_action = QAction("Выгрузить журналы…", self)
         export_action.triggered.connect(self.export_journals)
@@ -770,13 +1042,13 @@ class MainWindow(QMainWindow):
         #: предупреждение внутри диалога.
         settings_menu.addSeparator()
         self.backtest_action = QAction("Прогон на истории…", self)
-        self.backtest_action.setToolTip(
-            "Прогнать робота по прошлым свечам из базы и получить отчёт: "
-            "список сделок, итог по деньгам, метки входов и выходов "
-            "на графике. Заявки при этом никуда не уходят."
-        )
+        self.backtest_action.setToolTip(BACKTEST_HINT)
         self.backtest_action.triggered.connect(self.open_backtest)
         settings_menu.addAction(self.backtest_action)
+        # Подсказка погашенного пункта — единственное место, где сказано,
+        # почему он погашен (в бою, `_gate_backtest`); меню её по умолчанию
+        # не показывает.
+        settings_menu.setToolTipsVisible(True)
 
 
         self.help_menu = self.menuBar().addMenu("Справка")
@@ -806,6 +1078,9 @@ class MainWindow(QMainWindow):
         port.settings_refused.connect(self._on_settings_refused)
         port.backtest_refused.connect(self.show_backtest_refusal)
         port.stuck_changed.connect(self.show_stuck)
+        port.token_changed.connect(self.show_token_notice)
+        port.zero_asked.connect(self.ask_start_from_zero)
+        port.adopt_asked.connect(self.ask_adoption)
         port.busy_changed.connect(self._on_busy)
         port.progress_changed.connect(self._on_progress)
         port.backtest_options_ready.connect(self.show_backtest_dialog)
@@ -815,6 +1090,10 @@ class MainWindow(QMainWindow):
         port.history_progress.connect(self._on_history_progress)
         port.history_finished.connect(self.show_history_result)
         port.paper_report_ready.connect(self.show_paper_report)
+        port.live_changed.connect(self.show_live)
+        port.robot_orders_ready.connect(self.show_robot_orders)
+        port.account_changed.connect(self.account_bar.show_line)
+        port.account_trades_changed.connect(self.journals.show_trades_load)
 
     # ---------------------------------------------------------------- показ
 
@@ -847,6 +1126,7 @@ class MainWindow(QMainWindow):
         """Перечитать системную тему. Вызывается при старте и при её смене."""
         self.theme = current_theme()
         self.status_panel.set_theme(self.theme)
+        self.account_bar.set_theme(self.theme)
         self.chart.set_theme(self.theme)
         self.journals.set_theme(self.theme)
         self.debug_panel.set_theme(self.theme)
@@ -857,6 +1137,8 @@ class MainWindow(QMainWindow):
         self.status_panel.apply_state(self._state)
         self._update_banners(self._state)
         self._paint_missing_data()
+        self._paint_token()
+        self._mirror_live(self._live)
 
     def show_missing_data(self, text: str) -> None:
         """Плашка «данных нет» над графиком: текст готовый, окно его не сочиняет.
@@ -881,6 +1163,30 @@ class MainWindow(QMainWindow):
         else:
             self.data_banner.hide_text()
 
+    def show_token_notice(self, text: str, refused: bool) -> None:
+        """Плашка о токене брокера: текст готовый, окно его не сочиняет.
+
+        Текст — от `app/token_banner.py`: отказ брокера на обмене (`refused`,
+        `alarm`: брокер не примет ни одного запроса) или близкий конец срока,
+        названного брокером (`warning`, `B-121`). Что главнее, решено там же;
+        окно только красит. Пустая строка — плашки нет. Крестика нет: снять
+        плашку может только ответ брокера.
+
+        Плашки по дате в файле нет (решение 0074): дата бывает неверной,
+        и плашка по ней врала бы.
+        """
+        self._token_notice = (text, refused)
+        self._paint_token()
+
+    def _paint_token(self) -> None:
+        text, refused = self._token_notice
+        if text:
+            self.token_banner.show_text(
+                text, self.theme.alarm if refused else self.theme.warning
+            )
+        else:
+            self.token_banner.hide_text()
+
     def apply_state(self, state: RobotState) -> None:
         """Показать состояние робота. Ничего не вычисляет — только отображает."""
         self._state = state
@@ -894,27 +1200,11 @@ class MainWindow(QMainWindow):
             self.mode_box.setCurrentIndex(index)
             self.mode_box.blockSignals(False)
 
-        self.start_action.setEnabled(not state.running and not state.token_read_only)
-        self.stop_action.setEnabled(state.running)
+        self._gate_robot_buttons()
         self._mirror_stream(state.connection)
-        if state.token_read_only:
-            self.start_action.setToolTip(
-                "Запуск недоступен: токен выдан только на чтение. Заявки по такому "
-                "токену брокер не примет. Нужен токен с правом торговли."
-            )
-        elif state.halted:
-            # Кнопка намеренно НЕ гасится: что делает «Старт» с остановленным
-            # роботом, решает не окно. Но обещать, что нажатие поможет, оно
-            # тоже не вправе — отсюда прямая речь вместо умолчания.
-            self.start_action.setToolTip(
-                "Робот остановлен, и сам он из этого состояния не выйдет. "
-                "Причина — в красной плашке над графиком: разберитесь с ней "
-                "и проверьте счёт у брокера, прежде чем запускать снова."
-            )
-        else:
-            self.start_action.setToolTip("Запустить робота.")
 
         self._update_banners(state)
+        self.desk_area.show_state(state)
         title = f"{TITLE} {version()} — {state.instrument}"
         if not state.simulation:
             title += " — БОЕВОЙ РЕЖИМ"
@@ -957,7 +1247,7 @@ class MainWindow(QMainWindow):
         # из движка — окно её не сочиняет и не сокращает.
         halt = halt_note(state)
         if halt:
-            self.halt_banner.show_text(halt, self.theme.danger)
+            self.halt_banner.show_text(halt, self.theme.alarm)
         else:
             self.halt_banner.hide_text()
         # ⚠️ Кнопка возобновления привязана к **списку причин**, а не к тексту
@@ -966,23 +1256,6 @@ class MainWindow(QMainWindow):
         # видимая там, где нажатие ничего не делает, — обещание, которого
         # программа не выполнит.
         self.resume_action.setVisible(bool(state.halt_causes))
-
-        if state.token_days_left is not None and state.token_days_left <= TOKEN_WARNING_DAYS:
-            days = state.token_days_left
-            if days <= 0:
-                self.token_banner.show_text(
-                    "Токен брокера истёк. Робот не сможет подавать заявки, "
-                    "пока вы не получите новый токен в кабинете брокера.",
-                    self.theme.danger,
-                )
-            else:
-                self.token_banner.show_text(
-                    f"Токен брокера истекает через {days} дн. Получите новый в кабинете "
-                    "брокера заранее: после истечения робот перестанет подавать заявки.",
-                    self.theme.warning,
-                )
-        else:
-            self.token_banner.hide_text()
 
         # Плашка режима молчит, пока показана плашка остановки: вторая говорит
         # про ту же позицию всё то же самое и вдобавок называет причину.
@@ -994,7 +1267,7 @@ class MainWindow(QMainWindow):
                 "Она остаётся без присмотра. "
                 f"{unmanaged_note(state.position, Context.of(state))} "
                 "Закройте её вручную или включите режим «Только закрытие».",
-                self.theme.danger,
+                self.theme.alarm,
             )
         else:
             self.mode_banner.hide_text()
@@ -1113,7 +1386,7 @@ class MainWindow(QMainWindow):
         полоски вложенного цикла не поднимают.
         """
         if text:
-            self.stuck_banner.show_text(text, self.theme.danger)
+            self.stuck_banner.show_text(text, self.theme.alarm)
         else:
             self.stuck_banner.hide_text()
         # ⚠️ Снятие сообщения идёт туда же, куда шло само сообщение (`B-044`).
@@ -1153,7 +1426,20 @@ class MainWindow(QMainWindow):
         mode = self.mode_box.itemData(index)
         if mode is None:
             return
-        if mode is Mode.OFF and self._state.position is not None:
+        live = self._live
+        # ⚠️ Только в идущем бою: текст говорит, что программа продолжает
+        # сторожить застывший уровень, а это верно, лишь пока бой собран.
+        if mode is Mode.OFF and live is not None and live.on and live.position is not None:
+            # В бою — про позицию у брокера и про то, чем её уровни живут
+            # без управления робота (решение 0066), а не общий текст.
+            if not self.ask(
+                "Позиция у брокера останется без управления",
+                live_mode_off_question(live),
+                "Выключить робота",
+            ):
+                self.apply_state(self._state)  # вернуть список к прежнему режиму
+                return
+        elif mode is Mode.OFF and self._state.position is not None:
             agreed = self._confirm_unattended(
                 "Позиция останется без присмотра",
                 "Режим «Выключен» её не закрывает — это сделано намеренно, чтобы "
@@ -1166,6 +1452,315 @@ class MainWindow(QMainWindow):
                 return
         self.port.set_mode(mode)
 
+    # ------------------------------------------------------------------- бой
+
+    def _fact_concern(self) -> LiveView | None:
+        """Снимок, по которому надо спросить о позиции у брокера; `None` — не о чем.
+
+        Спросить есть о чём, когда позиция открыта **или не прочитана**:
+        позиции нет, а оговорка есть — портфель при остановке боя
+        не прочитался, позиции может и не быть, но проверить её надо, и вопрос
+        перед «Выключить бой», «Стопом» и закрытием окна это говорит.
+        """
+        live = self._live
+        if live is None or (live.position is None and not live.position_note):
+            return None
+        return live
+
+    def _live_busy(self) -> bool:
+        """Бой включён или включается — прогону на отрезке истории не время (R5)."""
+        live = self._live
+        return live is not None and (live.on or live.wanted)
+
+    def _gate_history(self) -> None:
+        """«Загрузить историю…» гаснет на время загрузки и в бою (Н8) — одним правилом.
+
+        Одно место решает доступность: врозь «загрузка кончилась» включала бы
+        пункт обратно посреди боя.
+        """
+        busy = self._live_busy()
+        self.history_action.setEnabled(self._loading is None and not busy)
+        self.history_action.setToolTip(HISTORY_IN_COMBAT if busy else HISTORY_HINT)
+        self.history_action.setStatusTip(HISTORY_IN_COMBAT if busy else "")
+
+    def _gate_backtest(self) -> None:
+        """Пункт «Прогон на истории…» гаснет в бою, и подсказка говорит почему."""
+        busy = self._live_busy()
+        self.backtest_action.setEnabled(not busy)
+        hint = BACKTEST_IN_COMBAT if busy else BACKTEST_HINT
+        self.backtest_action.setToolTip(hint)
+        self.backtest_action.setStatusTip(BACKTEST_IN_COMBAT if busy else "")
+
+    def show_live(self, view: LiveView) -> None:
+        """Снимок боя: кнопка, строка рядом, позиция «факта», слой «Прогноз».
+
+        Галочки слоёв перекладывает `ChartPanel.set_combat`: в бою «Робот»,
+        вне боя «Прогноз», «Симуляция» и «Счёт».
+        """
+        self._live = view
+        self._mirror_live(view)
+        self._gate_backtest()
+        self._gate_history()
+        self.status_panel.apply_live(view)
+        self.chart.set_combat(view.wanted)
+
+    def _mirror_live(self, view: LiveView | None) -> None:
+        """Кнопка и строка — по снимку, а не по нажатию (как `_mirror_stream`).
+
+        ⚠️ Без блокировки `setChecked()` поднял бы `toggled`; кнопка слушает
+        `triggered` — только руку человека, — но блокировка оставлена: снимок
+        показывается, а не исполняется. Отказ включить разжимает кнопку
+        следующим снимком (`wanted` остаётся ложным).
+        """
+        wanted = view is not None and view.wanted
+        with QSignalBlocker(self.live_action):
+            self.live_action.setChecked(wanted)
+        self.live_action.setText(LIVE_OFF_LABEL if wanted else LIVE_ON_LABEL)
+        # Выключить можно всегда, когда просили включить; включить — только
+        # когда порт сказал «доступен».
+        self.live_action.setEnabled(view is not None and (view.available or wanted))
+        look = live_look(view)
+        self.live_action.setToolTip(look.tooltip)
+        # Строка в панели — одна и не длиннее шестидесяти знаков шрифта
+        # панели: длинная раздвинула бы панель за край окна. Целиком — в подсказке.
+        metrics = self.live_note.fontMetrics()
+        self.live_note.setText(metrics.elidedText(
+            look.text, Qt.TextElideMode.ElideRight, metrics.averageCharWidth() * 60
+        ))
+        self.live_note.setToolTip(look.tooltip)
+        self.live_note.setVisible(bool(look.text))
+        self.live_note.setStyleSheet(
+            f"color: {getattr(self.theme, look.colour)}; padding-left: 6px;"
+            + (" font-weight: 600;" if look.colour == "danger" else "")
+        )
+        hand = view is not None and not view.hand_refused
+        for action, hint in (
+            (self.cancel_order_action, CANCEL_ORDER_HINT),
+            (self.close_position_action, CLOSE_POSITION_HINT),
+        ):
+            action.setEnabled(hand)
+            action.setToolTip(hand_hint(view, hint))
+        self._gate_robot_buttons()
+
+    def _gate_robot_buttons(self) -> None:
+        """«Старт» и «Стоп» — по снимку боя и состоянию, а не по нажатию.
+
+        «Старт» = «Включить бой»: горит, когда горела бы «Включить бой»
+        (порт сказал «доступен», бой не просили), серая — с той же причиной
+        в подсказке (`live_look`). «Стоп» = «Выключить бой» в бою (0066):
+        горит, пока бой просили — и пока исполнитель ещё собирается.
+
+        Зовут двое — снимок состояния и снимок боя, — и оба снимка берутся
+        последние запомненные: каждый приходит своим сигналом.
+        """
+        view, state = self._live, self._state
+        wanted = view is not None and view.wanted
+        ready = view is not None and view.available and not wanted
+        self.start_action.setEnabled(ready and not state.token_read_only)
+        self.stop_action.setEnabled(state.running or wanted)
+        if state.token_read_only:
+            self.start_action.setToolTip(START_READ_ONLY)
+        elif state.halted and not wanted:
+            # Обещать, что нажатие поможет, окно не вправе — отсюда прямая речь.
+            self.start_action.setToolTip(f"{START_HALTED}\n\n{live_look(view).tooltip}")
+        elif ready:
+            self.start_action.setToolTip(START_HINT)
+        else:
+            self.start_action.setToolTip(live_look(view).tooltip)
+
+    def request_live(self, checked: bool) -> None:
+        """Человек нажал «Бой». Включение — только после вопроса.
+
+        Кнопка сразу возвращается к последнему снимку: нажатие — просьба,
+        а не состояние. Состояние приедет снимком порта.
+        """
+        view = self._live
+        self._mirror_live(view)
+        if checked:
+            if self._agree_live_on():
+                self.port.set_live(True)
+            return
+        concern = self._fact_concern()
+        if concern is not None and not self.ask(
+            "Выключить бой: позиция робота у брокера",
+            live_off_question(concern),
+            "Выключить бой",
+        ):
+            return
+        self.port.set_live(False)
+
+    def ask_start_from_zero(self, text: str) -> None:
+        """Вопрос «Позиция у брокера не робота — начать с нуля?» (решение 0073, ответ 1).
+
+        Текст с обоими числами готовый — от порта (`Unsplit.question`); окно
+        только спрашивает. «Начать с нуля» — `port.start_from_zero()`,
+        «Отмена» и Esc — ничего: отказ «Бой не включён» остаётся как был.
+        """
+        self._ask_owner(
+            "Начать с нуля?", text, (("Начать с нуля", self.port.start_from_zero),)
+        )
+
+    def ask_adoption(self, text: str) -> None:
+        """Вопрос «вести как позицию робота?» (решение 0073, ответ 4).
+
+        Позиция робота известна только по журналу команд — после перезапуска
+        программы робот берёт её с ответа владельца. Текст с числами — от порта
+        (`AdoptAsk.question`). «Вести как позицию робота» — `confirm_adoption`,
+        «Начать с нуля» — `start_from_zero`, «Отмена» и Esc — ничего.
+        """
+        self._ask_owner("Вести как позицию робота?", text, (
+            ("Вести как позицию робота", self.port.confirm_adoption),
+            ("Начать с нуля", self.port.start_from_zero),
+        ))
+
+    def _ask_owner(
+        self, title: str, text: str, answers: tuple[tuple[str, Callable[[], None]], ...]
+    ) -> None:
+        """Вопрос по отказу боя: ответы порту и «Отмена» — по умолчанию и на Esc.
+
+        «Отмена» по умолчанию: оба других ответа меняют, чья позиция у брокера,
+        и случайный Enter этого делать не должен.
+
+        Без `exec()`: вопрос открывается `open()` и отвечает сигналом. Сигнал
+        порт шлёт изнутри шага корутины (`_open_modal`, `B-026`), а вложенный
+        цикл событий здесь не нужен вовсе — ответа никто не ждёт.
+
+        Вопрос один — последний: новый отказ закрывает прежний вопрос без
+        ответа (порт его уже снял) и открывает свой, а не второе окно поверх.
+        """
+        previous, self._question_box = self._question_box, None
+        if previous is not None:
+            previous.close()
+            previous.deleteLater()
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        buttons = tuple(
+            (box.addButton(label, QMessageBox.ButtonRole.AcceptRole), command)
+            for label, command in answers
+        )
+        cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.setWindowModality(Qt.WindowModality.WindowModal)
+        box.finished.connect(lambda _code: self._owner_answered(box, buttons))
+        self._question_box = box
+        box.open()
+
+    def _owner_answered(
+        self, box: QMessageBox, buttons: tuple[tuple[QAbstractButton, Callable[[], None]], ...]
+    ) -> None:
+        """Ответ на вопрос: нажатая кнопка — её команда порту; «Отмена» — ничего."""
+        if box is not self._question_box:
+            return  # вопрос закрыт новым: на старый не отвечают
+        self._question_box = None
+        clicked = box.clickedButton()
+        box.deleteLater()
+        for button, command in buttons:
+            if clicked is button:
+                command()
+                return
+
+    def request_start(self) -> None:
+        """«Старт» — тот же вопрос, что у «Включить бой», и команда порту `start`.
+
+        Порт исполняет её как `set_live(True)` (`HistoryPort.start`): запреты
+        и строки отказа — те же. Кнопка до вопроса следует снимку, как у боя.
+        """
+        self._mirror_live(self._live)
+        if self._agree_live_on():
+            self.port.start()
+
+    def _agree_live_on(self) -> bool:
+        """Бой доступен и человек согласился в вопросе перед боем."""
+        view = self._live
+        if view is None or not view.available or view.wanted:
+            return False
+        question = live_on_question(
+            fmt_volume(float(self._settings.volume)) + " контр.",
+            self._state.instrument,
+        )
+        return self.ask("Включить бой", question, "Включить бой")
+
+    def request_cancel_order(self) -> None:
+        """«Снять заявку…»: спросить заявки робота; список и вопрос — по ответу порта.
+
+        Список читается из базы — асинхронно, ответ придёт `robot_orders_ready`.
+        """
+        self._orders_asked = True
+        self.statusBar().showMessage("Читаю заявки робота из журнала команд…", 5000)
+        self.port.request_robot_orders()
+
+    def show_robot_orders(self, orders: RobotOrders) -> None:
+        """Ответ порта: выбрать заявку, подтвердить, отправить команду.
+
+        Отказ и пустой список — словами в окне, а не молча (правило 13).
+
+        ⚠️ Всё модальное — через `_open_modal`, следующим оборотом цикла:
+        сигнал порт испускает изнутри корутины (`request_robot_orders`),
+        и выбор, вопрос или сообщение, поднятые прямо здесь, подняли бы
+        вложенный цикл Qt внутри шага задачи (`B-026`, ревью 13.11.2026).
+        """
+        if not self._orders_asked:
+            return
+        self._orders_asked = False
+        self._open_modal(lambda: self._pick_order(orders))
+
+    def _pick_order(self, orders: RobotOrders) -> None:
+        """Выбор, вопрос и команда — уже вне шага корутины порта (`show_robot_orders`)."""
+        if orders.trouble:
+            self.inform("Снять заявку", f"Заявки робота не прочитаны: {orders.trouble}")
+            return
+        if not orders.orders:
+            self.inform("Снять заявку", NO_ROBOT_ORDERS)
+            return
+        chosen = self.choose_order(orders.orders)
+        if chosen is None:
+            return
+        if self.ask(
+            "Снять заявку робота", cancel_order_question(chosen.words, self._live),
+            "Снять заявку",
+        ):
+            self.port.cancel_robot_order(chosen.key)
+
+    def request_close_position(self) -> None:
+        """«Закрыть позицию…»: вопрос со стороной и объёмом, затем команда порту."""
+        question = close_position_question(self._live, self._state.instrument)
+        if self.ask("Закрыть позицию у брокера", question, "Закрыть позицию"):
+            self.port.close_position()
+
+    def choose_order(self, orders: Sequence[RobotOrder]) -> RobotOrder | None:
+        """Выбор одной заявки из списка. `None` — отказались.
+
+        Отдельным методом — чтобы проверки подменяли его, а не модальное окно.
+        """
+        items = [order.words for order in orders]
+        text, ok = QInputDialog.getItem(
+            self, "Снять заявку", "Заявки робота у брокера (по журналу команд):",
+            items, 0, False,
+        )
+        if not ok or text not in items:
+            return None
+        return orders[items.index(text)]
+
+    def inform(self, title: str, text: str) -> None:
+        """Сообщение с одной кнопкой. Отдельным методом — чтобы проверки его подменяли."""
+        QMessageBox.information(self, title, text)
+
+    def ask(self, title: str, text: str, yes: str) -> bool:
+        """Вопрос с двумя кнопками: «{yes}» и «Отмена». По умолчанию — отмена.
+
+        Своими словами на кнопках, а не «Да»/«Нет»: человек видит на кнопке
+        то, что случится. Отдельным методом — чтобы проверки подменяли его,
+        а не модальное окно, которое ждало бы человека вечно.
+        """
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        agree = box.addButton(yes, QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is agree
+
     def request_stop(self) -> None:
         """«Стоп» при открытой позиции — с тем же вопросом, что и «Выключен».
 
@@ -1175,6 +1770,18 @@ class MainWindow(QMainWindow):
         окна не закрывает. Разная громкость у одинаковых последствий читается
         как «здесь опасно, а здесь нет».
         """
+        # В бою «Стоп» выключает бой (решение владельца 01.11.2026, 0066:
+        # `HistoryPort.stop` = `set_live(False)`), и вопрос — тот же, что
+        # у выключения боя: кнопка называет то, что случится.
+        concern = self._fact_concern()
+        if concern is not None:
+            if self.ask(
+                "Выключить бой: позиция робота у брокера",
+                live_off_question(concern, by_stop=True),
+                "Выключить бой",
+            ):
+                self.port.stop()
+            return
         if self._state.position is not None and not self._confirm_unattended(
             "Позиция останется без присмотра",
             "Остановка робота позицию не закрывает — это сделано намеренно, чтобы "
@@ -1295,7 +1902,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def open_calendar(self) -> None:
-        """Календарь нерабочих дней. Отметки уезжают движку тем же путём.
+        """Торговые дни и доп. время. Отметки и время уезжают движку тем же путём.
 
         Своего пути до движка у календаря нет намеренно: отметки — часть
         настроек, и уходят они через `apply_settings`, как и всё остальное.
@@ -1307,12 +1914,23 @@ class MainWindow(QMainWindow):
         не сделана (`F-002`). Календарь показывает их видом, который проверен
         сторожами, но список пока пуст.
         """
-        dialog = CalendarDialog(self._settings.calendar, {}, self)
+        settings = self._settings
+        dialog = CalendarDialog(
+            settings.calendar, {}, self,
+            hours=WorkingHours(
+                TradingWindow(settings.window_start, settings.window_end),
+                settings.extra_windows, settings.skipped_windows,
+            ),
+        )
+        dialog.set_footer("Изменения вступят в силу после «Готово» — сразу, как и правка настроек.")
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                marks = dialog.marks()
-                if marks != self._settings.calendar:
-                    self._on_settings_changed(self._settings.replace(calendar=marks))
+                changed = settings.replace(
+                    calendar=dialog.marks(), extra_windows=dialog.extra_windows(),
+                    skipped_windows=dialog.skipped_windows(),
+                )
+                if changed != settings:
+                    self._on_settings_changed(changed)
         finally:
             # Та же причина, что у окна настроек: с родителем-окном диалог
             # пережил бы закрытие и остался в памяти вместе с полями.
@@ -1363,6 +1981,9 @@ class MainWindow(QMainWindow):
         Qt — то есть замереть на открытии меню, и тем дольше, чем больше
         накоплено истории.
         """
+        if self._live_busy():
+            self.show_error(BACKTEST_IN_COMBAT)
+            return
         self.statusBar().showMessage("Читаю, что есть в базе…", 3000)
         self.port.request_backtest_options()
 
@@ -1438,6 +2059,11 @@ class MainWindow(QMainWindow):
             # пережил бы закрытие и остался в памяти вместе с полями.
             dialog.deleteLater()
         if request is None:
+            return
+        # Бой мог включиться, пока окно прогона было открыто: прогон
+        # не запускается, бой не трогается (R5).
+        if self._live_busy():
+            self.show_error(BACKTEST_IN_COMBAT)
             return
         # ⚠️ Настройки прогона здесь НЕ запоминаются как действующие: их
         # принимает порт, и принятые придут эхом `settings_applied`. До
@@ -1556,7 +2182,7 @@ class MainWindow(QMainWindow):
             return None
         first, last = self._chart_bounds or (None, None)
         return ShownRun(
-            trades=tuple(self.journals.trades_model.rows()),
+            trades=tuple(self.journals.closed_trades()),
             summary=self.journals.summary(),
             instrument=self._chart_instrument,
             first=first,
@@ -1620,6 +2246,9 @@ class MainWindow(QMainWindow):
         синхронно значило бы замереть на открытии меню, и тем дольше, чем
         больше накоплено истории.
         """
+        if self._live_busy():
+            self.show_error(HISTORY_IN_COMBAT)
+            return
         self.statusBar().showMessage("Смотрю, что уже есть в базе…", 3000)
         self.port.request_history_facts(self._settings.instrument)
 
@@ -1654,6 +2283,11 @@ class MainWindow(QMainWindow):
                 "например, MXZ6. Загружать нечего."
             )
             return
+        # Бой мог включиться, пока окно загрузки было открыто: загрузка
+        # не запускается, бой не трогается (Н8).
+        if self._live_busy():
+            self.show_error(HISTORY_IN_COMBAT)
+            return
         self._start_loading(request.symbol)
         self.port.load_history(request)
 
@@ -1676,7 +2310,6 @@ class MainWindow(QMainWindow):
         минуту назад.
         """
         self._close_loading()
-        self.history_action.setEnabled(False)
         # Ноль в `_bar`: полоска показывается сразу, а не через штатные
         # 4 секунды Qt. Первый запрос к бирже идёт секунды, и всё это время
         # окно выглядело бы просто замершим.
@@ -1686,6 +2319,7 @@ class MainWindow(QMainWindow):
             self.port.cancel_history_load,
         )
         self._loading = dialog
+        self._gate_history()
         dialog.show()
 
     def _on_history_progress(self, percent: int, what: str) -> None:
@@ -1735,8 +2369,8 @@ class MainWindow(QMainWindow):
 
     def _close_loading(self) -> None:
         """Убрать полоску загрузки, если она была. Повторный вызов безвреден."""
-        self.history_action.setEnabled(True)
         dialog, self._loading = self._loading, None
+        self._gate_history()
         if dialog is None:
             return
         # ⚠️ Отключение сигнала обязательно и стоит **до** закрытия: `close()`
@@ -1854,7 +2488,7 @@ class MainWindow(QMainWindow):
         """
         stamp = datetime.now(MSK).strftime(STAMP_FORMAT)
         headers, rows = trades_table(
-            self.journals.trades_model.rows(), self.journals.summary()
+            self.journals.export_trades(), self.journals.summary()
         )
         decision_headers, decision_rows = decisions_table(self.journals.decisions_model.rows())
         jobs: tuple[ExportJob, ...] = (
@@ -1950,17 +2584,48 @@ class MainWindow(QMainWindow):
         Тихий выход недопустим: закрытая программа не делает переворот
         и не закрывает позицию по концу окна, а позиция на счёте остаётся.
 
+        В бою вопрос — про позицию **«факта»** из снимка боя (план §12, С8):
+        это позиция у брокера на настоящем счёте. Скользящий тейк у неё — условная
+        заявка у брокера (0071), её закрытие не снимает; без неё (запасной путь)
+        уровень сторожит программа, которую сейчас закрывают. Вопрос один — второй
+        про ту же позицию был бы повтором.
+
         ⚠️ Чего закрытие программы **не** отменяет — вооружённого тейка:
         это заявка у брокера, она переживает и выключение робота, и выход
         из программы (решение 0008). Прежний текст обещал обратное.
+
+        Раскладка пишется только при согласии на выход: отказ оставляет
+        и окно, и файл как были.
         """
-        if self._state.position is not None and not self._confirm_unattended(
+        if self._may_close():
+            self._remember_layout()
+            event.accept()
+        else:
+            event.ignore()
+
+    def _may_close(self) -> bool:
+        """Спросить про позицию, если она есть. `True` — выходить."""
+        concern = self._fact_concern()
+        if concern is not None:
+            return self.ask(
+                "Закрыть окно: позиция робота у брокера",
+                unguarded_question(
+                    concern,
+                    "Закрытие программы позицию не закрывает и бой не выключает "
+                    "у брокера: заявки просто перестанут подаваться.",
+                    "Закрыть окно?",
+                ),
+                "Закрыть окно",
+            )
+        return self._state.position is None or self._confirm_unattended(
             "Открыта позиция",
             "Закрытие программы позицию не закрывает — это сделано намеренно, "
             "чтобы выход из программы сам по себе не приводил к сделке. "
             "Но робот перестанет ею управлять.",
             "Всё равно закрыть программу?",
-        ):
-            event.ignore()
-            return
-        event.accept()
+        )
+
+    def _remember_layout(self) -> None:
+        """Выход принят: записать раскладку, если окно собрано с её файлом."""
+        if self._layout_path is not None:
+            window_layout.save(self, self.desk, self._layout_path)

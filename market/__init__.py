@@ -62,6 +62,7 @@ from market.commands import (
     CommandAction,
     CommandSide,
     CommandStatus,
+    OrderFillTimes,
     StoredCommand,
 )
 from market.contracts import (
@@ -88,6 +89,7 @@ from market.contracts import (
     refresh_contracts,
     rows_of_asset,
 )
+from market.day import OpeningFunds, OrderNames, RobotHolding, TradingDay
 from market.depth import Depth, declared_depth, measured_depth
 from market.fee import Commission, read_commission
 from market.gaps import Gap, count_missing_minutes, find_gaps
@@ -128,10 +130,13 @@ from market.iss import (
     IssTransportError,
     IssUnknownInstrument,
     Market,
+    PriceBand,
+    ask_price_band,
     candles_url,
     check_interval,
     parse_borders,
     parse_candles,
+    parse_price_band,
     parse_security,
     securities_url,
 )
@@ -174,12 +179,15 @@ from market.storage import (
     ContractRow,
     Coverage,
     Source,
+    StoreRefused,
     WriteStats,
+    backups_of,
 )
 from market.sync import (
     CHUNK_DAYS,
     EMPTY_CHUNK_TRUSTED_DAYS,
     GAP_THRESHOLD_MINUTES,
+    catch_up_span,
     sync_minutes,
 )
 from market.synthetic import (
@@ -283,6 +291,9 @@ __all__ = [
     "IssUnknownInstrument",
     "InstrumentSpec",
     "parse_security",
+    "PriceBand",
+    "parse_price_band",
+    "ask_price_band",
     "MARKETS_PROBED",
     "PointValue",
     "ask_point_value",
@@ -299,6 +310,8 @@ __all__ = [
     "Source",
     "WriteStats",
     "SCHEMA_VERSION",
+    "StoreRefused",
+    "backups_of",
     "RunOrigin",
     "DecisionLevel",
     "TradeSide",
@@ -327,12 +340,18 @@ __all__ = [
     "CommandAction",
     "CommandSide",
     "CommandStatus",
+    "OrderFillTimes",
     "StoredCommand",
+    "OpeningFunds",
+    "OrderNames",
+    "RobotHolding",
+    "TradingDay",
     "BACKTEST_SESSIONS_KEPT",
     "SECRET_MASK",
     "redact",
     "LoadReport",
     "sync_minutes",
+    "catch_up_span",
     "GAP_THRESHOLD_MINUTES",
     "CHUNK_DAYS",
     "EMPTY_CHUNK_TRUSTED_DAYS",

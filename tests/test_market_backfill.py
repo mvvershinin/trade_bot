@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -335,3 +335,69 @@ def test_a_minute_without_our_volume_does_not_enter_the_measurement() -> None:
 
     assert measured is not None
     assert measured[1] == RATIO_SAMPLE, f"нулевая минута попала в замер: {measured}"
+
+
+# -- опора по отметкам дней (B-116) -------------------------------------------
+
+
+def _window_days(boundary: datetime) -> list[date]:
+    """Дни окна до сегодняшнего — те, что биржа должна была подтвердить."""
+    first = (boundary - MAX_SPAN).date()
+    return [first + timedelta(days=i) for i in range((boundary.date() - first).days)]
+
+
+def test_a_window_proven_empty_by_the_exchange_anchors_at_midnight() -> None:
+    """Стережёт B-116: своих минут в окне нет, но все дни окна подтверждены — запрос с полуночи.
+
+    Праздники дольше четырёх суток: при запуске биржа догрузила историю
+    и отметила пустые дни (`data_day`). Пустота окна — не потеря, и опора
+    у догрузки есть: сегодняшняя полночь. Брокеру — `[00:00, граница)`.
+    """
+    boundary = datetime(2027, 1, 9, 9, 20, tzinfo=MSK)
+    made = plan([], boundary=boundary, settled=set(_window_days(boundary)))
+
+    midnight = datetime(2027, 1, 9, tzinfo=MSK)
+    assert made.since == midnight, f"опора по отметкам не встала на полночь: {made.since}"
+    assert made.until == boundary
+    assert made.missing == 9 * 60 + 20, made.missing
+    assert made.refusal == "", made.refusal
+
+
+@pytest.mark.parametrize("unproven", range(4), ids=["first", "second", "third", "yesterday"])
+def test_one_unproven_day_of_the_window_keeps_the_refusal_and_it_tells_the_morning(
+    unproven: int,
+) -> None:
+    """Стережёт: хоть один день окна не подтверждён — отказ; текст правдив и до торгов.
+
+    Через неподтверждённый день опору ставить нельзя (0027): месячный
+    пропуск выдался бы за «сделок не было». Любой день окна — и первый,
+    неполный (окно начинается посреди него), и вчерашний, к которому опора
+    примыкает. Текст отказа — решение владельца счёта 01.12.2026: утром
+    после праздников до начала торгов история есть, и «отсутствие истории»
+    там было бы неправдой.
+    """
+    boundary = datetime(2027, 1, 9, 9, 20, tzinfo=MSK)
+    days = _window_days(boundary)
+    assert len(days) == 4, f"окно не из четырёх дней до сегодня: {days}"
+    made = plan([], boundary=boundary, settled=set(days) - {days[unproven]})
+
+    assert made.since is None, f"опора поставлена через неподтверждённый день: {made.since}"
+    assert made.refusal, "отказ без причины"
+    assert "с биржи" in made.refusal, made.refusal
+    assert "до начала торгов" in made.refusal, (
+        f"отказ не объясняет утро после праздников: {made.refusal!r}"
+    )
+
+
+def test_a_window_inside_today_is_not_anchored_at_midnight() -> None:
+    """Стережёт: окно короче утра — опоры по отметкам нет, запрос не шире окна.
+
+    До начала окна, начавшегося после полуночи, не известно ничего: опора
+    в полночь попросила бы у брокера больше, чем смотрит догрузка. В программе
+    окно — четверо суток, короче его делает только проверка.
+    """
+    boundary = datetime(2027, 1, 9, 9, 20, tzinfo=MSK)
+    settled = {boundary.date() - timedelta(days=back) for back in range(1, 6)}
+    made = plan([], boundary=boundary, max_span=timedelta(hours=2), settled=settled)
+
+    assert made.since is None, f"опора поставлена раньше начала окна: {made.since}"

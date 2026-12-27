@@ -55,6 +55,7 @@ import logging
 import os
 import pathlib
 import signal
+import sqlite3
 import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -107,6 +108,10 @@ class _Shot:
 #: таймеру в нём достаётся окно, которое Qt ещё не разложил. Снимок вышел бы
 #: с недорисованными полями — то есть картинкой, по которой ничего не проверишь.
 _SHOT_PAUSE_MS = 250
+
+#: Платформы Qt без экрана. Модальное окно на них ждало бы нажатия вечно,
+#: поэтому отказы там говорятся только консолью (`--shot`, проверки).
+_SCREENLESS_PLATFORMS = frozenset({"offscreen", "minimal"})
 
 log = logging.getLogger(__name__)
 
@@ -381,11 +386,100 @@ def _use_dark_palette(application) -> None:
     """
     application.setStyle("Fusion")
     application.setPalette(_dark_palette())
+    application.setStyleSheet(_DARK_SHEET)
 
 
 #: Текст выключенного поля и кнопки в тёмной палитре. Числа — у цикла
-#: по `ColorGroup.Disabled` в `_dark_palette`.
-_DISABLED_INK = "#aaa5b0"
+#: по `ColorGroup.Disabled` в `_dark_palette`. Тот же серый, что приглушённый
+#: текст макета F-003.
+_DISABLED_INK = "#b8b5be"
+
+#: Тёмная палитра — со скриншотов владельца счёта (решение 0075 п. 7,
+#: макет `.docs/mockups/F-003/`). Роль Qt → цвет. Таблицей, а не вызовами
+#: подряд: сверяется с макетом одним взглядом.
+_DARK_ROLES: tuple[tuple[str, str], ...] = (
+    ("Window", "#252429"),           # лист: панели, тело диалога
+    ("Base", "#3b3a40"),             # поле ввода — приподнято над листом
+    # Фон снаружи окон. Читает его область окна инструмента
+    # (`ui/instrument_desk.py::_Area`); у таблиц чередование своё, `_DARK_SHEET`.
+    ("AlternateBase", "#0e0e10"),
+    ("Button", "#4b4a4f"),           # приглушённая кнопка
+    ("ToolTipBase", "#3b3a40"),
+    ("WindowText", "#fffeff"),       # 15,3:1 на листе
+    ("Text", "#fffeff"),
+    ("ButtonText", "#fffeff"),
+    ("ToolTipText", "#fffeff"),
+    # Рамки и фаски Fusion, не текст: прежний цвет, он и так серый палитры.
+    ("Mid", "#8a8590"),
+    # Коралловый акцент: выделение, фокус, выбранное в своих виджетах
+    # (`ui.theme.shades`). Текст на нём тёмный — 7,25:1; белый дал бы 2,4:1.
+    ("Highlight", "#fe817f"),
+    ("HighlightedText", "#2a1213"),
+    # Серый текст-подсказка в пустом поле («по умолчанию — папка userdata/logs»,
+    # «Выберите строку…» в «Отчётах»). Без этой строки Qt выводил его из
+    # `Text` с прозрачностью, и на снимке 05.10.2026 он почти не читался.
+    ("PlaceholderText", _DISABLED_INK),
+)
+
+#: Выключенное состояние. ⚠️ Обязано быть **видно**, и без этих строк его
+#: видно не было. `setColor(role, цвет)` красит **все** группы разом,
+#: включая `Disabled`: текст выключенной кнопки выходил того же цвета,
+#: что и живой, и отличалась она одной рамкой (замер 09.09.2026: 314
+#: различающихся точек из 3350 против 1039 в системной палитре).
+#:
+#: Кнопка, выглядящая живой и молчащая на нажатие, — это молчание
+#: по правилу 13 `CLAUDE.md`, и касается это не одной кнопки: так же
+#: выглядели «Старт» на токене только для чтения и любое другое
+#: запрещённое действие.
+#:
+#: Выключенная кнопка и поле утоплены в лист (`#2c2b31`, как в макете),
+#: текст на них — 6,9:1 против 13,9:1 у живого: вдвое тусклее и по-прежнему
+#: читается. Владелец счёта 05.10.2026 назвал прежние неактивные поля
+#: «очень плохо видно» — нижний порог стережёт `tests/test_ui_font_and_dim.py`.
+_DARK_DISABLED_ROLES: tuple[tuple[str, str], ...] = (
+    ("ButtonText", _DISABLED_INK),
+    ("WindowText", _DISABLED_INK),
+    ("Text", _DISABLED_INK),
+    ("Button", "#2c2b31"),
+    ("Base", "#2c2b31"),
+)
+
+#: Коралл на кнопках — то, чего палитрой не сказать: Fusion обводит кнопку
+#: по умолчанию акцентом, но не заливает. Правила задают **только цвета**:
+#: рисует по-прежнему Fusion, размеры кнопок не меняются.
+#:
+#: * кнопка по умолчанию («ОК», «Готово») — коралл с тёмным текстом, как
+#:   в макете. ⚠️ Только включённая: погашенная коралловая звала бы нажать
+#:   то, что не нажимается (правило 13 `CLAUDE.md`). И не плоская: у плоской
+#:   «Сохранить» циферблата коралловый текст, заливка его бы съела;
+#: * нажатая кнопка панели («Отключиться») — тёмный коралл, 5,1:1;
+#: * таблицы и списки (журналы, отчёты, выбор алгоритма, выпадающие списки)
+#:   лежат на листе, как в макете, а не на приподнятом цвете полей.
+#:   Выделенная строка — тёмный коралл, а не акцент: белый текст на ней
+#:   14,7:1, а на коралле нужен был бы тёмный;
+#: * разделительная черта (`QFrame` с формой `HLine` = 4 и `VLine` = 5,
+#:   панели календаря) — цветом плашки: простая черта берёт цвет текста,
+#:   и белая линия резала окно пополам.
+#:
+#: ⚠️ Таблицы — здесь, а не палитрой класса (`setPalette(…,
+#: "QAbstractItemView")`): при любой таблице стилей приложения поле таблицы
+#: перестаёт наследовать палитру таблицы и берёт общую — строки легли бы
+#: на цвет полей ввода (снимок 25.12.2026).
+#:
+#: ⚠️ Подсказка (`QToolTip`) — тоже здесь: при любой таблице стилей приложения
+#: Qt рисует подсказки своим бледно-жёлтым фоном, а не `ToolTipBase` палитры.
+#: Светлый текст на нём не читался (снимок владельца 25.12.2026 21:06).
+#: Фон темнее полей: у подсказок тревожных строк текст красный (свой стиль
+#: строки), и на #3b3a40 он давал 3,5:1, на #19181d — 5,5:1.
+_DARK_SHEET = (
+    "QToolTip { background-color: #19181d; color: #fffeff; border: 1px solid #4b4a4f;"
+    " padding: 3px; }"
+    "QPushButton:default:enabled:!flat { background-color: #fe817f; color: #2a1213; }"
+    "QToolBar QToolButton:checked:enabled { background-color: #50272b; color: #ff7e7c; }"
+    "QAbstractItemView { background-color: #252429; alternate-background-color: #29282e;"
+    " selection-background-color: #382226; selection-color: #fffeff; }"
+    'QFrame[frameShape="4"], QFrame[frameShape="5"] { color: #3b3a40; }'
+)
 
 #: То же для светлой (системной) палитры. Системный `#bebebe` на сером фоне
 #: окна `#efefef` давал 1,6:1 — неактивные поля окна настроек («С предельной
@@ -425,47 +519,12 @@ def _dark_palette() -> "QPalette":
     # при разборе ключей и при `--help`
 
     palette = QPalette()
-    ink, paper, panel = QColor("#e8e6e1"), QColor("#141317"), QColor("#1b1a20")
-    for role in (QPalette.ColorRole.Window, QPalette.ColorRole.Base):
-        palette.setColor(role, paper)
-    palette.setColor(QPalette.ColorRole.AlternateBase, panel)
-    palette.setColor(QPalette.ColorRole.Button, panel)
-    for role in (
-        QPalette.ColorRole.WindowText, QPalette.ColorRole.Text,
-        QPalette.ColorRole.ButtonText, QPalette.ColorRole.ToolTipText,
-    ):
-        palette.setColor(role, ink)
-    palette.setColor(QPalette.ColorRole.ToolTipBase, panel)
-    palette.setColor(QPalette.ColorRole.Mid, QColor("#8a8590"))
-    palette.setColor(QPalette.ColorRole.Highlight, QColor("#d9a441"))
-    palette.setColor(QPalette.ColorRole.HighlightedText, paper)
-    # ⚠️ Выключенное состояние обязано быть **видно**, и без этих строк его
-    # видно не было. `setColor(role, цвет)` красит **все** группы разом,
-    # включая `Disabled`: текст выключенной кнопки выходил того же цвета,
-    # что и живой, и отличалась она одной рамкой (замер 09.09.2026: 314
-    # различающихся точек из 3350 против 1039 в системной палитре).
-    #
-    # Кнопка, выглядящая живой и молчащая на нажатие, — это молчание
-    # по правилу 13 `CLAUDE.md`, и касается это не одной кнопки: так же
-    # выглядели «Старт» на токене только для чтения и любое другое
-    # запрещённое действие. Цвет взят не новый, а уже стоящий в палитре
-    # (`Mid`): 4,8:1 на кнопке против 13,9:1 у живого текста — втрое тусклее
-    # и по-прежнему читаемо.
-    #
-    # С 05.10.2026 цвет свой, светлее `Mid`: владелец счёта назвал
-    # неактивные поля «очень плохо видно». 7,2:1 против 13,9:1 у живого —
-    # вдвое тусклее, отличить по-прежнему можно. `Mid` остался прежним:
-    # им Fusion рисует рамки и фаски, а не текст.
-    for role in (
-        QPalette.ColorRole.ButtonText,
-        QPalette.ColorRole.WindowText,
-        QPalette.ColorRole.Text,
-    ):
-        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(_DISABLED_INK))
-    # Серый текст-подсказка в пустом поле («по умолчанию — папка userdata/logs»,
-    # «Выберите строку…» в «Отчётах»). Без этой строки Qt выводил его из
-    # `Text` с прозрачностью, и на снимке 05.10.2026 он почти не читался.
-    palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(_DISABLED_INK))
+    for name, colour in _DARK_ROLES:
+        palette.setColor(getattr(QPalette.ColorRole, name), QColor(colour))
+    for name, colour in _DARK_DISABLED_ROLES:
+        palette.setColor(
+            QPalette.ColorGroup.Disabled, getattr(QPalette.ColorRole, name), QColor(colour)
+        )
     return palette
 
 
@@ -668,7 +727,7 @@ def _say_already_running(text: str) -> None:
     а не превратиться в трассировку поверх фразы.
     """
     print(text, file=sys.stderr, flush=True)
-    if os.environ.get("QT_QPA_PLATFORM") in {"offscreen", "minimal"}:
+    if os.environ.get("QT_QPA_PLATFORM") in _SCREENLESS_PLATFORMS:
         return
     try:
         _show_already_running(text)
@@ -767,12 +826,8 @@ async def _run(
         # отказать вслух, если он не база; файла нет — не создавать зря, окно
         # скажет «базы нет», а не «в базе нет свечей». Базу заведёт сам поток
         # данных, когда она понадобится (`MarketWorker._ready_store`).
-        if database.exists():
-            try:
-                await worker.open()
-            except Exception as error:  # noqa: BLE001 — фраза важнее типа
-                print(_unreadable(database, error), file=sys.stderr)
-                return 1
+        if database.exists() and not await _open_database(worker, database):
+            return 1
 
         # ⚠️ Та же чистка, что у слоя данных, и **тем же именем** во всех трёх
         # местах. У текста журнала четыре выхода — ячейка таблицы, подсказка,
@@ -784,7 +839,7 @@ async def _run(
                            until=args.until, sanitize=scrub)
         port.attach_exchange(worker.point_value)
 
-        window = _main_window(port, scrub, missing)
+        window = _main_window(port, scrub, missing, database.parent)
 
         closed = asyncio.Event()
         application.lastWindowClosed.connect(closed.set)
@@ -804,7 +859,7 @@ async def _run(
         await closed.wait()
         return 0
     finally:
-        await _close_live(live)
+        await _close_live(live, port)
         if port is not None:
             await port.aclose()
         await worker.close()
@@ -980,7 +1035,9 @@ def _announce(
         port.note("Папка данных", missing)
 
 
-def _main_window(port: HistoryPort, scrub: Callable[[str], str], missing: str) -> MainWindow:
+def _main_window(
+    port: HistoryPort, scrub: Callable[[str], str], missing: str, userdata: pathlib.Path
+) -> MainWindow:
     """Окно программы — собранное, с плашкой «данных нет», но ещё не показанное.
 
     `settings=port.values`, а не прочитанное из файла (`B-050`): порт
@@ -991,6 +1048,9 @@ def _main_window(port: HistoryPort, scrub: Callable[[str], str], missing: str) -
 
     `scrub` — та же чистка и **под тем же именем**, что у слоя данных и порта
     в `_run`: одно имя на три места сверяет `tests/test_app_port.py`.
+
+    Раскладка окна прошлого запуска — из `userdata/window.json`, после размера
+    по умолчанию: иначе он затёр бы восстановленный.
 
     Отдельной функцией, а не тремя строками в `_run`: главная корутина стоит
     на пределе длины (`tests/test_function_size.py`) и числа операторов.
@@ -1003,6 +1063,7 @@ def _main_window(port: HistoryPort, scrub: Callable[[str], str], missing: str) -
     window = MainWindow(port=port, settings=port.values, sanitize=scrub,  # B-050
                         debug=install())
     window.resize(1440, 900)
+    window.restore_layout(userdata)
     window.show_missing_data(missing)
     return window
 
@@ -1152,7 +1213,7 @@ def _say_what_was_read(
         )
 
 
-async def _close_live(live: LiveLink | None) -> None:
+async def _close_live(live: LiveLink | None, port: HistoryPort | None = None) -> None:
     """Снять живой поток и подключение к брокеру. Первыми в завершении.
 
     ⚠️ Порядок не произвольный: поток котировок пишет в базу, значит снимается
@@ -1164,7 +1225,12 @@ async def _close_live(live: LiveLink | None) -> None:
     `None` — сборка до звена не дошла (база не открылась). Звено без
     подключения — обычное состояние, если кнопку не нажимали: закрывается
     ровно то, что было построено (`LiveLink.aclose`).
+
+    Порт — **до** звена (`HistoryPort.closing`): связь, ждущая догрузки
+    при запуске, иначе открылась бы, пока звено закрывается (B-116).
     """
+    if port is not None:
+        port.closing()
     if live is None:
         return
     await live.aclose()
@@ -1214,10 +1280,102 @@ def _live_feed(
     # «поток включается, но за сменой инструмента в окне не идёт» — это `B-020`:
     # тикер задавался при сборке, `apply_settings` его не трогал, и после смены
     # инструмента поток продолжал писать старый, молча.
-    port.attach_stream(link.switch, retarget=link.retarget)
+    # `backfills`: каждое подключение догружает пропущенное по первой минуте
+    # и отчитывается — первый ход подключения собирается после отчёта (B-116).
+    port.attach_stream(link.switch, retarget=link.retarget, backfills=True)
+    # Снимок счёта — порту (Э4 2г, `D-044`): без него бой не включается.
+    # ⚠️ Здесь, до `port.stream(True)` ниже, и ни в каком другом месте: опрос
+    # собирается при первом включении потока, после него получателя не
+    # подменить (правка 9.1 гейта). Движкам снимок отдаёт порт и только у пары
+    # боя — наблюдение денег счёта не получает (решение 0037).
+    link.deliver_funds_to(port.account_read)
+    # Сделки счёта у брокера (F-004, решение 0076): только чтение, пока есть связь.
+    link.load_account_trades()
+    # Бой (Э4 2в): чем собирать боевой исполнитель. Собирается он только
+    # по команде окна «Включить бой» (`HistoryPort.set_live`), на сессии
+    # этого же звена, — до неё к брокеру не уходит ни одной заявки.
+    port.attach_live(link.desks())
+    # Отказ брокера по токену — плашкой в окне, удачный обмен её снимает
+    # (`app/token_banner.py`, `B-120`). Правило 13: робот заказчика стоял
+    # с 03.12.2026, а сказано об этом было только в техническом логе.
+    link.watch_token()
     if args.stream:
         port.stream(True)
     return link
+
+
+async def _open_database(worker: MarketWorker, database: pathlib.Path) -> bool:
+    """Открыть базу или сказать человеку, почему нельзя: консолью **и окном**.
+
+    Решение 0076 п. 6. Отказ, ушедший только в консоль, на Windows не виден
+    никому: сборка запускается значком, консоли у неё нет
+    (`--windows-console-mode=attach`), и человек видит, что программа просто
+    не открылась, — после замены файлов новой версией это выглядит как потеря
+    всей истории. Окно говорит, что случилось, где файл и что делать.
+
+    Лог получает отказ с трассировкой: фраза — человеку, причина — тому, кто
+    будет разбирать техлог.
+    """
+    try:
+        await worker.open()
+    except Exception as error:
+        text = _unreadable(database, error)
+        print(text, file=sys.stderr, flush=True)
+        log.error("база %s не открылась", database, exc_info=error)
+        await _show_refusal("Терминал: база не открылась", text)
+        return False
+    return True
+
+
+async def _show_refusal(title: str, text: str) -> None:
+    """Показать отказ окном, если есть экран. Не вышло — строка в лог.
+
+    ⚠️ На платформе без экрана окна нет: ждать его закрытия было бы вечно,
+    и прогон `--shot` повис бы. Фраза к этому моменту уже в консоли.
+    """
+    if os.environ.get("QT_QPA_PLATFORM") in _SCREENLESS_PLATFORMS:
+        return
+    try:
+        await _refusal_window(title, text)
+    except Exception:  # фраза уже напечатана; добить её трассировкой нечем
+        log.exception("окно с отказом «%s» не показалось", title)
+
+
+async def _refusal_window(title: str, text: str) -> None:
+    """Окно отказа внутри цикла: показ без `exec()`, ожидание закрытия через `await`.
+
+    ⚠️ Модальный `exec()` здесь нельзя — `B-026`: он открыл бы вложенный цикл
+    Qt изнутри шага корутины (см. `_snapshot`). Таймер вхолостую и Ctrl+C —
+    как у `_show_already_running`: питон получает слово, и Ctrl+C закрывает окно.
+    """
+    from PySide6 import QtCore, QtWidgets  # noqa: PLC0415 — после QT_QPA_PLATFORM
+
+    box = QtWidgets.QMessageBox()
+    box.setIcon(QtWidgets.QMessageBox.Icon.Critical)
+    box.setWindowTitle(title)
+    box.setText(text)
+    closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def done(*_: object) -> None:
+        if not closed.done():
+            closed.set_result(None)
+
+    box.finished.connect(done)
+    heartbeat = QtCore.QTimer()
+    heartbeat.timeout.connect(lambda: None)
+    heartbeat.start(200)
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        signal.signal(signal.SIGINT, lambda *_: box.close())
+    except (ValueError, OSError):  # не главный поток или система не даёт
+        previous = None
+    try:
+        box.open()
+        await closed
+    finally:
+        heartbeat.stop()
+        if previous is not None:  # Ctrl+C снова принадлежит тому, кому принадлежал
+            signal.signal(signal.SIGINT, previous)
 
 
 def _unreadable(database: pathlib.Path, error: Exception) -> str:
@@ -1226,9 +1384,15 @@ def _unreadable(database: pathlib.Path, error: Exception) -> str:
     Тот же разговор, что ведёт порт при отсутствии базы: назван файл, названа
     причина, сказано, что делать. Код и тип исключения сюда не выносятся —
     `file is not a database` владельцу счёта не говорит ничего.
-    """
-    import sqlite3  # noqa: PLC0415 — только ради разбора причины
 
+    ⚠️ Совета «уберите файл» здесь нет: битая база или база от новой версии —
+    это журналы сделок, и удалённые они не возвращаются. Совет — вернуть
+    копию, снятую перед обновлением (`market.backups_of`), если она есть.
+    """
+    from market import StoreRefused, backups_of  # noqa: PLC0415 — слои после разбора ключей
+
+    if isinstance(error, StoreRefused):  # что случилось и что делать — уже в тексте
+        return f"{error}\nПрограмма не запущена."
     if isinstance(error, sqlite3.DatabaseError):
         why = (
             "это не база свечей «Терминала»: файл существует, но прочитать его "
@@ -1237,10 +1401,19 @@ def _unreadable(database: pathlib.Path, error: Exception) -> str:
         )
     else:
         why = str(error)
+    copies = backups_of(database)
+    back = (
+        "Рядом лежит копия, снятая перед последним обновлением программы: "
+        f"{copies[0].name}. Чтобы вернуть её, закройте программу, переложите "
+        f"{database.name} в другую папку и переименуйте копию в {database.name}."
+        if copies else
+        "Если это ваша база, верните её из резервной копии папки с данными; "
+        "если выбран не тот файл — укажите другой ключом --db."
+    )
     return (
         f"Не удалось открыть базу свечей {database}: {why}.\n"
-        "Программа не запущена. Укажите другой файл ключом --db или уберите "
-        "этот: без базы окно откроется и скажет, что свечей нет."
+        "Программа не запущена. Не удаляйте файл: если это ваша база, в нём "
+        f"журналы сделок. {back}"
     )
 
 

@@ -37,7 +37,7 @@ from ui.export import (
     write_csv,
 )
 from ui.journals import SORT_ROLE, JournalTabs
-from ui.models import RunOrigin, Side, TradeRow, TradesSummary
+from ui.models import RunOrigin, Side, TradeMaker, TradeRow, TradesSummary
 
 
 @pytest.fixture()
@@ -63,10 +63,11 @@ def test_numbers_sort_as_numbers(tabs) -> None:
     сделок в самом важном месте читается неправильно.
     """
     view = tabs.trades_table
-    view.sortByColumn(7, Qt.SortOrder.AscendingOrder)
+    view.sortByColumn(RESULT_COLUMN, Qt.SortOrder.AscendingOrder)
     proxy = view.proxy
     values = [
-        proxy.data(proxy.index(row, 7), SORT_ROLE) for row in range(proxy.rowCount())
+        proxy.data(proxy.index(row, RESULT_COLUMN), SORT_ROLE)
+        for row in range(proxy.rowCount())
     ]
     assert values == sorted(values)
     assert values[0] < 0 < values[-1]
@@ -113,10 +114,10 @@ def test_export_opens_in_excel(tmp_path: Path) -> None:
     assert ";" in text.splitlines()[0]
     parsed = list(csv.reader(text.splitlines(), delimiter=";"))
     assert parsed[0][0] == "Вход (МСК)"
-    assert parsed[0][-1] == "Происхождение"
+    assert parsed[0][-1] == "Кто делал"
     assert parsed[0][-2] == "Комиссия, ₽"
-    assert parsed[1][7].replace("-", "").replace(",", "").isdigit()
-    assert "," in parsed[1][7], "число выгружено с точкой — Excel сочтёт его текстом"
+    assert parsed[1][RESULT_COLUMN].replace("-", "").replace(",", "").isdigit()
+    assert "," in parsed[1][RESULT_COLUMN], "число выгружено с точкой — Excel сочтёт его текстом"
     assert any(row and row[0] == "Комиссия, ₽" for row in parsed), "в итоге нет комиссии"
 
 
@@ -184,7 +185,7 @@ def test_window_exports_both_journals_by_one_button(qapp, tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("origin", list(RunOrigin), ids=[one.value for one in RunOrigin])
 def test_the_export_of_trades_names_the_run_of_every_row(tmp_path: Path, origin) -> None:
-    """Происхождение стоит у **каждой** строки, а не в шапке файла.
+    """«Кто делал» стоит у **каждой** строки, а не в шапке файла (решения 0011, 0076).
 
     Выгрузка уезжает из окна и живёт дальше сама: её открывают через полгода
     и складывают с другой. Пометка в шапке этого не переживает, пометка
@@ -195,8 +196,10 @@ def test_the_export_of_trades_names_the_run_of_every_row(tmp_path: Path, origin)
     target = write_csv(tmp_path / "trades.csv", headers, table, redact)
 
     parsed = list(csv.reader(target.read_text(encoding="utf-8-sig").splitlines(), delimiter=";"))
-    place = parsed[0].index("Происхождение")
-    assert [line[place] for line in parsed[1:]] == [origin.label] * len(rows)
+    place = parsed[0].index("Кто делал")
+    expected = TradeMaker.of_origin(origin).label
+    # Под строками сделок у боевых — реальный итог «Счёт» (решение 0076).
+    assert [line[place] for line in parsed[1 : 1 + len(rows)]] == [expected] * len(rows)
 
 
 @pytest.mark.parametrize("origin", list(RunOrigin), ids=[one.value for one in RunOrigin])
@@ -218,8 +221,13 @@ def test_a_row_without_a_run_says_so_instead_of_leaving_it_blank() -> None:
         "оснастка стала называть прогон — проверять «не назван» стало нечем"
     )
     headers, table = trades_table(trades)
-    place = headers.index("Происхождение")
-    assert {line[place] for line in table[: len(trades)]} == {UNNAMED_RUN}
+    place = headers.index("Кто делал")
+    assert {line[place] for line in table[: len(trades)]} == {TradeMaker.UNKNOWN.label}
+    assert TradeMaker.UNKNOWN.label, "«Неизвестно» выродилось в пустую ячейку"
+    decision_headers, decisions = decisions_table(synthetic.decisions())
+    assert {line[decision_headers.index("Происхождение")] for line in decisions} == {
+        UNNAMED_RUN
+    }
     assert UNNAMED_RUN != "", "признак «прогон не назван» выродился в пустую ячейку"
 
 
@@ -230,15 +238,17 @@ def test_the_run_is_the_only_thing_the_origin_column_adds() -> None:
     происхождения их туда не заводит: в ячейке ровно одно из четырёх
     заранее известных значений.
     """
-    allowed = {one.label for one in RunOrigin} | {UNNAMED_RUN}
-    for build, rows in (
-        (trades_table, synthetic.trades()),
-        (decisions_table, synthetic.decisions()),
+    for build, rows, column, allowed in (
+        (trades_table, synthetic.trades(), "Кто делал", {one.label for one in TradeMaker}),
+        (
+            decisions_table, synthetic.decisions(), "Происхождение",
+            {one.label for one in RunOrigin} | {UNNAMED_RUN},
+        ),
     ):
         headers, table = build(rows)
-        place = headers.index("Происхождение")
+        place = headers.index(column)
         cells = {line[place] for line in table[: len(rows)]}
-        assert cells <= allowed, f"в колонке происхождения чужое значение: {cells - allowed}"
+        assert cells <= allowed, f"в колонке «{column}» чужое значение: {cells - allowed}"
 
 
 # -- колонки окна и колонки выгрузки ------------------------------------------
@@ -271,10 +281,11 @@ def test_every_column_the_model_declares_has_a_cell(tabs) -> None:
 def test_window_columns_are_the_beginning_of_the_export_columns(tabs) -> None:
     """Одно название колонки — одна запись. Две разошлись бы молча.
 
-    Выгрузка длиннее окна, и это намеренно: важность в окне показана цветом,
-    происхождение прогона — не показано вовсе, окно показывает журнал одного
-    прогона за раз (решение 0011). Но общие колонки обязаны называться
-    одинаково, иначе одно и то же поле в окне и в файле зовётся по-разному.
+    Выгрузка решений длиннее окна, и это намеренно: важность в окне показана
+    цветом, происхождение прогона — не показано (решение 0011). У сделок
+    колонки совпадают: «Кто делал» стоит и в окне (решение 0076). Общие
+    колонки обязаны называться одинаково, иначе одно и то же поле в окне
+    и в файле зовётся по-разному.
 
     ⚠️ Заголовки сделок берутся **под те же строки**, что в модели: подпись
     колонки результата зависит от них (чистый результат или валовый).
@@ -294,7 +305,7 @@ def test_window_columns_are_the_beginning_of_the_export_columns(tabs) -> None:
             "модель объявила колонок больше, чем есть заголовков: "
             "шапка таблицы упрётся в IndexError"
         )
-    assert TRADE_HEADERS[-1] == "Происхождение"
+    assert TRADE_HEADERS[-1] == "Кто делал"
     assert DECISION_HEADERS[-1] == "Происхождение"
 
 
@@ -384,7 +395,8 @@ def test_writing_a_file_without_a_cleaner_is_impossible() -> None:
 #: вычета») даёт `trade_headers` по самим строкам, и она тут ни при чём:
 #: выравнивание и цвет привязаны к номеру колонки, а не к её словам.
 RIGHT_ALIGNED = {
-    "Объём", "Цена входа", "Цена выхода", "Результат сделки, ₽", "Движение цены, %", "Комиссия, ₽",
+    "Объём", "Цена входа", "Цена выхода", "ГО, ₽",
+    "Результат сделки, ₽", "Движение цены, %", "Комиссия, ₽",
 }
 
 #: Что красится по знаку: прибыль и убыток должны различаться до чтения цифры.
@@ -409,10 +421,11 @@ def test_alignment_and_colour_belong_to_named_columns_not_to_numbers() -> None:
     assert {TRADE_HEADERS[index] for index in _TRADE_SIGNED} == COLOURED_BY_SIGN
     assert TRADE_HEADERS[_TRADE_WIDE] == "Причина выхода"
     assert DECISION_HEADERS[_DECISION_WIDE] == "Причина"
-    # Колонок в окне десять: четыре текстовых (вход, выход, сторона, причина)
-    # и шесть числовых. Появилась одиннадцатая — список выше надо пересмотреть,
-    # а не молча оставить.
-    assert len(_TRADE_CELLS) == 10, (
+    # Колонок в окне двенадцать: пять текстовых (вход, выход, сторона, причина,
+    # «Кто делал» — решение 0076) и семь числовых, из них «ГО» заявки счёта
+    # (26.12.2026; «Сумму» убрали тем же днём). Появилась тринадцатая —
+    # список выше надо пересмотреть, а не молча оставить.
+    assert len(_TRADE_CELLS) == 12, (
         f"колонок стало {len(_TRADE_CELLS)} — списки RIGHT_ALIGNED "
         "и COLOURED_BY_SIGN не пересмотрены"
     )
